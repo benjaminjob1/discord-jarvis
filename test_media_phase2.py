@@ -231,7 +231,7 @@ async def run_tests():
                           attachments=[FakeAttachment("pic.png", "image/png", b"FAKEPNG")])
         await b.on_message(msg)
         check("no-key photo: plain missing-key message",
-              msg.channel.sent and "no Gemini API key" in msg.channel.sent[0][0])
+              msg.channel.sent and "no LLM API key" in msg.channel.sent[0][0])
         check("no-key photo: incoming message still in inbox",
               "pic.png" in inbox_text(tmp) or "[photo]" in inbox_text(tmp))
 
@@ -331,7 +331,7 @@ async def run_tests():
               and msg.channel.sent[0][1].filename == "image.jpg")
         media.pollinations_generate_image = orig_poll
 
-        # --- 6c. Search: live results -> Gemini answer + sources ---
+        # --- 6c. Search: live results -> direct-LLM answer + sources ---
         b = make_bot(tmp)
         b.gemini_key = "fake-key"
         import search as search_mod
@@ -341,17 +341,17 @@ async def run_tests():
              "url": "https://store.steampowered.com/news/app/1782330/view/699908403098552955",
              "snippet": "Mark your calendars for December 10!"}]
 
-        async def fake_gemini_reply(key, model, prompt, text):
+        async def fake_direct_reply(bridge, text):
             return "Co-op lands on Steam on 10 December."
-        orig_gemini_reply = bot.gemini_reply
-        bot.gemini_reply = fake_gemini_reply
+        orig_direct_reply = bot.try_direct_reply
+        bot.try_direct_reply = fake_direct_reply
         msg = FakeMessage(FakeAuthor(), content="/search when does Green Hell VR co-op come to Steam?")
         await b.on_message(msg)
-        check("search: Gemini answer sent with sources",
+        check("search: direct-LLM answer sent with sources",
               msg.channel.sent and "10 December" in msg.channel.sent[0][0]
               and "store.steampowered.com" in msg.channel.sent[0][0])
         search_mod.web_search = orig_search
-        bot.gemini_reply = orig_gemini_reply
+        bot.try_direct_reply = orig_direct_reply
 
         # --- 6d. Video: free tier file sent ---
         # The handler calls media.generate_video (Agnes first, Pollinations

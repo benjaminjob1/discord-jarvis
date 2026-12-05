@@ -21,25 +21,26 @@ channel the bot has been added to (anyone else still needs to @mention
 it). Group DMs are NOT supported — Discord does not let bots join group
 DMs at all (platform limit, see README).
 
-Direct-LLM mode (phase 2, see gemini.py): when GEMINI_API_KEY is set, the
-bot answers Ben itself via the Gemini API instead of waiting for Muse to
-reply through the outbox file. The incoming message AND the bot's own reply
-are still appended to the inbox, so Muse keeps full visibility and can step
-in. If no key is set, or the Gemini call fails, the bot falls back to the
-phase-1 relay: it appends the message to the inbox and sends the short
-"passing that on" ack (DM) or ✅ reaction (server channel) while Muse
-replies via the outbox.
+Direct-LLM mode (phase 2, see opencode.py): when OPENCODE_API_KEY is set,
+the bot answers Ben itself via OpenCode Go (Gemini 4 Argon) instead of
+waiting for Muse to reply through the outbox file. Gemini (see gemini.py)
+is the fallback if the OpenCode call fails or the key is not set. The
+incoming message AND the bot's own reply are still appended to the inbox,
+so Muse keeps full visibility and can step in. If no key is set, or both
+LLM calls fail, the bot falls back to the phase-1 relay: it appends the
+message to the inbox and sends the short "passing that on" ack (DM) or ✅
+reaction (server channel) while Muse replies via the outbox.
 
 Phase 2 media (see media.py and search.py): voice-note / audio attachments are
-transcribed with ElevenLabs Scribe and photos are described with Gemini
-vision, both landing in the inbox as "[voice] ..." / "[photo] ..." lines.
+transcribed with ElevenLabs Scribe and photos are described with OpenCode
+vision (Gemini vision as fallback), both landing in the inbox as "[voice] ..." / "[photo] ..." lines.
 "/image ..." (or "generate an image" etc.) generates an image with Gemini
 when billing is on, else the free Pollinations tier (no key). "/video ..."
 generates a short clip on Pollinations (needs a free Pollinations API key
 — free signup at enter.pollinations.ai, free Quest credits, then about
 $0.05 per video). "/search ..." and
 time-sensitive questions ("what's the latest on ...") get live Brave
-Search results fed to Gemini as context, with sources. "!join" /
+Search results fed to the direct LLM as context, with sources. "!join" /
 "!leave" in a server channel make the bot join / leave the voice channel
 Ben is in; while joined, direct-LLM replies are also spoken via ElevenLabs
 TTS. Live voice *receive* is NOT built here — that is a separate
@@ -96,7 +97,11 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
-from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model, gemini_reply, try_direct_reply
+from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
+from opencode import (
+    describe_image, opencode_api_key, opencode_model, opencode_session_id,
+    try_direct_reply,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -357,9 +362,13 @@ class BridgeBot(discord.Client):
         self.log.info("Egress proxy: %s%s", proxy_label,
                       " (auth set)" if proxy_auth else "")
         self.ben_id = str(cfg.get("ben_discord_id") or "")
-        # Direct-LLM mode (phase 2): empty key = relay-only mode.
+        # Direct-LLM mode (phase 2): OpenCode Go first, Gemini fallback;
+        # no keys at all = relay-only mode.
         self.gemini_key = gemini_api_key()
         self.gemini_model = gemini_model(cfg)
+        self.opencode_key = opencode_api_key()
+        self.opencode_model = opencode_model(cfg)
+        self.opencode_session = opencode_session_id("discord", bot_name)
         self.system_prompt = SYSTEM_PROMPTS[bot_name]
         # Phase 3 presence greeter (Ben only, rate-limited) and the last
         # channel Ben spoke in (fallback destination for greetings).
@@ -582,14 +591,14 @@ class BridgeBot(discord.Client):
                         "[voice note] I couldn't transcribe that voice note — "
                         "speech-to-text failed. Could you send it as text instead?")
             else:
-                if not self.gemini_key:
+                if not self.opencode_key and not self.gemini_key:
                     problems.append(
-                        f"[photo] I can't describe {name} — no Gemini API key is set, "
-                        "so image description is off. Set GEMINI_API_KEY to turn it on.")
+                        f"[photo] I can't describe {name} — no LLM API key is set, "
+                        "so image description is off. Set OPENCODE_API_KEY or "
+                        "GEMINI_API_KEY to turn it on.")
                     continue
                 desc = await asyncio.to_thread(
-                    media.gemini_describe_image, self.gemini_key, self.gemini_model,
-                    data, ctype or "image/jpeg",
+                    describe_image, self, data, ctype or "image/jpeg",
                     "Describe this image briefly: what is in it, and any text visible.")
                 if desc:
                     lines.append(f"[photo] {desc}")
@@ -713,7 +722,7 @@ class BridgeBot(discord.Client):
                              where: str, text: str) -> bool:
         """Answer a web-search question with live results. Returns True if
         the text was a search request (handled here). Live results (Brave,
-        no key) are fed to Gemini as context; with no Gemini key the raw
+        no key) are fed to the direct LLM as context; with no LLM key the raw
         results are sent instead. On a search failure returns False so the
         caller falls through to the normal direct-LLM/relay path."""
         query = search.search_intent(text)
@@ -728,14 +737,11 @@ class BridgeBot(discord.Client):
         if not results:
             self.log.info("Search found nothing for %r; falling through to normal reply", query[:60])
             return False
-        reply = None
-        if self.gemini_key:
-            context = search.format_search_context(query, results)
-            reply = await gemini_reply(self.gemini_key, self.gemini_model,
-                                       self.system_prompt,
-                                       context + "\n\nBen's question: " + text)
-            if reply is not None:
-                reply = reply + "\n\n" + search.format_sources(results)
+        reply = await try_direct_reply(
+            self, search.format_search_context(query, results)
+            + "\n\nBen's question: " + text)
+        if reply is not None:
+            reply = reply + "\n\n" + search.format_sources(results)
         if reply is None:
             lines = [f'Here is what I found for "{query}":']
             for item in results:
@@ -985,8 +991,10 @@ def run_check(cfg: dict, bot_name: str) -> int:
     token_env = bcfg["token_env"]
     token = os.environ.get(token_env)
     print(f"  {token_env}: {'set (not shown)' if token else 'NOT SET — cannot connect to Discord yet'}")
-    print(f"  GEMINI_API_KEY: {'set — direct-LLM mode on' if gemini_api_key() else 'not set — relay-only mode (Muse replies via outbox)'}")
+    print(f"  GEMINI_API_KEY: {'set — Gemini is the fallback LLM' if gemini_api_key() else 'not set — no Gemini fallback'}")
     print(f"  GEMINI_MODEL: {gemini_model(cfg)}")
+    print(f"  OPENCODE_API_KEY: {'set — OpenCode Go is the primary LLM' if opencode_api_key() else 'not set — Gemini is the primary LLM (if its key is set)'}")
+    print(f"  OPENCODE_MODEL: {opencode_model(cfg)}")
     print("  presence intent:  on in code — enable Presence Intent in the portal too")
     print("  members intent:   on in code — enable Server Members Intent in the portal too")
     _status = bcfg.get("status_activity") or {}
@@ -1006,7 +1014,7 @@ def run_check(cfg: dict, bot_name: str) -> int:
     print(f"  ElevenLabs TTS/STT: via custom.elevenlabs surrogate (no network call in --check)")
     print(f"  voice id:         {media.VOICE_IDS['jarvis']}")
     print(f"  image generation: model {media.IMAGE_GEN_MODEL} — Pollinations free tier first (no key); Gemini fallback when billing is on (~$0.034/image)")
-    print("  web search: Brave Search HTML, no key — live results fed to Gemini with sources")
+    print("  web search: Brave Search HTML, no key — live results fed to the direct LLM with sources")
     print("  video generation: Pollinations, needs a free API key (POLLINATIONS_API_KEY) — free signup at enter.pollinations.ai, free Quest credits, then ~$0.05/video")
     # Phase 2.3 live voice receive (voice.py, experimental, mocked-tested only).
     _v_ok, _v_reason = voice_mod.voice_available()

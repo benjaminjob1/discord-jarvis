@@ -180,24 +180,37 @@ the unit file itself.)
   `## reply` block and `bot-<bot>.log` for send errors. Replies are only
   sent once (tracked in `state-<bot>.json`).
 
-## Direct-LLM mode (phase 2 — text, built 4 Dec 2026)
+## Direct-LLM mode (phase 2 — text, built 4 Dec 2026; OpenCode Go primary since 6 Dec 2026)
 
-If `GEMINI_API_KEY` is set in the bot's environment, the bot answers Ben
-itself via the Gemini API (see `gemini.py`) instead of waiting for Muse to
+If `OPENCODE_API_KEY` is set in the bot's environment, the bot answers Ben
+itself via OpenCode Go (see `opencode.py`, default model `gemini-4-argon` —
+Gemini 4 Argon through Go's Gemini endpoint) instead of waiting for Muse to
 reply through the outbox file. The incoming message AND the bot's own reply
 are still appended to the inbox, so Muse keeps full visibility and can step
-in. If no key is set, or the Gemini call fails for any reason, the bot falls
-back to the relay: inbox + short ack (DM) or ✅ reaction (server channel),
-Muse replies via the outbox as before.
+in. If the OpenCode call fails, or the key is not set, the bot falls back to
+Gemini (see `gemini.py`); if that fails too, it falls back to the relay:
+inbox + short ack (DM) or ✅ reaction (server channel), Muse replies via
+the outbox as before.
 
-- `GEMINI_API_KEY` — Gemini API key from Google AI Studio. Never hardcode
-  it, never write it into a file; pass it in the environment.
+- `OPENCODE_API_KEY` — Personal API key from the OpenCode Console
+  (`oc_sk_...`, needs an active Go subscription on that workspace). Never
+  hardcode it, never write it into a file; pass it in the environment. Go
+  requires a stable session id per bot, sent as `x-opencode-session`
+  (`ses_discord-<bot>`); the code sets it, no config needed. Note Go is
+  built for coding agents and traffic is monitored — bot chat use is
+  off-label and could be cut off; that is why Gemini stays as fallback.
+- `OPENCODE_MODEL` — optional, default `gemini-4-argon` in `opencode.py`.
+  Any Go model id works (e.g. `claude-haiku-5-5`, `kimi-k3`); a
+  `opencode_model` key in `config.json` also works; the env var wins.
+- `GEMINI_API_KEY` — Gemini API key from Google AI Studio, now the fallback
+  LLM. Never hardcode it, never write it into a file; pass it in the
+  environment.
 - `GEMINI_MODEL` — optional, default `gemini-2.5-flash` (free tier). A
   `gemini_model` key in `config.json` also works; the env var wins.
   `run.sh` and `discord-jarvis.service` pin `gemini-3.5-flash-lite`
   (free tier, verified working live 4 Dec 2026), matching the Telegram
   launchers.
-- `./run.sh <bot> --check` reports whether the key is set and which model
+- `./run.sh <bot> --check` reports whether each key is set and which model
   will be used.
 
 ## Phase 2 — voice notes, photos, image generation, voice speak (built 4 Dec 2026)
@@ -209,12 +222,13 @@ visibility. The outbox poller and relay fallback are untouched.
 
 - **Voice notes** — send a voice/audio attachment (ogg/mp3/wav/m4a, up to
   ~5 MB) and it is transcribed with ElevenLabs Scribe v2, then lands in
-  the inbox as `[voice] <transcript>` and gets a direct Gemini reply if
-  the key is set, else the usual ack/reaction fallback. If transcription
+  the inbox as `[voice] <transcript>` and gets a direct-LLM reply if
+  a key is set, else the usual ack/reaction fallback. If transcription
   fails, the bot says so plainly.
-- **Photos** — send a photo (png/jpg/webp, up to ~5 MB) and Gemini vision
-  describes it; the inbox gets `[photo] <description>`. Needs
-  `GEMINI_API_KEY`; without it the bot says image description is off.
+- **Photos** — send a photo (png/jpg/webp, up to ~5 MB) and OpenCode
+  vision describes it (Gemini vision as fallback); the inbox gets
+  `[photo] <description>`. Needs `OPENCODE_API_KEY` or `GEMINI_API_KEY`;
+  without either the bot says image description is off.
 - **Image generation** — `/image ...`, or a message containing "generate
   an image", "make an image of", "draw me", "create an image of", or the
   same with "a pic" / "a picture" (e.g. "generate a pic pls"), generates
@@ -230,7 +244,7 @@ visibility. The outbox poller and relay fallback are untouched.
   video models spend paid balance only, ~$0.05 per 5 s clip).
 - **Web search** — `/search ...`, or a time-sensitive question ("what's
   the latest on ..."), searches the live web (Brave, no key) and answers
-  with sources, via Gemini when the key is set.
+  with sources, via the direct LLM when a key is set.
 - **Voice replies** — a voice note gets a voice reply (MP3 attachment) as
   well as the text; a typed message gets text only; `/voice <message>`
   forces a voice reply too (e.g. `/voice tell me a joke`).
@@ -245,8 +259,8 @@ visibility. The outbox poller and relay fallback are untouched.
   (`voice.py`, `test_voice.py`, 4 Dec 2026) — while joined, a
   `discord-ext-voice-recv` sink captures Ben's speech, chunks it on
   silence, transcribes via ElevenLabs Scribe (`media.stt_text`),
-  appends `[voice call] <transcript>` to the inbox, answers via Gemini
-  and speaks the reply with ElevenLabs TTS. Ben-only; every failure
+  appends `[voice call] <transcript>` to the inbox, answers via the
+  direct LLM and speaks the reply with ElevenLabs TTS. Ben-only; every failure
   mode degrades to the inbox/outbox relay and never kills the bot.
   Fragile: voice-recv is experimental upstream, and this VM needs the
   libopus `.so.0` workaround in `voice.ensure_opus_loaded()`. Test
@@ -277,7 +291,7 @@ them the member cache stays empty and no presence events arrive.
 - **Server questions** — "how many people are on the server", "who's
   online", "is Gareth online", "what is Gareth playing", "list the
   server members". Answers are built deterministically from
-  `guild.members`, so counts and names are exact — never a Gemini
+  `guild.members`, so counts and names are exact — never an LLM
   guess. Works in a server channel, or in a DM when the bot is in
   exactly one server. "me" / "am I" resolves to Ben. Unknown names get
   "I don't see anyone called X on the server." The question and the
