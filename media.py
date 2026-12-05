@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Media helpers for the NeonOtter / Jarvis Discord bots (phase 2).
+"""Media helpers for the Jarvis Discord bot (phase 2).
 
 Voice notes and photos in DMs / @mentions, image generation, and speaking
 direct-LLM replies into a voice channel.
 
   - TTS and STT go through ElevenLabs, using the same key as the
-    NeonOtter phone agent (custom.elevenlabs credential, via the
+    Jarvis phone agent (custom.elevenlabs credential, via the
     surrogate mechanism — see ~/workspace/custom-connectors/custom.elevenlabs/
     bin/elevenlabs.py). No new account, no new key.
   - Image description and image generation go through the Gemini API
@@ -49,9 +49,8 @@ import uuid
 
 log = logging.getLogger("media")
 
-# Both bots speak with the same voice, matching the NeonOtter phone agent.
+# This bot speaks with the same voice as the Jarvis phone agent.
 VOICE_IDS = {
-    "neonotter": "wDsJlOXPqcvIUKdLXjDs",
     "jarvis": "wDsJlOXPqcvIUKdLXjDs",
 }
 
@@ -312,7 +311,7 @@ def _pollinations_get(url: str, timeout: int, magic: bytes, kind: str) -> bytes 
     """One Pollinations GET; validates the response magic bytes so a
     rate-limit card or error page is never mistaken for media."""
     req = urllib.request.Request(url, method="GET",
-                                 headers={"User-Agent": "NeonOtter-bot/1.0"})
+                                 headers={"User-Agent": "Jarvis-bot/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
@@ -441,7 +440,7 @@ def _download_mp4(url: str, timeout: int = 120) -> bytes | None:
     """Download a video URL; MP4 bytes (ftyp magic) or None."""
     global last_error
     req = urllib.request.Request(url, method="GET",
-                                 headers={"User-Agent": "NeonOtter-bot/1.0"})
+                                 headers={"User-Agent": "Jarvis-bot/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:

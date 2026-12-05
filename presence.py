@@ -299,10 +299,6 @@ async def get_members(guild) -> list:
 # ---------------------------------------------------------------- greetings
 
 _GREET_LINES = {
-    "neonotter": {
-        "online": "Hey, you're back online! What are we getting into today?",
-        "game": "Oh nice — {activity}! Want me to look anything up about it, or just enjoy?",
-    },
     "jarvis": {
         "online": "Good to see you back online, sir.",
         "game": "I see you've started {activity}, sir. Shall I keep things ready in the meantime?",
@@ -354,6 +350,6 @@ class PresenceGreeter:
     @staticmethod
     def greet_line(bot_name: str, kind: str, activity: str | None) -> str:
         """In-character greeting for a due presence event."""
-        lines = _GREET_LINES.get(bot_name, _GREET_LINES["neonotter"])
+        lines = _GREET_LINES.get(bot_name, _GREET_LINES["jarvis"])
         template = lines.get(kind, lines["online"])
         return template.format(activity=activity or "")

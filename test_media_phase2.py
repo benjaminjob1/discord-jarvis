@@ -122,7 +122,7 @@ class FakeMessage:
         self.reactions.append(emoji)
 
 
-def make_bot(tmp, bot_name="neonotter"):
+def make_bot(tmp, bot_name="jarvis"):
     bot.init_paths(bot_name)
     bot.PATHS["inbox"] = Path(tmp) / f"inbox-{bot_name}.md"
     bot.PATHS["outbox"] = Path(tmp) / f"outbox-{bot_name}.md"
@@ -135,7 +135,7 @@ def make_bot(tmp, bot_name="neonotter"):
 
 
 def inbox_text(tmp):
-    p = Path(tmp) / "inbox-neonotter.md"
+    p = Path(tmp) / "inbox-jarvis.md"
     return p.read_text() if p.exists() else ""
 
 
@@ -463,9 +463,8 @@ async def run_tests():
     check("media: text parser joins parts",
           media._parse_text({"candidates": [{"content": {"parts": [
               {"text": "Hello "}, {"text": "there"}]}}]}) == "Hello there")
-    check("media: VOICE_IDS both set",
-          media.VOICE_IDS["neonotter"] == "wDsJlOXPqcvIUKdLXjDs"
-          and media.VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
+    check("media: VOICE_IDS set",
+          media.VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
     body, ctype = media._multipart_body({"model_id": "scribe_v2"}, "file",
                                         "audio.ogg", "audio/ogg", b"ABC")
     check("media: multipart body well-formed",

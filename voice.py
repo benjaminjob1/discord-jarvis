@@ -28,7 +28,7 @@ FRAGILE — read before trusting this:
 The shared media module (media.py, built in parallel) is imported lazily:
 media.tts_bytes(text, voice_id, model_id="eleven_turbo_v2_5") -> bytes|None
 media.stt_text(audio_bytes, mime="audio/ogg") -> str|None
-media.VOICE_IDS = {"neonotter": ..., "jarvis": ...}
+media.VOICE_IDS = {"jarvis": ...}
 If media.py is absent, voice receive still runs but STT/TTS return None and
 transcripts stay in the inbox for Muse to answer via the outbox (relay).
 """

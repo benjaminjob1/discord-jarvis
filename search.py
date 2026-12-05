@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Free, no-key web search for the NeonOtter / Jarvis bots.
+"""Free, no-key web search for the Jarvis bot.
 
 The bots have no web search, and Gemini search grounding is blocked on
 the free Gemini key (verified 4 Dec 2026). This module fills the gap

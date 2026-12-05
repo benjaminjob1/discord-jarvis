@@ -2,10 +2,8 @@
 """Jarvis Discord bridge bot — phase 1 (text) + phase 2
 (voice notes, photos, image generation, voice-channel speak).
 
-The Jarvis bot application, one process. The NeonOtter bot is a separate
-application with its own repo (benjaminjob1/discord-neonotter) sharing this
-same engine code; each bot has its own token and its own bridge files, so
-the two conversations never mix.
+The Jarvis bot application, one process. It has its own token and
+its own bridge files.
 
   inbox-<bot>.md   — bot appends Ben's incoming Discord messages here.
                      Muse reads this file.
@@ -59,7 +57,6 @@ other user is ignored and logged. No admin/mod powers, no deleting messages.
 
 Config: config.json in this directory, overridden by environment variables.
 Tokens come from the environment only, never from a file:
-  DISCORD_TOKEN_NEONOTTER   (NeonOtter's bot token)
   DISCORD_TOKEN_JARVIS      (Jarvis's bot token)
   BEN_DISCORD_ID            (Ben's Discord user id; see README)
 
@@ -71,9 +68,7 @@ env (e.g. the GCP VM) means a direct connection. Proxy credentials are
 never logged or written to a file.
 
 Usage:
-  ./run.sh neonotter [--check]   # start NeonOtter (or validate setup)
   ./run.sh jarvis [--check]      # start Jarvis
-  ./supervise.sh neonotter       # keep NeonOtter running, restarting on crashes
   ./supervise.sh jarvis          # same for Jarvis
 """
 
@@ -107,7 +102,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "bot.log"
 
-BOT_NAMES = ("neonotter", "jarvis")
+BOT_NAMES = ("jarvis",)
 
 # Phase 2 media limits (see media.py).
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # ~5 MB per attachment
@@ -151,13 +146,6 @@ def load_config() -> dict:
         "ben_discord_id": None,
         "poll_seconds": 2,
         "bots": {
-            "neonotter": {
-                "name": "NeonOtter",
-                "persona": "Muse — the main assistant, same as in the main chat. Casual, direct, a bit playful.",
-                "token_env": "DISCORD_TOKEN_NEONOTTER",
-                "ack_dm": "Noted — passing that on.",
-                "status_activity": {"type": "playing", "name": "in VR worlds"},
-            },
             "jarvis": {
                 "name": "Jarvis",
                 "persona": "J.A.R.V.I.S. from the Iron Man films — polite, dry-witted British butler, calls Ben 'sir'.",
@@ -190,7 +178,6 @@ def status_activity(bot_cfg: dict):
     """Per-bot status line shown when the bot comes online, from
     config.json ("status_activity": {"type", "name"}).
 
-    {"type": "playing", "name": "in VR worlds"} -> Playing in VR worlds.
     {"type": "listening", "name": "sir"} -> Listening to sir.
     Also supports watching / streaming / competing / custom. Unknown type
     or missing/empty name -> None (no status set).
@@ -414,8 +401,8 @@ class BridgeBot(discord.Client):
 
     async def on_ready(self) -> None:
         self.log.info("Logged in as %s (id %s)", self.user, self.user.id)
-        # Per-bot status line (config-driven): NeonOtter "Playing in VR
-        # worlds", Jarvis "Listening to sir". Never fatal if it fails.
+        # Status line (config-driven): Jarvis "Listening to sir".
+        # Never fatal if it fails.
         activity = status_activity(self.bot_cfg)
         if activity is not None:
             try:
@@ -985,7 +972,7 @@ class BridgeBot(discord.Client):
 def run_check(cfg: dict, bot_name: str) -> int:
     init_paths(bot_name)
     bcfg = bot_config(cfg, bot_name)
-    print(f"NeonOtter/Jarvis Discord bot — setup check ({bcfg['name']})")
+    print(f"Jarvis Discord bot — setup check ({bcfg['name']})")
     print(f"  directory:      {BASE_DIR}")
     print(f"  config.json:    {'ok' if CONFIG_PATH.exists() else 'MISSING (defaults used)'}")
     print(f"  inbox file:     {'ok' if PATHS['inbox'].exists() else 'MISSING'} ({PATHS['inbox'].name})")
@@ -1017,7 +1004,7 @@ def run_check(cfg: dict, bot_name: str) -> int:
     ffmpeg = shutil.which("ffmpeg")
     print(f"  ffmpeg (voice):   {ffmpeg or 'MISSING — TTS playback needs ffmpeg at /usr/bin/ffmpeg'}")
     print(f"  ElevenLabs TTS/STT: via custom.elevenlabs surrogate (no network call in --check)")
-    print(f"  voice ids:        neonotter/jarvis -> {media.VOICE_IDS['neonotter']} (both)")
+    print(f"  voice id:         {media.VOICE_IDS['jarvis']}")
     print(f"  image generation: model {media.IMAGE_GEN_MODEL} — Pollinations free tier first (no key); Gemini fallback when billing is on (~$0.034/image)")
     print("  web search: Brave Search HTML, no key — live results fed to Gemini with sources")
     print("  video generation: Pollinations, needs a free API key (POLLINATIONS_API_KEY) — free signup at enter.pollinations.ai, free Quest credits, then ~$0.05/video")
@@ -1041,9 +1028,9 @@ def run_check(cfg: dict, bot_name: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NeonOtter / Jarvis Discord bridge bot")
-    parser.add_argument("bot", nargs="?", default="neonotter", choices=BOT_NAMES,
-                        help="which bot to run (default: neonotter)")
+    parser = argparse.ArgumentParser(description="Jarvis Discord bridge bot")
+    parser.add_argument("bot", nargs="?", default="jarvis", choices=BOT_NAMES,
+                        help="which bot to run (default: jarvis)")
     parser.add_argument("--check", action="store_true",
                         help="validate setup without connecting to Discord")
     args = parser.parse_args(argv)

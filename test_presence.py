@@ -156,26 +156,24 @@ def main() -> int:
           greeter.check(other_off, other_on, "999", now=2000.0) is None)
     check("greeter: going offline never greets",
           greeter.check(ben_on, ben_off, "999", now=2000.0) is None)
-    check("greeter: NeonOtter line", "playing Green Hell VR" in
-          presence.PresenceGreeter.greet_line("neonotter", "game", "playing Green Hell VR"))
     check("greeter: Jarvis line calls Ben sir",
           "sir" in presence.PresenceGreeter.greet_line("jarvis", "game", "playing Green Hell VR"))
 
     # --- 6. intents on in code ----------------------------------------------
     cfg = bot.load_config()
     cfg["ben_discord_id"] = "999"
-    client = bot.BridgeBot(cfg, "neonotter")
+    client = bot.BridgeBot(cfg, "jarvis")
     check("intents: presences on", client.intents.presences is True)
     check("intents: members on", client.intents.members is True)
     check("intents: message_content on", client.intents.message_content is True)
 
     # --- 7. on_message answers a server question (no Gemini) -----------------
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("neonotter")
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-neonotter.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-neonotter.md"
-        bot.PATHS["state"] = Path(tmp) / "state-neonotter.json"
-        client = bot.BridgeBot(cfg, "neonotter")
+        bot.init_paths("jarvis")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
+        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
+        client = bot.BridgeBot(cfg, "jarvis")
         client.gemini_key = ""
         client._connection.user = SimpleNamespace(id=12345)
         sent = []
@@ -266,8 +264,6 @@ def main() -> int:
         return (act is not None and str(act.type) == want_type
                 and act.name == want_name)
 
-    check("status: NeonOtter on_ready sets Playing in VR worlds",
-          asyncio.run(_on_ready_case("neonotter", "ActivityType.playing", "in VR worlds")))
     check("status: Jarvis on_ready sets Listening to sir",
           asyncio.run(_on_ready_case("jarvis", "ActivityType.listening", "sir")))
 

@@ -21,11 +21,11 @@ def main() -> int:
     failures = 0
 
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("neonotter")
+        bot.init_paths("jarvis")
         # Point the bridge files at the temp dir.
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-neonotter.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-neonotter.md"
-        bot.PATHS["state"] = Path(tmp) / "state-neonotter.json"
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
+        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
 
         # 1. Inbox block formats and parses back.
         block = bot.format_inbox_block("m-test123", "Ben (id 999)", "999", "dm",
@@ -78,19 +78,19 @@ def main() -> int:
     for name in bot.BOT_NAMES:
         bcfg = bot.bot_config(cfg, name)
         assert bcfg["token_env"] and bcfg["name"], name
-    print("ok: both bot configs load (neonotter, jarvis)")
+    print("ok: bot config loads (jarvis)")
 
     # 6. Server @mention rule: Ben needs no @mention, others still do.
     # Handlers are exercised with fake messages; GEMINI_API_KEY is unset in
     # this process, so direct replies are None and nothing goes to the net.
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("neonotter")
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-neonotter.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-neonotter.md"
-        bot.PATHS["state"] = Path(tmp) / "state-neonotter.json"
+        bot.init_paths("jarvis")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
+        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
         cfg = bot.load_config()
         cfg["ben_discord_id"] = "999"
-        client = bot.BridgeBot(cfg, "neonotter")
+        client = bot.BridgeBot(cfg, "jarvis")
         client.gemini_key = ""  # relay-only: no network in tests
         # Fake the logged-in bot user so @mentions can be detected.
         fake_self = SimpleNamespace(id=12345)
@@ -154,7 +154,7 @@ def main() -> int:
         msg.guild = None
         asyncio.run(client.on_message(msg))
         assert "hello in dm" in inbox_text()
-        assert sent == ["Noted — passing that on."]
+        assert sent == ["Very good, sir — passing that on."]
         print("ok: DM from Ben without @mention -> processed")
 
     print(f"{'ALL TESTS PASSED' if failures == 0 else 'FAILURES: ' + str(failures)}")

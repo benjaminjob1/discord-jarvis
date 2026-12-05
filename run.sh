@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start one Discord bridge bot: ./run.sh neonotter | ./run.sh jarvis
+# Start the Jarvis Discord bridge bot: ./run.sh [--check]
 # Pass --check to validate setup without connecting.
 # Needs the bot's token in the environment (never in a file).
 set -e

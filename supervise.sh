@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Watchdog for one Discord bridge bot: ./supervise.sh neonotter|jarvis
+# Watchdog for the Jarvis Discord bridge bot: ./supervise.sh
 # Restarts the bot if it crashes. If the bot's token is not set, it logs
 # why and exits instead of restart-looping — the bot cannot log in without
 # a token, and looping would just burn log space.
@@ -20,7 +20,7 @@ if [ -z "$TOKEN" ]; then
   exit 1
 fi
 
-export DISCORD_TOKEN_NEONOTTER DISCORD_TOKEN_JARVIS
+export DISCORD_TOKEN_JARVIS
 echo "$(date -u +%FT%TZ) supervise[$BOT]: starting bot watchdog" | tee -a "$LOG"
 while true; do
   if [ -f "STOP-$BOT" ]; then

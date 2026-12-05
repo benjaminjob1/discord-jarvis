@@ -4,32 +4,25 @@
 > login yet — see the main chat for the current state. The Telegram
 > pair (`telegram-bots` repo) is live.
 
-Talk to Jarvis on Discord. The NeonOtter bot is a separate
-application in its own repo (`benjaminjob1/discord-neonotter`)
-sharing this same engine code (`bot.py`); each bot has its own token
-and its own bridge files so the two conversations never mix.
+Talk to Jarvis on Discord. This bot has its own token and its own bridge files.
 
-## The full set — four bots
+## The Jarvis bots
 
-Ben asked for bots on Discord **and** Telegram, two personas each:
+There is a matching Jarvis bot on Telegram too:
 
 | Bot | Platform | Code | Token env var |
 | --- | --- | --- | --- |
-| NeonOtter | Discord | `~/workspace/discord-neonotter/` (sibling repo) | `DISCORD_TOKEN_NEONOTTER` |
 | Jarvis | Discord | `~/workspace/discord-jarvis/` (this project) | `DISCORD_TOKEN_JARVIS` |
-| NeonOtter | Telegram | `~/workspace/telegram-bot/` | `TELEGRAM_TOKEN_NEONOTTER` |
 | Jarvis | Telegram | `~/workspace/telegram-bot/` | `TELEGRAM_TOKEN_JARVIS` |
 
-This README covers this Discord bot in full; the sibling bot's repo
-covers the other one the same way. The Telegram pair lives
+This README covers this Discord bot in full. The Telegram bot lives
 in `~/workspace/telegram-bot/README.md` (same bridge design, tokens from
 BotFather instead of the Developer Portal).
 
-## What the Discord bots do
+## What this Discord bot does
 
-- **1:1 DMs with Ben** — DM either bot and it passes the message to Muse.
-  In DMs it replies "Noted — passing that on." (NeonOtter) or "Very good,
-  sir — passing that on." (Jarvis) so Ben knows the message landed.
+- **1:1 DMs with Ben** — DM the bot and it passes the message to Muse.
+  In DMs it replies "Very good, sir — passing that on." so Ben knows the message landed.
 - **Server channels, on @mention** — add the bot to a server, @mention it
   in a channel, and it passes that message on too. It reacts ✅ to the
   message so Ben knows it was picked up. It ignores everything else.
@@ -40,9 +33,8 @@ BotFather instead of the Developer Portal).
 - **Presence greetings (phase 3)** — when Ben comes online or starts a
   game, the bot sends him one brief in-character DM about it (at most
   once an hour per game). Only Ben, never other members unprompted.
-- **Status line** — NeonOtter shows "Playing in VR worlds", Jarvis
-  shows "Listening to sir" (per-bot, from `status_activity` in
-  `config.json`).
+- **Status line** — Jarvis shows "Listening to sir" (from
+  `status_activity` in `config.json`).
 - **Group DMs are NOT supported.** Discord does not let bots join group
   DMs at all — that is a platform limit, not a bug in this bot. Use a
   server channel (above), a 1:1 DM, or the Telegram bots instead.
@@ -52,10 +44,10 @@ BotFather instead of the Developer Portal).
 There is no API to chat with this Muse instance directly, so the bridge is
 a pair of files per bot:
 
-- `inbox-neonotter.md` / `inbox-jarvis.md` — the bot appends Ben's incoming
+- `inbox-jarvis.md` — the bot appends Ben's incoming
   messages here, one block each (`## msg m-...`, with timestamp, author,
   where it came from, and the text). Muse reads these files.
-- `outbox-neonotter.md` / `outbox-jarvis.md` — Muse appends reply blocks
+- `outbox-jarvis.md` — Muse appends reply blocks
   here. The bot polls every 2 seconds and sends each reply once (sent ids
   are recorded in `state-<bot>.json`, so a reply is never sent twice).
 
@@ -72,25 +64,21 @@ Hello, Ben.
 
 `to: dm` sends a DM to Ben; `to: <channel id>` posts in that server
 channel. Anything outside a `## reply` block is ignored. Muse replies as
-the right persona — NeonOtter as Muse, Jarvis in character (polite,
-dry-witted, calls Ben "sir").
+Jarvis — in character (polite, dry-witted, calls Ben "sir").
 
 ## Setup — what Ben needs to do
 
-Do these steps **twice**, once for NeonOtter and once for Jarvis. Each
-needs its own application and its own token.
+This bot needs its own application and its own token.
 
 ### 1. Create the applications (Discord Developer Portal)
 
 1. Go to https://discord.com/developers/applications and sign in.
-2. **New Application** → name it `NeonOtter` → Create. Repeat for a second
-   application named `Jarvis`.
-3. In each application, go to **Bot** in the left menu → **Reset Token** →
-   copy the token. (Do this for both. Tokens are secret — see "Handing
-   over the tokens" below.)
+2. **New Application** → name it `Jarvis` → Create.
+3. In the application, go to **Bot** in the left menu → **Reset Token** →
+   copy the token. (Tokens are secret — see "Handing over the tokens" below.)
 4. On the same **Bot** page, under **Privileged Gateway Intents**, turn ON
    **Message Content Intent**, **Presence Intent** and **Server Members
-   Intent**. The bots cannot read message text without Message Content
+   Intent**. The bot cannot read message text without Message Content
    Intent; the presence/member features (phase 3) need the other two.
 5. Still on the **Bot** page, make sure **Public Bot** is OFF (just Ben
    for now — only the application owner can add a private bot to a
@@ -101,10 +89,10 @@ needs its own application and its own token.
    refuses every invite with "Integration requires code grant". Only
    turn it on if a web app needing Discord login is built later.
 
-### 2. Invite each bot to a server (optional, only for server mentions)
+### 2. Invite the bot to a server (optional, only for server mentions)
 
 DMs work as soon as the bot exists — no invite needed. For server
-channels, invite each bot with this URL (replace `APP_ID` with the
+channels, invite the bot with this URL (replace `APP_ID` with the
 Application ID from the application's **General Information** page):
 
 ```
@@ -112,25 +100,24 @@ https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot&permissions=3247
 ```
 
 Permissions `3247168` = View Channel + Send Messages + Add Reactions + Read Message History + Attach Files + Connect + Speak. That is all the bots need — no admin, no moderation, no
-message deletion. Pick the server, authorise, done. Do it once per bot.
+message deletion. Pick the server, authorise, done.
 
 ### 3. Ben's Discord user id
 
-The bots only talk to Ben, matched by user id. To find it:
+The bot only talks to Ben, matched by user id. To find it:
 
 1. In Discord, **Settings → Advanced → turn on Developer Mode**.
 2. Right-click Ben's own name anywhere → **Copy User ID**.
 3. Give that number to Muse (it is not secret) so it can go in
    `config.json` as `ben_discord_id` — or set the `BEN_DISCORD_ID`
-   environment variable. Until it is set, the bots log incoming messages
-   (including the sender's id) but reply to nobody.
+   environment variable. Until it is set, the bot logs incoming messages
+   (including the sender's id) but replies to nobody.
 
 ### 4. Handing over the tokens (Secure Vault — never in chat)
 
 Never paste a bot token in chat, and never write one into a file. Ben
-hands each token to Muse through the **Secure Vault** capture flow, and
-Muse places it in the service environment as `DISCORD_TOKEN_NEONOTTER`
-and `DISCORD_TOKEN_JARVIS`. The code only ever reads tokens from the
+hands the token to Muse through the **Secure Vault** capture flow, and
+Muse places it in the service environment as `DISCORD_TOKEN_JARVIS`. The code only ever reads tokens from the
 environment (`os.environ`); there is no token anywhere on disk.
 
 ## Running the bots
@@ -165,12 +152,12 @@ the unit file itself.)
 
 ## Safety
 
-- Each bot only responds to Ben (by Discord user id). Everyone else is
+- This bot only responds to Ben (by Discord user id). Everyone else is
   ignored and logged — the log line includes their user id, which is how
   Ben finds his own id if it is not set yet.
 - No admin/mod powers, no message deletion, no reading channels it was
   not mentioned in (it only acts on DMs and messages that @mention it).
-- The bots never send anything except Muse's outbox replies, direct-LLM
+- The bot never sends anything except Muse's outbox replies, direct-LLM
   replies, generated images, the short DM acknowledgement, presence
   greetings to Ben only (phase 3, DM, rate-limited), and (in a
   voice channel) spoken direct-LLM replies.
@@ -250,7 +237,7 @@ visibility. The outbox poller and relay fallback are untouched.
 - **Voice-channel speak** — type `!join` in a server channel and the bot
   joins the voice channel Ben is currently in (stays until `!leave`).
   While joined, direct-LLM replies are ALSO spoken via ElevenLabs TTS
-  (voice `wDsJlOXPqcvIUKdLXjDs` for both bots, matching the NeonOtter
+  (voice `wDsJlOXPqcvIUKdLXjDs`, matching the Jarvis
   phone agent) in addition to being sent as text. Needs PyNaCl (in
   `requirements.txt`) and FFmpeg (`/usr/bin/ffmpeg`). Join/leave errors
   are logged and answered with a plain message.
@@ -298,18 +285,16 @@ them the member cache stays empty and no presence events arrive.
 - **Presence greetings** — `on_presence_update` watches for Ben (only
   Ben, matched by `ben_discord_id`) coming online or starting a
   game/activity, and sends one brief in-character DM about it:
-  NeonOtter playful ("Oh nice — playing Green Hell VR! …"), Jarvis dry
-  and in character ("I see you've started playing Green Hell VR,
+  Jarvis dry and in character ("I see you've started playing Green Hell VR,
   sir. …"). Rate-limited to once per hour per game
   (`PresenceGreeter`, cooldown in `presence.py`), so a game session is
   greeted once and coming online at most hourly. If Ben's DMs are
   closed it falls back to the last channel he spoke in. Every greeting
   is logged in the inbox as `[presence] …`. Other members' presence
   changes are ignored entirely.
-- **Status line** — on connect (`on_ready` → `change_presence`) each
-  bot sets its own status from `status_activity` in `config.json`:
-  NeonOtter `{"type": "playing", "name": "in VR worlds"}` → "Playing
-  in VR worlds"; Jarvis `{"type": "listening", "name": "sir"}` →
+- **Status line** — on connect (`on_ready` → `change_presence`) the
+  bot sets its status from `status_activity` in `config.json`:
+  Jarvis `{"type": "listening", "name": "sir"}` →
   "Listening to sir". Playing / listening / watching / streaming /
   competing / custom are supported; unknown type or empty name means
   no status is set. `./run.sh <bot> --check` prints the configured

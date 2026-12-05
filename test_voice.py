@@ -35,7 +35,7 @@ class FakeMedia:
     def __init__(self, stt="hello there", tts=b"FAKE-MP3"):
         self.stt_text_result = stt
         self.tts_result = tts
-        self.VOICE_IDS = {"neonotter": "v-neo", "jarvis": "v-jar"}
+        self.VOICE_IDS = {"jarvis": "v-jar"}
         self.stt_calls = []
         self.tts_calls = []
 
@@ -84,14 +84,14 @@ class FakeVC:
 class FakeBot:
     def __init__(self, tmp: Path):
         self.ben_id = BEN_ID
-        self.bot_name = "neonotter"
+        self.bot_name = "jarvis"
         self.loop = asyncio.get_event_loop()
         self.voice_session = None
         self.voice_client = None
         self._voice_client = None
         self.user = SimpleNamespace(id=777)
-        botmod.init_paths("neonotter")
-        botmod.PATHS["inbox"] = tmp / "inbox-neonotter.md"
+        botmod.init_paths("jarvis")
+        botmod.PATHS["inbox"] = tmp / "inbox-jarvis.md"
         botmod.PATHS["inbox"].write_text("")
         self.inbox_path = botmod.PATHS["inbox"]
 
@@ -102,7 +102,7 @@ class FakeBot:
 
     def append_voice_reply(self, where, text):
         botmod.append_inbox(botmod.format_inbox_block(
-            botmod.new_msg_id(), "NeonOtter (voice reply)", 777, where,
+            botmod.new_msg_id(), "Jarvis (voice reply)", 777, where,
             f"[voice call] {text}"))
 
 
@@ -157,7 +157,7 @@ async def test_full_loop(tmp):
     check("inbox has [voice call] transcript", "[voice call] hello there" in inbox)
     check("inbox has [voice call] reply", "[voice call] reply to: hello there" in inbox)
     check("STT got WAV bytes", media.stt_calls and media.stt_calls[0][1] == "audio/wav")
-    check("TTS called with bot voice", media.tts_calls == [("reply to: hello there", "v-neo")])
+    check("TTS called with bot voice", media.tts_calls == [("reply to: hello there", "v-jar")])
     check("TTS audio played into vc", len(vc.played) == 1)
 
 
@@ -207,7 +207,7 @@ async def test_failure_modes(tmp):
     # media.py now exists in this repo (parallel build): load_media finds it.
     check("load_media finds the real shared media module",
           voice.load_media() is not None
-          and voice.load_media().VOICE_IDS["neonotter"] == "wDsJlOXPqcvIUKdLXjDs")
+          and voice.load_media().VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
 
 
 async def test_session_attach(tmp):

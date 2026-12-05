@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct-LLM mode for the NeonOtter / Jarvis bridge bots (phase 2).
+"""Direct-LLM mode for the Jarvis bridge bot (phase 2).
 
 When GEMINI_API_KEY is set, the bot answers Ben itself via the Gemini API
 instead of waiting for Muse to reply through the outbox file. The incoming
@@ -31,12 +31,6 @@ DEFAULT_MODEL = "gemini-2.5-flash"
 TIMEOUT_SECONDS = 20
 
 SYSTEM_PROMPTS = {
-    "neonotter": (
-        "You are NeonOtter, a playful dark navy cyber-otter and Ben's AI "
-        "assistant, building VR worlds and avatars. You are chatting with "
-        "Ben, your owner, on Telegram/Discord. Be concise, casual, direct, "
-        "and a bit playful. Keep replies short unless he asks for detail."
-    ),
     "jarvis": (
         "You are J.A.R.V.I.S., a polite, dry-witted, refined British "
         "butler-style AI assistant. You are chatting with Ben, whom you "
