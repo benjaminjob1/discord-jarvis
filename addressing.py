@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Addressing rules shared by the bridge bots (Telegram and Discord).
+
+Pure functions, no I/O: group/server gating helpers and "tell Muse"
+forwarding detection. The caller passes its own bot's names — this
+module never names a bot itself, so the same file is used by every bot.
+
+Group rule (6 Dec 2026): in a group or server channel a bot replies
+only when the message is addressed to IT specifically — by name, by
+@mention, or as a reply to one of its own messages. A message naming
+the other bot, or neither bot, gets silence. DMs are unchanged: the bot
+always replies there. Only Ben is ever answered (the caller's allowlist
+still applies first).
+
+"tell Muse" rule (6 Dec 2026): when Ben says "tell Muse ...", "ask
+Muse ...", "pass this on to Muse ..." (or the same with "main" / "the
+main one" as the target), the bot must NOT generate a reply. The
+message is forwarded to main Muse through the existing inbox relay and
+the bot sends only its short acknowledgement. "Tell <bot>" without
+"muse" or "main" is just addressing the bot, not forwarding.
+"""
+
+from __future__ import annotations
+
+import re
+
+# Verbs that start a forward-to-Muse request, after an optional greeting
+# ("hi", "hey"), "please", and "could/can you".
+_TELL_MUSE_RE = re.compile(
+    r"^\s*(?:(?:hi|hey|hello)[, ]+)?(?:please\s+)?"
+    r"(?:(?:could|can) you\s+)?"
+    r"(tell|ask|pass|forward)\b.{0,60}?\b(muse|main)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Questions ABOUT Muse are not forwards ("tell me about Muse" asks the
+# bot, it does not ask it to relay).
+_NOT_A_FORWARD_RES = (
+    re.compile(r"^\s*(?:(?:hi|hey|hello)[, ]+)?(?:please\s+)?tell me about\b",
+               re.IGNORECASE),
+    re.compile(r"^\s*(?:(?:hi|hey|hello)[, ]+)?(?:please\s+)?ask me about\b",
+               re.IGNORECASE),
+)
+
+
+def contains_bot_name(text: str, names) -> bool:
+    """True if any of `names` appears in `text` as a whole word or phrase,
+    case-insensitive. "jarvis" matches "Jarvis what can you do";
+    "jarvis" does not match "jarvisbot"."""
+    if not text:
+        return False
+    for name in names:
+        if not name:
+            continue
+        if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)",
+                     text, re.IGNORECASE):
+            return True
+    return False
+
+
+def strip_leading_name(text: str, names) -> str:
+    """Strip one leading bot name from `text` ("Jarvis, tell Muse ..."
+    -> "tell Muse ..."), plus a trailing comma/colon and space. Only the
+    start of the message is touched; names later in the text are kept."""
+    if not text:
+        return text
+    stripped = text.strip()
+    for name in sorted(names, key=len, reverse=True):
+        if not name:
+            continue
+        match = re.match(r"(?i)" + re.escape(name) + r"\s*[:,]?\s*",
+                         stripped)
+        if match:
+            return stripped[match.end():]
+    return stripped
+
+
+def detect_tell_muse(text: str) -> bool:
+    """True if `text` asks the bot to forward something to main Muse:
+    "tell Muse ...", "tell main Muse ...", "tell <bot> main ...",
+    "tell the main one ...", "ask Muse ...", "pass this on to Muse ...",
+    "forward this to Muse ...", with an optional "please" / "could you"
+    / greeting in front. False for anything else, including "tell
+    <bot> ..." with no muse/main target and questions about Muse."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if any(p.search(stripped) for p in _NOT_A_FORWARD_RES):
+        return False
+    return bool(_TELL_MUSE_RE.search(stripped))

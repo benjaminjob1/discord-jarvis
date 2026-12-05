@@ -185,7 +185,7 @@ def main() -> int:
         msg = SimpleNamespace(
             author=SimpleNamespace(bot=False, id=999, voice=None),
             guild=guild, channel=SimpleNamespace(name="general", id=123, send=_send),
-            content="how many people are on the server?",
+            content="Jarvis, how many people are on the server?",
             mentions=[], attachments=[],
             add_reaction=lambda emoji: asyncio.sleep(0),
         )
@@ -195,6 +195,19 @@ def main() -> int:
         inbox = bot.PATHS["inbox"].read_text() if bot.PATHS["inbox"].exists() else ""
         check("on_message: question + reply logged in inbox",
               "how many people are on the server?" in inbox and "There are 5 people" in inbox)
+        before = inbox
+        sent.clear()
+        msg2 = SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=999, voice=None),
+            guild=guild, channel=SimpleNamespace(name="general", id=123, send=_send),
+            content="how many people are on the server?",
+            mentions=[], attachments=[],
+            add_reaction=lambda emoji: asyncio.sleep(0),
+        )
+        asyncio.run(client.on_message(msg2))
+        inbox = bot.PATHS["inbox"].read_text() if bot.PATHS["inbox"].exists() else ""
+        check("on_message: bare server question ignored (no addressing)",
+              sent == [] and inbox == before, repr(sent))
 
     # --- 8. on_presence_update greets Ben by DM, once ------------------------
     with tempfile.TemporaryDirectory() as tmp:

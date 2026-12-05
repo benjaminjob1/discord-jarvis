@@ -368,23 +368,34 @@ async def run_tests():
         check("video: inbox notes it", "[video] a dark navy cyber-otter waving" in inbox_text(tmp))
         media.generate_video = orig_vid
 
-        # --- 7. !join / !leave with a fake voice channel ---
+        # --- 7. !join / !leave with a fake voice channel. In a server
+        # channel these need addressing too (6 Dec 2026 rule): "Jarvis
+        # !join" works, bare "!join" is ignored (see 7b below).
+        b = make_bot(tmp)
+        vc_channel = FakeVoiceChannel()
+        author = FakeAuthor(voice=FakeVoiceState(channel=vc_channel))
+        msg = FakeMessage(author, content="Jarvis !join", guild=FakeGuild())
+        await b.on_message(msg)
+        check("!join connects", b._voice_client is vc_channel.client)
+        check("!join confirms in channel",
+              msg.channel.sent and "Joined voice-room" in msg.channel.sent[0][0])
+        msg2 = FakeMessage(author, content="Jarvis !leave", guild=FakeGuild())
+        await b.on_message(msg2)
+        check("!leave disconnects", vc_channel.client.disconnected and b._voice_client is None)
+
+        # --- 7b. Bare "!join" in a server channel is ignored now.
         b = make_bot(tmp)
         vc_channel = FakeVoiceChannel()
         author = FakeAuthor(voice=FakeVoiceState(channel=vc_channel))
         msg = FakeMessage(author, content="!join", guild=FakeGuild())
         await b.on_message(msg)
-        check("!join connects", b._voice_client is vc_channel.client)
-        check("!join confirms in channel",
-              msg.channel.sent and "Joined voice-room" in msg.channel.sent[0][0])
-        msg2 = FakeMessage(author, content="!leave", guild=FakeGuild())
-        await b.on_message(msg2)
-        check("!leave disconnects", vc_channel.client.disconnected and b._voice_client is None)
+        check("bare !join in server ignored", b._voice_client is None
+              and not msg.channel.sent)
 
         # --- 8. !join when Ben is not in a voice channel ---
         b = make_bot(tmp)
         msg = FakeMessage(FakeAuthor(voice=FakeVoiceState(channel=None)),
-                          content="!join", guild=FakeGuild())
+                          content="Jarvis !join", guild=FakeGuild())
         await b.on_message(msg)
         check("!join with no channel: plain message",
               msg.channel.sent and "not in a voice channel" in msg.channel.sent[0][0])

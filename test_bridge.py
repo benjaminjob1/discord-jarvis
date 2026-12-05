@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Offline tests for the Discord bridge file protocol.
 
-Tests format/parse round-trips, sent-tracking, and the server @mention
-rule (Ben needs no @mention in a server channel; anyone else still does)
-without connecting to Discord. Run: .venv/bin/python test_bridge.py
+Tests format/parse round-trips, sent-tracking, and the server addressing
+rule (6 Dec 2026: in a server channel the bot replies only when addressed
+to IT by name, @mention, or reply to one of its own messages) without
+connecting to Discord. Run: .venv/bin/python test_bridge.py
 """
 
 import asyncio
@@ -80,7 +81,9 @@ def main() -> int:
         assert bcfg["token_env"] and bcfg["name"], name
     print("ok: bot config loads (jarvis)")
 
-    # 6. Server @mention rule: Ben needs no @mention, others still do.
+    # 6. Server addressing rule (6 Dec 2026): in a server channel the bot
+    # replies ONLY when addressed to IT — by name, @mention, or reply to
+    # one of its own messages. Ben's unaddressed messages are ignored too.
     # Handlers are exercised with fake messages; GEMINI_API_KEY is unset in
     # this process, so direct replies are None and nothing goes to the net.
     with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +103,7 @@ def main() -> int:
             p = bot.PATHS["inbox"]
             return p.read_text() if p.exists() else ""
 
-        def server_message(author_id, content, mentions=None):
+        def server_message(author_id, content, mentions=None, reference=None):
             sent = []
             reactions = []
 
@@ -118,16 +121,17 @@ def main() -> int:
                 content=content,
                 mentions=mentions or [],
                 attachments=[],
+                reference=reference,
                 add_reaction=_react,
             )
             return msg, sent, reactions
 
-        # 6a. Ben, no @mention -> processed (relayed to inbox, ✅ fallback).
-        msg, _, reactions = server_message(999, "hello bot")
+        # 6a. Ben, no addressing -> ignored (new rule).
+        before = inbox_text()
+        msg, sent, reactions = server_message(999, "hello bot")
         asyncio.run(client.on_message(msg))
-        assert "hello bot" in inbox_text()
-        assert reactions == ["✅"]
-        print("ok: server message from Ben without @mention -> processed")
+        assert inbox_text() == before and sent == [] and reactions == []
+        print("ok: server message from Ben without addressing -> ignored")
 
         # 6b. Non-Ben, no @mention -> ignored.
         before = inbox_text()
@@ -157,9 +161,108 @@ def main() -> int:
         assert sent == ["Very good, sir — passing that on."]
         print("ok: DM from Ben without @mention -> processed")
 
+        # 6f. Ben by name -> processed (leading name stripped).
+        msg, _, _ = server_message(999, "Jarvis hello there")
+        asyncio.run(client.on_message(msg))
+        assert "hello there" in inbox_text()
+        assert "Jarvis hello there" not in inbox_text()
+        print("ok: server message from Ben by name -> processed (name stripped)")
+
+        # 6g. Ben naming the OTHER bot -> ignored.
+        before = inbox_text()
+        msg, _, _ = server_message(999, "OtherBot hello there")
+        asyncio.run(client.on_message(msg))
+        assert inbox_text() == before
+        print("ok: server message from Ben naming the other bot -> ignored")
+
+        # 6h. Ben replying to one of this bot's own messages -> processed.
+        ref = SimpleNamespace(resolved=SimpleNamespace(author=fake_self),
+                              message_id=555)
+        msg, _, _ = server_message(999, "and another thing", reference=ref)
+        asyncio.run(client.on_message(msg))
+        assert "and another thing" in inbox_text()
+        print("ok: server message from Ben replying to the bot -> processed")
+
+        # 6i-6l. Tell-Muse: fake a working direct reply so the tests prove
+        # the forward path skips it.
+        orig_direct = bot.try_direct_reply
+
+        async def _fake_direct(_bridge, _text):
+            return "hello back"
+
+        bot.try_direct_reply = _fake_direct
+        try:
+            # 6i. DM "tell Muse ..." -> relayed, ack only.
+            msg, sent, _ = server_message(999, "tell Muse check the poll")
+            msg.guild = None
+            asyncio.run(client.on_message(msg))
+            assert "tell Muse check the poll" in inbox_text()
+            assert sent == ["Very good, sir — passing that on."]
+            print("ok: DM 'tell Muse ...' -> relayed, ack only (no generated reply)")
+
+            # 6j. Server "Jarvis tell Muse ..." -> relayed, ack only.
+            msg, sent, _ = server_message(999, "Jarvis tell Muse check the poll")
+            asyncio.run(client.on_message(msg))
+            assert "tell Muse check the poll" in inbox_text()
+            assert sent == ["Very good, sir — passing that on."]
+            print("ok: server 'Jarvis tell Muse ...' -> relayed, ack only")
+
+            # 6k. Server "tell Muse ..." with no addressing -> ignored.
+            before = inbox_text()
+            msg, sent, _ = server_message(999, "tell Muse check the poll")
+            asyncio.run(client.on_message(msg))
+            assert inbox_text() == before and sent == []
+            print("ok: server 'tell Muse ...' without addressing -> ignored")
+
+            # 6l. "Tell Jarvis ..." with no muse/main is NOT a forward.
+            msg, sent, _ = server_message(999, "Tell Jarvis what can you do")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["hello back"]
+            print("ok: server 'Tell Jarvis ...' (no muse/main) -> normal direct reply")
+        finally:
+            bot.try_direct_reply = orig_direct
+
+    # 7. addressing.py pure functions: tell-Muse detection, name
+    # matching, leading-name stripping.
+    from addressing import (  # noqa: E402
+        contains_bot_name, detect_tell_muse, strip_leading_name)
+    for text in ("tell Muse check the poll", "Tell main Muse to check it",
+                 "tell Jarvis main to check it", "tell the main one hi",
+                 "ask Muse what time it is", "pass this on to Muse: hi",
+                 "please tell Muse hi", "could you tell Muse hi",
+                 "forward this to Muse"):
+        assert detect_tell_muse(text) is True, text
+    for text in ("Tell Jarvis what can you do", "tell me about Muse",
+                 "ask me about Muse", "hello", "",
+                 "I was going to tell Muse"):
+        assert detect_tell_muse(text) is False, text
+    print("ok: detect_tell_muse (forwards vs plain addressing)")
+    assert contains_bot_name("Jarvis what can you do", ("jarvis",)) is True
+    assert contains_bot_name("hey Jarvis!", ("jarvis",)) is True
+    assert contains_bot_name("jarvisbot hi", ("jarvis",)) is False
+    assert contains_bot_name("OtherBot what can you do", ("jarvis",)) is False
+    assert contains_bot_name("OtherBot what can you do", ("otherbot",)) is True
+    print("ok: contains_bot_name (whole-word, case-insensitive)")
+    assert strip_leading_name("Jarvis, tell Muse hi",
+                              ("jarvis",)) == "tell Muse hi"
+    assert strip_leading_name("Jarvis: hello", ("jarvis",)) == "hello"
+    assert strip_leading_name("hello there", ("jarvis",)) == "hello there"
+    print("ok: strip_leading_name (leading name only)")
+
+    # 8. System prompts: concise, short real-capability list only.
+    from gemini import SYSTEM_PROMPTS  # noqa: E402
+    for name, prompt in SYSTEM_PROMPTS.items():
+        assert "a few sentences" in prompt, name
+        assert "Unity, Blender, Udon" in prompt, name
+        assert "research" not in prompt, name
+        assert "drafting" not in prompt, name
+        assert "data analysis" not in prompt, name
+    print("ok: system prompts (concise, real capabilities only)")
+
     print(f"{'ALL TESTS PASSED' if failures == 0 else 'FAILURES: ' + str(failures)}")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
+

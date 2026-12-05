@@ -23,9 +23,24 @@ BotFather instead of the Developer Portal).
 
 - **1:1 DMs with Ben** — DM the bot and it passes the message to Muse.
   In DMs it replies "Very good, sir — passing that on." so Ben knows the message landed.
-- **Server channels, on @mention** — add the bot to a server, @mention it
-  in a channel, and it passes that message on too. It reacts ✅ to the
-  message so Ben knows it was picked up. It ignores everything else.
+- **Server channels, only when addressed** — add the bot to a server and
+  address it by name ("Jarvis"), by @mention,
+  or by replying to one of its messages, and it answers. Anything else
+  gets silence — even from Ben, and even when the message names another
+  bot. That is the fix for 6 Dec 2026, when both bots answered a
+  question meant for one of them only. It reacts ✅ to a message it picked
+  up but could not answer directly, so Ben knows it was seen.
+- **Tell Muse** — say "tell Muse ...", "ask Muse ...", "pass this on to
+  Muse ..." (or the same with "main" / "the main one") and the bot
+  forwards the message to main Muse through the inbox relay and only
+  replies with its short acknowledgement — it does not generate a reply.
+  "Tell Jarvis" with no "main" is just talking to the bot. Works in
+  DMs and, when addressed to the bot, in server channels too.
+- **Direct replies are short** — a few sentences unless the question
+  genuinely needs more. When asked what it can do, the bot lists only
+  its real capabilities: VR worlds and avatars (Unity, Blender, Udon),
+  image and video generation, voice notes and voice replies, web search,
+  general chat and coding help. No generic capability dumps.
 - **Server questions (phase 3)** — ask "how many people are on the
   server", "who's online", "is Gareth online" or "what is Gareth
   playing" and the bot answers from real guild data (Server Members
@@ -156,7 +171,8 @@ the unit file itself.)
   ignored and logged — the log line includes their user id, which is how
   Ben finds his own id if it is not set yet.
 - No admin/mod powers, no message deletion, no reading channels it was
-  not mentioned in (it only acts on DMs and messages that @mention it).
+  not addressed in (it only acts on DMs and messages addressed to it by
+  name, @mention, or reply).
 - The bot never sends anything except Muse's outbox replies, direct-LLM
   replies, generated images, the short DM acknowledgement, presence
   greetings to Ben only (phase 3, DM, rate-limited), and (in a
@@ -216,7 +232,7 @@ the outbox as before.
 ## Phase 2 — voice notes, photos, image generation, voice speak (built 4 Dec 2026)
 
 Built in `media.py` (stdlib only) and wired into `bot.py` `on_message`.
-All of it is Ben-only, DM + server @mention, and every incoming message
+All of it is Ben-only, DM + addressed in a server channel, and every incoming message
 and every bot reply is still appended to the inbox, so Muse keeps full
 visibility. The outbox poller and relay fallback are untouched.
 
@@ -248,8 +264,8 @@ visibility. The outbox poller and relay fallback are untouched.
 - **Voice replies** — a voice note gets a voice reply (MP3 attachment) as
   well as the text; a typed message gets text only; `/voice <message>`
   forces a voice reply too (e.g. `/voice tell me a joke`).
-- **Voice-channel speak** — type `!join` in a server channel and the bot
-  joins the voice channel Ben is currently in (stays until `!leave`).
+- **Voice-channel speak** — address the bot in a server channel and type
+  `!join` (e.g. `Jarvis !join`) and the bot joins the voice channel Ben is currently in (stays until `!leave`).
   While joined, direct-LLM replies are ALSO spoken via ElevenLabs TTS
   (voice `wDsJlOXPqcvIUKdLXjDs`, matching the Jarvis
   phone agent) in addition to being sent as text. Needs PyNaCl (in

@@ -17,9 +17,19 @@ per bot IS the bridge. The persona lives in config.json and in how Muse
 replies — the bot itself only relays.
 
 Scope (phase 1): 1:1 DMs with Ben, and Ben's messages in any server
-channel the bot has been added to (anyone else still needs to @mention
-it). Group DMs are NOT supported — Discord does not let bots join group
-DMs at all (platform limit, see README).
+channel the bot has been added to — but only when addressed to IT
+specifically: by name ("Jarvis"), by @mention, or as a reply to one of
+its own messages (see addressing.py). A message naming another bot, or
+neither bot, gets silence — even from Ben. Commands (/image, /search,
+/video, /voice, !join, !leave) need the same addressing in a server
+channel. Group DMs are NOT supported — Discord does not let bots join
+group DMs at all (platform limit, see README).
+
+"tell Muse": when Ben says "tell Muse ...", "ask Muse ...", "pass this
+on to Muse ..." (or the same with "main" / "the main one"), the bot does
+NOT generate a reply — the message is forwarded to main Muse through
+the inbox relay and the bot sends only its short acknowledgement.
+"Tell Jarvis" with no "main" is just addressing the bot.
 
 Direct-LLM mode (phase 2, see opencode.py): when OPENCODE_API_KEY is set,
 the bot answers Ben itself via OpenCode Go (Gemini 4 Argon) instead of
@@ -97,6 +107,7 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
+from addressing import contains_bot_name, detect_tell_muse, strip_leading_name
 from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
 from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
@@ -108,6 +119,12 @@ CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "bot.log"
 
 BOT_NAMES = ("jarvis",)
+
+# Names Ben uses to address this bot in a server channel (see
+# addressing.py).
+ADDRESS_NAMES = {
+    "jarvis": ("jarvis",),
+}
 
 # Phase 2 media limits (see media.py).
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # ~5 MB per attachment
@@ -815,19 +832,32 @@ class BridgeBot(discord.Client):
                 msg_id, f"{self.bot_cfg['name']} (presence)", author_id,
                 "dm", f"[presence] {line}"))
 
+    async def _is_reply_to_me(self, message: discord.Message) -> bool:
+        """True if `message` replies to one of this bot's own messages.
+        Uses the resolved reference when cached, else fetches it."""
+        ref = getattr(message, "reference", None)
+        if ref is None:
+            return False
+        resolved = getattr(ref, "resolved", None)
+        if resolved is None and getattr(ref, "message_id", None):
+            try:
+                resolved = await message.channel.fetch_message(ref.message_id)
+            except Exception as exc:  # noqa: BLE001 - unresolvable reference
+                self.log.debug("Could not resolve reply reference: %s", exc)
+                return False
+        if resolved is None:
+            return False
+        author = getattr(resolved, "author", None)
+        return (author is not None and self.user is not None
+                and author.id == self.user.id)
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
         is_dm = message.guild is None
         is_mention = self.user in message.mentions if self.user else False
-        text = message.content.strip()
-        # !join / !leave work without an @mention in server channels.
-        is_voice_cmd = text.lower() in ("!join", "!leave")
-        # Ben's server messages need no @mention; anyone else still does.
+        raw_text = message.content.strip()
         author_id = str(message.author.id)
-        is_ben = bool(self.ben_id) and author_id == self.ben_id
-        if not (is_dm or is_mention or is_voice_cmd or is_ben):
-            return
 
         if not self.ben_id:
             self.log.info(
@@ -840,16 +870,39 @@ class BridgeBot(discord.Client):
             self.log.info("Ignoring message from non-Ben user %s (id %s)", message.author, author_id)
             return
 
+        # Server channels: reply ONLY when addressed to THIS bot — by
+        # @mention, by name, or as a reply to one of its own messages.
+        # DMs are always addressed.
+        if not is_dm:
+            addressed = (
+                is_mention
+                or contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
+                or await self._is_reply_to_me(message)
+            )
+            if not addressed:
+                self.log.info("Server message from Ben not addressed to %s — ignoring",
+                              self.bot_cfg["name"])
+                return
+
         # Remember where Ben last spoke — fallback destination for
         # presence greetings (phase 3) if his DMs are closed.
         self._last_channel = message.channel
+
+        # Strip the addressing itself before routing, so "@Bot !join",
+        # "Jarvis !join" and "!join" all reach the voice handler, and
+        # "Jarvis, tell Muse ..." reaches the tell-Muse check clean.
+        text = raw_text
+        if is_mention and self.user:
+            text = re.sub(rf"<@!?{self.user.id}>", "", text).strip()
+        text = strip_leading_name(text, ADDRESS_NAMES[self.bot_name])
+        # !join / !leave need the same addressing as any other server
+        # message (checked above); in a DM they get the server-only reply.
+        is_voice_cmd = text.lower() in ("!join", "!leave")
 
         if is_voice_cmd:
             await self._handle_voice_command(message, text.lower())
             return
 
-        if is_mention and self.user:
-            text = re.sub(rf"<@!?{self.user.id}>", "", text).strip()
         if not text and not message.attachments:
             return
 
@@ -857,6 +910,17 @@ class BridgeBot(discord.Client):
             where = "dm"
         else:
             where = f"#{message.channel.name} in {message.guild.name} (channel {message.channel.id})"
+
+        # "tell Muse ..." — forwarded to main Muse via the inbox relay;
+        # ack only, no generated reply and no image/video/search handling.
+        if text and detect_tell_muse(text):
+            msg_id = new_msg_id()
+            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+            self.log.info("Tell-Muse request from Ben (%s) — relayed %s, ack only",
+                          where, msg_id)
+            await self._send_text(message.channel,
+                                  self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            return
 
         # /voice <message> forces a voice reply (voice note + text), like
         # the Telegram bots. It takes priority over image/video/search
@@ -902,6 +966,16 @@ class BridgeBot(discord.Client):
         msg_id = new_msg_id()
         append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, inbox_text))
         self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+
+        # A voice note asking to forward something to Muse: relayed above;
+        # ack only, no generated or spoken reply.
+        voice_transcripts = [line[len("[voice] "):] for line in media_lines
+                             if line.startswith("[voice] ")]
+        if any(detect_tell_muse(t) for t in voice_transcripts):
+            self.log.info("Tell-Muse request via voice note — relayed, ack only")
+            await self._send_text(message.channel,
+                                  self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            return
 
         if not text and not media_lines:
             # Nothing usable came through — say plainly what is missing.
