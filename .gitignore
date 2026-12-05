@@ -1,0 +1,15 @@
+# Local runtime state — never commit
+__pycache__/
+.venv/
+*.log
+*.pyc
+
+# Bridge files — Ben's private messages and live state
+inbox-*.md
+outbox-*.md
+state-*.json
+STOP-*
+
+# Real config and environment — tokens and Ben's user id live here
+config.json
+.env

@@ -1,0 +1,1079 @@
+#!/usr/bin/env python3
+"""Jarvis Discord bridge bot — phase 1 (text) + phase 2
+(voice notes, photos, image generation, voice-channel speak).
+
+The Jarvis bot application, one process. The NeonOtter bot is a separate
+application with its own repo (benjaminjob1/discord-neonotter) sharing this
+same engine code; each bot has its own token and its own bridge files, so
+the two conversations never mix.
+
+  inbox-<bot>.md   — bot appends Ben's incoming Discord messages here.
+                     Muse reads this file.
+  outbox-<bot>.md  — Muse appends reply blocks here. The bot polls this
+                     file and sends each reply to the right DM or channel,
+                     then records the reply id in state-<bot>.json so it is
+                     never sent twice.
+
+There is no API to chat with this Muse instance directly, so the file pair
+per bot IS the bridge. The persona lives in config.json and in how Muse
+replies — the bot itself only relays.
+
+Scope (phase 1): 1:1 DMs with Ben, and Ben's messages in any server
+channel the bot has been added to (anyone else still needs to @mention
+it). Group DMs are NOT supported — Discord does not let bots join group
+DMs at all (platform limit, see README).
+
+Direct-LLM mode (phase 2, see gemini.py): when GEMINI_API_KEY is set, the
+bot answers Ben itself via the Gemini API instead of waiting for Muse to
+reply through the outbox file. The incoming message AND the bot's own reply
+are still appended to the inbox, so Muse keeps full visibility and can step
+in. If no key is set, or the Gemini call fails, the bot falls back to the
+phase-1 relay: it appends the message to the inbox and sends the short
+"passing that on" ack (DM) or ✅ reaction (server channel) while Muse
+replies via the outbox.
+
+Phase 2 media (see media.py and search.py): voice-note / audio attachments are
+transcribed with ElevenLabs Scribe and photos are described with Gemini
+vision, both landing in the inbox as "[voice] ..." / "[photo] ..." lines.
+"/image ..." (or "generate an image" etc.) generates an image with Gemini
+when billing is on, else the free Pollinations tier (no key). "/video ..."
+generates a short clip on Pollinations (needs a free Pollinations API key
+— free signup at enter.pollinations.ai, free Quest credits, then about
+$0.05 per video). "/search ..." and
+time-sensitive questions ("what's the latest on ...") get live Brave
+Search results fed to Gemini as context, with sources. "!join" /
+"!leave" in a server channel make the bot join / leave the voice channel
+Ben is in; while joined, direct-LLM replies are also spoken via ElevenLabs
+TTS. Live voice *receive* is NOT built here — that is a separate
+experimental piece (discord-ext-voice-recv).
+
+Phase 3 presence + server members (see presence.py): with the Presence
+and Server Members intents on (portal AND code), Ben can ask "how many
+people are on the server", "who's online", "is Gareth online", "what is
+Gareth playing" and get answers from real guild data — and the bot
+greets Ben (only Ben, by DM, at most once an hour per game) when he
+comes online or starts a game.
+
+Safety: each bot only ever talks to Ben (matched by Discord user id). Every
+other user is ignored and logged. No admin/mod powers, no deleting messages.
+
+Config: config.json in this directory, overridden by environment variables.
+Tokens come from the environment only, never from a file:
+  DISCORD_TOKEN_NEONOTTER   (NeonOtter's bot token)
+  DISCORD_TOKEN_JARVIS      (Jarvis's bot token)
+  BEN_DISCORD_ID            (Ben's Discord user id; see README)
+
+Egress proxy: this VM routes outbound traffic through an HTTP proxy
+(https_proxy / HTTP_PROXY env, basic-auth in the URL). discord.py ignores
+env proxies, so bot.py reads the proxy URL at runtime (egress_proxy())
+and passes it to discord.Client — REST and gateway both use it. No proxy
+env (e.g. the GCP VM) means a direct connection. Proxy credentials are
+never logged or written to a file.
+
+Usage:
+  ./run.sh neonotter [--check]   # start NeonOtter (or validate setup)
+  ./run.sh jarvis [--check]      # start Jarvis
+  ./supervise.sh neonotter       # keep NeonOtter running, restarting on crashes
+  ./supervise.sh jarvis          # same for Jarvis
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import tempfile
+import urllib.parse
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiohttp
+import discord
+
+import media
+import presence as presence_mod
+import search
+import voice as voice_mod
+from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model, gemini_reply, try_direct_reply
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_PATH = BASE_DIR / "bot.log"
+
+BOT_NAMES = ("neonotter", "jarvis")
+
+# Phase 2 media limits (see media.py).
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # ~5 MB per attachment
+AUDIO_EXTS = {"ogg", "mp3", "wav", "m4a", "opus"}
+IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
+# "pic" triggers also match "picture" ("generate a pic" is a substring of
+# "generate a picture"), same as the Telegram bots.
+IMAGE_GEN_TRIGGERS = (
+    "generate an image", "make an image of", "draw me", "create an image of",
+    "generate a pic", "make a pic", "create a pic", "draw a pic",
+)
+VIDEO_GEN_TRIGGERS = (
+    "generate a video", "make a video of", "create a video of", "make me a video",
+)
+FFMPEG_PATH = "/usr/bin/ffmpeg"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    handlers=[logging.FileHandler(LOG_PATH), logging.StreamHandler(sys.stdout)],
+)
+
+# Per-bot file paths, set by init_paths(bot_name).
+PATHS: dict[str, Path] = {}
+
+
+def init_paths(bot_name: str) -> dict[str, Path]:
+    global PATHS
+    PATHS = {
+        "inbox": BASE_DIR / f"inbox-{bot_name}.md",
+        "outbox": BASE_DIR / f"outbox-{bot_name}.md",
+        "state": BASE_DIR / f"state-{bot_name}.json",
+    }
+    return PATHS
+
+
+# ---------------------------------------------------------------- config
+
+def load_config() -> dict:
+    cfg: dict = {
+        "ben_discord_id": None,
+        "poll_seconds": 2,
+        "bots": {
+            "neonotter": {
+                "name": "NeonOtter",
+                "persona": "Muse — the main assistant, same as in the main chat. Casual, direct, a bit playful.",
+                "token_env": "DISCORD_TOKEN_NEONOTTER",
+                "ack_dm": "Noted — passing that on.",
+                "status_activity": {"type": "playing", "name": "in VR worlds"},
+            },
+            "jarvis": {
+                "name": "Jarvis",
+                "persona": "J.A.R.V.I.S. from the Iron Man films — polite, dry-witted British butler, calls Ben 'sir'.",
+                "token_env": "DISCORD_TOKEN_JARVIS",
+                "ack_dm": "Very good, sir — passing that on.",
+                "status_activity": {"type": "listening", "name": "sir"},
+            },
+        },
+    }
+    if CONFIG_PATH.exists():
+        try:
+            cfg.update(json.loads(CONFIG_PATH.read_text()))
+        except Exception as exc:  # noqa: BLE001 - config must never kill the bot
+            logging.getLogger("config").warning("Could not read %s: %s", CONFIG_PATH, exc)
+    if os.environ.get("BEN_DISCORD_ID"):
+        cfg["ben_discord_id"] = os.environ["BEN_DISCORD_ID"]
+    if os.environ.get("POLL_SECONDS"):
+        try:
+            cfg["poll_seconds"] = float(os.environ["POLL_SECONDS"])
+        except ValueError:
+            pass
+    return cfg
+
+
+def bot_config(cfg: dict, bot_name: str) -> dict:
+    return cfg["bots"][bot_name]
+
+
+def status_activity(bot_cfg: dict):
+    """Per-bot status line shown when the bot comes online, from
+    config.json ("status_activity": {"type", "name"}).
+
+    {"type": "playing", "name": "in VR worlds"} -> Playing in VR worlds.
+    {"type": "listening", "name": "sir"} -> Listening to sir.
+    Also supports watching / streaming / competing / custom. Unknown type
+    or missing/empty name -> None (no status set).
+    """
+    status = bot_cfg.get("status_activity") or {}
+    name = (status.get("name") or "").strip()
+    kind = (status.get("type") or "").strip().lower()
+    if not name:
+        return None
+    if kind == "playing":
+        return discord.Game(name=name)
+    if kind in ("listening", "watching", "streaming", "competing"):
+        activity_type = {
+            "listening": discord.ActivityType.listening,
+            "watching": discord.ActivityType.watching,
+            "streaming": discord.ActivityType.streaming,
+            "competing": discord.ActivityType.competing,
+        }[kind]
+        return discord.Activity(type=activity_type, name=name)
+    if kind == "custom":
+        return discord.CustomActivity(name=name)
+    return None
+
+
+# ---------------------------------------------------------------- bridge files
+
+def new_msg_id() -> str:
+    return "m-" + uuid.uuid4().hex[:12]
+
+
+def format_inbox_block(msg_id: str, author_name: str, author_id: int | str,
+                       where: str, text: str) -> str:
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return (
+        f"## msg {msg_id}\n"
+        f"at: {ts}\n"
+        f"from: {author_name} (id {author_id})\n"
+        f"where: {where}\n"
+        f"text: |\n"
+        f"{text}\n"
+        f"---\n"
+    )
+
+
+def append_inbox(block: str) -> None:
+    with PATHS["inbox"].open("a", encoding="utf-8") as fh:
+        fh.write(block)
+
+
+def parse_outbox_blocks(text: str) -> list[dict]:
+    """Parse reply blocks from an outbox file.
+
+    Block format:
+        ## reply <reply-id>
+        in-reply-to: <msg-id>
+        to: dm | <channel-id>
+        text: |
+        <reply text, any lines, until a line that is exactly --->
+        ---
+    Anything outside a ## reply block is ignored (comments, notes).
+    """
+    replies: list[dict] = []
+    current: dict | None = None
+    in_text = False
+    text_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal current, in_text, text_lines
+        if current is not None:
+            current["text"] = "\n".join(text_lines).strip("\n")
+            replies.append(current)
+        current, in_text, text_lines = None, False, []
+
+    for line in text.splitlines():
+        header = re.match(r"^## reply\s+(\S+)\s*$", line)
+        if header:
+            flush()
+            current = {"id": header.group(1), "in_reply_to": "", "to": "", "text": ""}
+            continue
+        if current is None:
+            continue
+        if in_text:
+            if line.strip() == "---":
+                flush()
+            else:
+                text_lines.append(line)
+            continue
+        if line.startswith("in-reply-to:"):
+            current["in_reply_to"] = line.split(":", 1)[1].strip()
+        elif line.startswith("to:"):
+            current["to"] = line.split(":", 1)[1].strip()
+        elif line.strip() == "text: |":
+            in_text = True
+    flush()
+    return [r for r in replies if r["id"] and r["to"] and r["text"]]
+
+
+def load_state() -> dict:
+    if PATHS["state"].exists():
+        try:
+            state = json.loads(PATHS["state"].read_text())
+            if isinstance(state, dict) and isinstance(state.get("sent_replies"), list):
+                return state
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("state").warning("Could not read %s: %s", PATHS["state"], exc)
+    return {"sent_replies": []}
+
+
+def mark_sent(reply_id: str) -> None:
+    state = load_state()
+    if reply_id not in state["sent_replies"]:
+        state["sent_replies"].append(reply_id)
+        PATHS["state"].write_text(json.dumps(state, indent=2))
+
+
+# ---------------------------------------------------------------- egress proxy
+
+def egress_proxy() -> tuple[str | None, aiohttp.BasicAuth | None, str]:
+    """Egress HTTP proxy for discord.py, read from the environment.
+
+    This VM routes outbound traffic through an egress proxy (https_proxy /
+    HTTP_PROXY / all_proxy, basic-auth credentials in the URL). discord.py
+    builds its aiohttp session with trust_env off, so it ignores those
+    variables and tries a direct TLS connection to discord.com — which the
+    network intercepts, failing with SSL WRONG_VERSION_NUMBER. Passing the
+    proxy explicitly to discord.Client fixes login: discord.py uses it for
+    both the REST calls and the gateway websocket.
+
+    Returns (proxy_url, proxy_auth, label). The URL has credentials
+    stripped, auth carries them separately, and label is just
+    "host:port" for safe logging. No proxy env (e.g. the GCP VM) means
+    (None, None, "none") and a direct connection. Credentials are never
+    logged or written anywhere.
+    """
+    raw = (
+        os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+        or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY")
+    )
+    if not raw:
+        return None, None, "none"
+    try:
+        parts = urllib.parse.urlparse(raw)
+        if not parts.hostname:
+            return None, None, "none"
+    except ValueError:
+        return None, None, "none"
+    label = f"{parts.hostname}:{parts.port or 3128}"
+    clean = urllib.parse.urlunparse((parts.scheme or "http", label, "", "", "", ""))
+    auth = None
+    if parts.username:
+        auth = aiohttp.BasicAuth(
+            urllib.parse.unquote(parts.username),
+            urllib.parse.unquote(parts.password or ""),
+        )
+    return clean, auth, label
+
+
+# ---------------------------------------------------------------- bot
+
+class BridgeBot(discord.Client):
+    def __init__(self, cfg: dict, bot_name: str) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True  # privileged intent; enable in portal
+        # Phase 3: Presence + Server Members intents — also enable both in
+        # the Developer Portal (Bot tab, Privileged Gateway Intents).
+        intents.presences = True
+        intents.members = True
+        # Egress proxy (see egress_proxy): without it the login attempt goes
+        # direct and dies with SSL WRONG_VERSION_NUMBER on this VM.
+        proxy, proxy_auth, proxy_label = egress_proxy()
+        super().__init__(intents=intents, proxy=proxy, proxy_auth=proxy_auth)
+        self.cfg = cfg
+        self.bot_name = bot_name
+        self.bot_cfg = bot_config(cfg, bot_name)
+        self.log = logging.getLogger(bot_name)
+        self.log.info("Egress proxy: %s%s", proxy_label,
+                      " (auth set)" if proxy_auth else "")
+        self.ben_id = str(cfg.get("ben_discord_id") or "")
+        # Direct-LLM mode (phase 2): empty key = relay-only mode.
+        self.gemini_key = gemini_api_key()
+        self.gemini_model = gemini_model(cfg)
+        self.system_prompt = SYSTEM_PROMPTS[bot_name]
+        # Phase 3 presence greeter (Ben only, rate-limited) and the last
+        # channel Ben spoke in (fallback destination for greetings).
+        self.presence_greeter = presence_mod.PresenceGreeter()
+        self._last_channel = None
+        # Live voice (phase 2.3, voice.py): set while in a voice channel.
+        self.voice_session = None
+        self.voice_client = None
+        # Voice-channel connection (phase 2 speak); None when not joined.
+        self._voice_client: discord.VoiceClient | None = None
+
+    def append_voice_transcript(self, where: str, text: str) -> str:
+        """Append a transcribed voice-call utterance to the inbox."""
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, "Ben (voice call)", self.ben_id,
+                                        where, f"[voice call] {text}"))
+        return msg_id
+
+    def append_voice_reply(self, where: str, text: str) -> str:
+        """Append the bot's own voice-call reply to the inbox."""
+        msg_id = new_msg_id()
+        author = f"{self.bot_cfg['name']} (voice reply)"
+        author_id = self.user.id if self.user else "bot"
+        append_inbox(format_inbox_block(msg_id, author, author_id,
+                                        where, f"[voice call] {text}"))
+        return msg_id
+
+    def append_reply_block(self, where: str, text: str) -> str:
+        """Append the bot's own direct-LLM reply to the inbox, so Muse can
+        see the full conversation and step in."""
+        msg_id = new_msg_id()
+        author = f"{self.bot_cfg['name']} (direct reply)"
+        author_id = self.user.id if self.user else "bot"
+        append_inbox(format_inbox_block(msg_id, author, author_id, where, text))
+        return msg_id
+
+    async def setup_hook(self) -> None:
+        self.loop.create_task(self._outbox_poller())
+
+    async def on_ready(self) -> None:
+        self.log.info("Logged in as %s (id %s)", self.user, self.user.id)
+        # Per-bot status line (config-driven): NeonOtter "Playing in VR
+        # worlds", Jarvis "Listening to sir". Never fatal if it fails.
+        activity = status_activity(self.bot_cfg)
+        if activity is not None:
+            try:
+                await self.change_presence(activity=activity)
+                self.log.info("Status set: %s %s", activity.type, activity.name)
+            except Exception as exc:  # noqa: BLE001 - status must never kill the bot
+                self.log.warning("Could not set status: %s", exc)
+        if not self.ben_id:
+            self.log.warning(
+                "BEN_DISCORD_ID is not set — I will log incoming messages "
+                "but reply to nobody until Ben's Discord user id is configured."
+            )
+
+    async def _send_text(self, channel, text: str) -> None:
+        """Send a plain text message, logging (never raising) on failure."""
+        try:
+            await channel.send(text)
+        except discord.DiscordException as exc:
+            self.log.warning("Could not send message: %s", exc)
+
+    async def _send_voice_file(self, channel, text: str) -> None:
+        """Send a TTS voice note (MP3 attachment) of `text`. The text
+        itself is sent separately by the caller. Never raises; on TTS
+        failure just logs — the text reply already went out."""
+        audio = await asyncio.to_thread(
+            media.tts_bytes, text, media.VOICE_IDS[self.bot_name])
+        if audio is None:
+            self.log.warning("Voice reply TTS failed; text reply already sent")
+            return
+        try:
+            await channel.send(file=discord.File(io.BytesIO(audio), filename="voice.mp3"))
+        except discord.DiscordException as exc:
+            self.log.warning("Could not send voice reply: %s", exc)
+
+    async def _handle_voice_command(self, message: discord.Message, cmd: str) -> None:
+        """!join / !leave (Ben only, server channels). No live voice
+        receive here — join is for speaking direct-LLM replies aloud."""
+        if message.guild is None:
+            await self._send_text(
+                message.channel,
+                "Voice join only works in a server channel — join a voice "
+                "channel there first, then type !join.",
+            )
+            return
+        if cmd == "!leave":
+            if getattr(self, "voice_session", None) is not None:
+                msg = await voice_mod.leave_voice(self)
+                self._voice_client = None
+                await self._send_text(message.channel, msg)
+                return
+            vc = self._voice_client
+            if vc is not None and vc.is_connected():
+                try:
+                    await vc.disconnect()
+                except Exception as exc:  # noqa: BLE001 - disconnect must not crash
+                    self.log.warning("Voice disconnect error: %s", exc)
+                self._voice_client = None
+                await self._send_text(message.channel, "Left the voice channel.")
+            else:
+                await self._send_text(message.channel, "I'm not in a voice channel right now.")
+            return
+        # !join — join the voice channel Ben is currently in.
+        voice_state = getattr(message.author, "voice", None)
+        channel = voice_state.channel if voice_state else None
+        if channel is None:
+            await self._send_text(
+                message.channel,
+                "You're not in a voice channel right now — join one first, "
+                "then type !join.",
+            )
+            return
+        try:
+            if self._voice_client is not None and self._voice_client.is_connected():
+                if self._voice_client.channel == channel:
+                    if getattr(self, "voice_session", None) is None:
+                        listen_msg = await voice_mod.attach_listening(
+                            self, self._voice_client, channel)
+                        await self._send_text(message.channel, listen_msg)
+                        return
+                    await self._send_text(message.channel, "I'm already in your voice channel.")
+                    return
+                await self._voice_client.move_to(channel)
+            else:
+                # VoiceRecvClient so live receive works; plain VoiceClient
+                # as a speak-only fallback if voice-recv is unavailable.
+                ok, reason = voice_mod.voice_available()
+                if ok:
+                    from discord.ext import voice_recv
+                    self._voice_client = await channel.connect(cls=voice_recv.VoiceRecvClient)
+                else:
+                    self.log.warning("Voice receive unavailable (%s); joining speak-only", reason)
+                    self._voice_client = await channel.connect()
+        except Exception as exc:  # noqa: BLE001 - join failure is a plain reply
+            self.log.warning("Could not join voice channel %s: %s", channel, exc)
+            self._voice_client = None
+            await self._send_text(
+                message.channel,
+                "I couldn't join the voice channel — check I have permission "
+                "to connect and speak there.",
+            )
+            return
+        listen_msg = await voice_mod.attach_listening(self, self._voice_client, channel)
+        await self._send_text(
+            message.channel,
+            f"Joined {channel.name} — I'll speak my replies out loud here. "
+            f"{listen_msg} Type !leave when you're done.",
+        )
+
+    def _cleanup_tts_file(self, path: str, err: Exception | None) -> None:
+        if err:
+            self.log.warning("Voice playback error: %s", err)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    async def _speak_reply(self, text: str) -> None:
+        """Speak a direct-LLM reply into the joined voice channel (if any),
+        in addition to the text that was already sent. No-op when not in
+        a voice channel. TTS failure just means text-only."""
+        vc = self._voice_client
+        if vc is None or not vc.is_connected():
+            return
+        audio = await asyncio.to_thread(
+            media.tts_bytes, text, media.VOICE_IDS[self.bot_name])
+        if audio is None:
+            self.log.warning("TTS failed; reply was sent as text only")
+            return
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                tmp.write(audio)
+                tmp_path = tmp.name
+            if vc.is_playing():
+                vc.stop()
+            source = discord.FFmpegPCMAudio(tmp_path, executable=FFMPEG_PATH)
+            vc.play(source, after=lambda err: self._cleanup_tts_file(tmp_path, err))
+        except Exception as exc:  # noqa: BLE001 - speak failure must not crash
+            self.log.warning("Could not play TTS audio: %s", exc)
+            if tmp_path:
+                self._cleanup_tts_file(tmp_path, None)
+
+    async def _process_attachments(self, message: discord.Message
+                                   ) -> tuple[list[str], list[str]]:
+        """Transcribe voice/audio attachments and describe image ones.
+
+        Returns (media_lines, problems): lines like "[voice] ..." /
+        "[photo] ..." for the inbox, and plain-English notes about anything
+        that could not be handled. Never raises."""
+        lines: list[str] = []
+        problems: list[str] = []
+        for att in message.attachments:
+            name = att.filename or "attachment"
+            ext = Path(name).suffix.lower().lstrip(".")
+            ctype = (att.content_type or "").lower()
+            if (att.size or 0) > MAX_ATTACHMENT_BYTES:
+                problems.append(f"[attachment skipped] {name} is over the 5 MB cap.")
+                continue
+            is_audio = ext in AUDIO_EXTS or ctype.startswith("audio/")
+            is_image = ext in IMAGE_EXTS or ctype.startswith("image/")
+            if not is_audio and not is_image:
+                problems.append(f"[attachment skipped] {name} is not a voice note or photo I can read.")
+                continue
+            try:
+                data = await att.read()
+            except discord.DiscordException as exc:
+                self.log.warning("Could not download attachment %s: %s", name, exc)
+                problems.append(f"[attachment] I couldn't download {name}.")
+                continue
+            if is_audio:
+                transcript = await asyncio.to_thread(
+                    media.stt_text, data, ctype or "audio/ogg")
+                if transcript:
+                    lines.append(f"[voice] {transcript}")
+                else:
+                    problems.append(
+                        "[voice note] I couldn't transcribe that voice note — "
+                        "speech-to-text failed. Could you send it as text instead?")
+            else:
+                if not self.gemini_key:
+                    problems.append(
+                        f"[photo] I can't describe {name} — no Gemini API key is set, "
+                        "so image description is off. Set GEMINI_API_KEY to turn it on.")
+                    continue
+                desc = await asyncio.to_thread(
+                    media.gemini_describe_image, self.gemini_key, self.gemini_model,
+                    data, ctype or "image/jpeg",
+                    "Describe this image briefly: what is in it, and any text visible.")
+                if desc:
+                    lines.append(f"[photo] {desc}")
+                else:
+                    problems.append(
+                        f"[photo] I couldn't describe {name} — the image check failed. "
+                        "Try again, or describe it in words?")
+        return lines, problems
+
+    @staticmethod
+    def _is_image_request(text: str) -> bool:
+        low = text.lower().strip()
+        if low.startswith("/image"):
+            return True
+        return any(trigger in low for trigger in IMAGE_GEN_TRIGGERS)
+
+    @staticmethod
+    def _is_video_request(text: str) -> bool:
+        low = text.lower().strip()
+        if low.startswith("/video"):
+            return True
+        return any(trigger in low for trigger in VIDEO_GEN_TRIGGERS)
+
+    @staticmethod
+    def _video_prompt(text: str) -> str:
+        prompt = text.strip()
+        if prompt.lower().startswith("/video"):
+            prompt = prompt[len("/video"):].strip()
+        return prompt
+
+    async def _handle_image_generation(self, message: discord.Message,
+                                       where: str, text: str) -> None:
+        """Generate an image and send it as a file attachment.
+        The request and the outcome are appended to the inbox like any
+        other exchange.
+
+        Order: the free Pollinations tier first — Gemini's image model has
+        no free tier, so without billing it just fails; if Pollinations
+        fails, fall back to Gemini when a key is set.
+        """
+        prompt = text.strip()
+        if prompt.lower().startswith("/image"):
+            prompt = prompt[len("/image"):].strip()
+        author_id = str(message.author.id)
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+        self.log.info("Image request %s from Ben (%s): %.80s", msg_id, where, prompt)
+        if not prompt:
+            reply = "What should I draw? Send e.g. /image a dark navy cyber-otter on a beach."
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+        image = None
+        via = ""
+        gemini_err = ""
+        image = await asyncio.to_thread(
+            media.pollinations_generate_image, prompt)
+        via = "Pollinations (free tier)"
+        if image is None and self.gemini_key:
+            image = await asyncio.to_thread(
+                media.gemini_generate_image, self.gemini_key, prompt)
+            via = "Gemini"
+            gemini_err = (media.last_error or "").lower()
+        if image is None:
+            if self.gemini_key and ("billing" in gemini_err or "permission" in gemini_err
+                                    or "403" in gemini_err):
+                reply = ("I can't generate images yet — image generation needs billing "
+                         "switched on for the Google Cloud project behind the Gemini key "
+                         "(about $0.034 per image). Once billing is on, try again.")
+            else:
+                reply = ("Image generation failed just now — the free image service "
+                         "failed too. Try again in a bit?")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+        self.append_reply_block(where, f"[image] {prompt} (image sent, via {via})")
+        try:
+            await message.channel.send(file=discord.File(io.BytesIO(image), filename="image.jpg"))
+        except discord.DiscordException as exc:
+            self.log.warning("Could not send generated image: %s", exc)
+
+    async def _handle_video_generation(self, message: discord.Message,
+                                       where: str, text: str) -> None:
+        """Generate a short video and send it as a file attachment.
+        Free first: Agnes AI free tier (AGNES_API_KEY, no card), then
+        Pollinations as the paid fallback. A clip takes a couple of
+        minutes on the free tier (queue + render); without any video
+        key the bot tells Ben how to get the free Agnes key."""
+        prompt = self._video_prompt(text)
+        author_id = str(message.author.id)
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+        self.log.info("Video request %s from Ben (%s): %.80s", msg_id, where, prompt)
+        if not prompt:
+            reply = "What should the video show? Send e.g. /video a dark navy cyber-otter waving."
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+        await self._send_text(message.channel, "Rendering that video — it can take a couple of minutes on the free tier…")
+        video = await asyncio.to_thread(media.generate_video, prompt)
+        if video is None:
+            err = media.last_error or "the video service failed"
+            if "api key" in err.lower():
+                reply = ("Video needs a free API key — easiest is Agnes AI: sign up "
+                         "free (no card) at platform.agnes-ai.com, create an API key, "
+                         "and hand it to Muse. Pollinations is the paid fallback "
+                         "(about $0.05 per video).")
+            else:
+                reply = (f"I couldn't generate that video just now ({err}). "
+                         "Try again in a bit?")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+        self.append_reply_block(where, f"[video] {prompt} (video sent, via {media.last_video_provider or 'video service'})")
+        try:
+            await message.channel.send(file=discord.File(io.BytesIO(video), filename="video.mp4"))
+        except discord.DiscordException as exc:
+            self.log.warning("Could not send generated video: %s", exc)
+
+    async def _handle_search(self, message: discord.Message,
+                             where: str, text: str) -> bool:
+        """Answer a web-search question with live results. Returns True if
+        the text was a search request (handled here). Live results (Brave,
+        no key) are fed to Gemini as context; with no Gemini key the raw
+        results are sent instead. On a search failure returns False so the
+        caller falls through to the normal direct-LLM/relay path."""
+        query = search.search_intent(text)
+        if query is None:
+            return False
+        if not query:
+            reply = "What should I search for? Send e.g. /search when does Green Hell VR co-op come to Steam?"
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return True
+        results = await asyncio.to_thread(search.web_search, query)
+        if not results:
+            self.log.info("Search found nothing for %r; falling through to normal reply", query[:60])
+            return False
+        reply = None
+        if self.gemini_key:
+            context = search.format_search_context(query, results)
+            reply = await gemini_reply(self.gemini_key, self.gemini_model,
+                                       self.system_prompt,
+                                       context + "\n\nBen's question: " + text)
+            if reply is not None:
+                reply = reply + "\n\n" + search.format_sources(results)
+        if reply is None:
+            lines = [f'Here is what I found for "{query}":']
+            for item in results:
+                snippet = f" — {item['snippet']}" if item.get("snippet") else ""
+                lines.append(f"- {item['title']}{snippet} ({item['url']})")
+            reply = "\n".join(lines)
+        self.append_reply_block(where, reply)
+        await self._send_text(message.channel, reply)
+        return True
+
+    async def _handle_server_question(self, message: discord.Message,
+                                      where: str, text: str) -> bool:
+        """Phase 3: answer server/presence questions ("how many people are
+        on the server", "is Gareth online", "what is Gareth playing") from
+        REAL guild data, not a Gemini guess. Returns True if the text was
+        such a question (handled here). Works in a server channel, or in a
+        DM when the bot is in exactly one server."""
+        guild = message.guild
+        if guild is None:
+            try:
+                guilds = list(self.guilds)
+            except Exception:  # noqa: BLE001 - no guilds known, fall through
+                guilds = []
+            if len(guilds) != 1:
+                return False
+            guild = guilds[0]
+        reply = presence_mod.answer_server_question(
+            await presence_mod.get_members(guild),
+            getattr(guild, "name", ""), text, ben_display_name="Ben")
+        if reply is None:
+            return False
+        author_id = str(message.author.id)
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+        self.append_reply_block(where, reply)
+        await self._send_text(message.channel, reply)
+        return True
+
+    async def on_presence_update(self, before: discord.Member,
+                                 after: discord.Member) -> None:
+        """Phase 3: greet Ben (only Ben) when he comes online or starts a
+        game/activity. Rate-limited in presence.PresenceGreeter (once per
+        hour per game). The greeting goes to Ben by DM, falling back to
+        the last channel he spoke in, and is logged in the inbox."""
+        if not self.ben_id:
+            return
+        result = self.presence_greeter.check(before, after, self.ben_id)
+        if result is None:
+            return
+        kind, activity = result
+        line = presence_mod.PresenceGreeter.greet_line(self.bot_name, kind, activity)
+        sent = False
+        try:
+            user = await self.fetch_user(int(self.ben_id))
+            await user.send(line)
+            sent = True
+        except Exception as exc:  # noqa: BLE001 - DM may be closed; try the channel
+            self.log.warning("Could not DM presence greeting to Ben: %s", exc)
+        if not sent and self._last_channel is not None:
+            try:
+                await self._last_channel.send(line)
+                sent = True
+            except Exception as exc:  # noqa: BLE001 - greeting must never crash
+                self.log.warning("Could not send presence greeting to last channel: %s", exc)
+        if sent:
+            self.log.info("Presence greeting sent to Ben (%s%s)", kind,
+                          f": {activity}" if activity else "")
+            msg_id = new_msg_id()
+            author_id = self.user.id if self.user else "bot"
+            append_inbox(format_inbox_block(
+                msg_id, f"{self.bot_cfg['name']} (presence)", author_id,
+                "dm", f"[presence] {line}"))
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+        is_dm = message.guild is None
+        is_mention = self.user in message.mentions if self.user else False
+        text = message.content.strip()
+        # !join / !leave work without an @mention in server channels.
+        is_voice_cmd = text.lower() in ("!join", "!leave")
+        # Ben's server messages need no @mention; anyone else still does.
+        author_id = str(message.author.id)
+        is_ben = bool(self.ben_id) and author_id == self.ben_id
+        if not (is_dm or is_mention or is_voice_cmd or is_ben):
+            return
+
+        if not self.ben_id:
+            self.log.info(
+                "Ignoring message from %s (id %s) — BEN_DISCORD_ID not set. "
+                "Ben: this id is yours if this is you; put it in config.json.",
+                message.author, author_id,
+            )
+            return
+        if author_id != self.ben_id:
+            self.log.info("Ignoring message from non-Ben user %s (id %s)", message.author, author_id)
+            return
+
+        # Remember where Ben last spoke — fallback destination for
+        # presence greetings (phase 3) if his DMs are closed.
+        self._last_channel = message.channel
+
+        if is_voice_cmd:
+            await self._handle_voice_command(message, text.lower())
+            return
+
+        if is_mention and self.user:
+            text = re.sub(rf"<@!?{self.user.id}>", "", text).strip()
+        if not text and not message.attachments:
+            return
+
+        if is_dm:
+            where = "dm"
+        else:
+            where = f"#{message.channel.name} in {message.guild.name} (channel {message.channel.id})"
+
+        # /voice <message> forces a voice reply (voice note + text), like
+        # the Telegram bots. It takes priority over image/video/search
+        # routing and is treated as a plain chat message.
+        force_voice = False
+        low = text.lower()
+        if low == "/voice" or low.startswith("/voice "):
+            force_voice = True
+            text = text[len("/voice"):].strip()
+            if not text and not message.attachments:
+                reply = ("What should I say? Send /voice followed by a message, "
+                         "e.g. /voice tell me a joke.")
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+
+        if not force_voice:
+            if self._is_image_request(text):
+                await self._handle_image_generation(message, where, text)
+                return
+
+            if self._is_video_request(text):
+                await self._handle_video_generation(message, where, text)
+                return
+
+            if await self._handle_search(message, where, text):
+                return
+
+            if await self._handle_server_question(message, where, text):
+                return
+
+        # Attachments: voice notes -> STT, photos -> vision. The results
+        # join the message text in the inbox block below.
+        media_lines, problems = await self._process_attachments(message)
+        # A transcribed voice note gets a voice reply as well as text.
+        had_voice = any(line.startswith("[voice] ") for line in media_lines)
+        inbox_text = text
+        if media_lines:
+            inbox_text = (inbox_text + "\n" if inbox_text else "") + "\n".join(media_lines)
+        if problems:
+            inbox_text = (inbox_text + "\n" if inbox_text else "") + "\n".join(problems)
+
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, inbox_text))
+        self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+
+        if not text and not media_lines:
+            # Nothing usable came through — say plainly what is missing.
+            reply = problems[0] if problems else "I couldn't read that message."
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        reply = await try_direct_reply(self, inbox_text)
+        if reply is not None:
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            if force_voice or had_voice:
+                await self._send_voice_file(message.channel, reply)
+            await self._speak_reply(reply)
+            return
+
+        if is_dm:
+            try:
+                await message.channel.send(self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            except discord.DiscordException as exc:
+                self.log.warning("Could not send DM ack: %s", exc)
+        else:
+            try:
+                await message.add_reaction("✅")
+            except discord.DiscordException as exc:
+                self.log.warning("Could not add reaction: %s", exc)
+
+    async def _outbox_poller(self) -> None:
+        await self.wait_until_ready()
+        poll = float(self.cfg.get("poll_seconds", 2))
+        self.log.info("Outbox poller started (every %ss, file %s)", poll, PATHS["outbox"])
+        while not self.is_closed():
+            try:
+                await self._drain_outbox()
+            except Exception as exc:  # noqa: BLE001 - poller must never die
+                self.log.warning("Outbox poll error: %s", exc)
+            await asyncio.sleep(poll)
+
+    async def _drain_outbox(self) -> None:
+        if not PATHS["outbox"].exists():
+            return
+        replies = parse_outbox_blocks(PATHS["outbox"].read_text(encoding="utf-8"))
+        if not replies:
+            return
+        state = load_state()
+        sent = set(state.get("sent_replies", []))
+        for reply in replies:
+            if reply["id"] in sent:
+                continue
+            try:
+                await self._send_reply(reply)
+            except Exception as exc:  # noqa: BLE001 - retry next poll
+                self.log.warning("Could not send reply %s: %s", reply["id"], exc)
+                continue
+            mark_sent(reply["id"])
+            sent.add(reply["id"])
+            self.log.info("Sent reply %s (in reply to %s)", reply["id"], reply["in_reply_to"])
+
+    async def _send_reply(self, reply: dict) -> None:
+        dest = reply["to"].strip()
+        if dest == "dm":
+            if not self.ben_id:
+                raise RuntimeError("BEN_DISCORD_ID not set, cannot DM Ben")
+            user = await self.fetch_user(int(self.ben_id))
+            await user.send(reply["text"])
+        else:
+            channel = self.get_channel(int(dest)) or await self.fetch_channel(int(dest))
+            await channel.send(reply["text"])
+
+
+# ---------------------------------------------------------------- checks
+
+def run_check(cfg: dict, bot_name: str) -> int:
+    init_paths(bot_name)
+    bcfg = bot_config(cfg, bot_name)
+    print(f"NeonOtter/Jarvis Discord bot — setup check ({bcfg['name']})")
+    print(f"  directory:      {BASE_DIR}")
+    print(f"  config.json:    {'ok' if CONFIG_PATH.exists() else 'MISSING (defaults used)'}")
+    print(f"  inbox file:     {'ok' if PATHS['inbox'].exists() else 'MISSING'} ({PATHS['inbox'].name})")
+    print(f"  outbox file:    {'ok' if PATHS['outbox'].exists() else 'MISSING'} ({PATHS['outbox'].name})")
+    print(f"  state file:     {'ok' if PATHS['state'].exists() else 'MISSING (will be created)'}")
+    print(f"  discord.py:     {discord.__version__}")
+    _proxy, _auth, _label = egress_proxy()
+    print(f"  egress proxy:   {_label}{' (auth set)' if _auth else ''}")
+    print(f"  BEN_DISCORD_ID: {'set' if cfg.get('ben_discord_id') else 'NOT SET — bot will log but reply to nobody'}")
+    token_env = bcfg["token_env"]
+    token = os.environ.get(token_env)
+    print(f"  {token_env}: {'set (not shown)' if token else 'NOT SET — cannot connect to Discord yet'}")
+    print(f"  GEMINI_API_KEY: {'set — direct-LLM mode on' if gemini_api_key() else 'not set — relay-only mode (Muse replies via outbox)'}")
+    print(f"  GEMINI_MODEL: {gemini_model(cfg)}")
+    print("  presence intent:  on in code — enable Presence Intent in the portal too")
+    print("  members intent:   on in code — enable Server Members Intent in the portal too")
+    _status = bcfg.get("status_activity") or {}
+    if _status.get("name"):
+        print(f"  status line:      {_status.get('type', 'playing')} {_status['name']}")
+    else:
+        print("  status line:      (none configured)")
+    # Phase 2: voice / image config. No network calls here.
+    try:
+        import nacl  # noqa: F401
+        nacl_status = f"ok (PyNaCl {nacl.__version__})"
+    except ImportError:
+        nacl_status = "MISSING — !join will fail; pip install PyNaCl"
+    print(f"  PyNaCl (voice):   {nacl_status}")
+    ffmpeg = shutil.which("ffmpeg")
+    print(f"  ffmpeg (voice):   {ffmpeg or 'MISSING — TTS playback needs ffmpeg at /usr/bin/ffmpeg'}")
+    print(f"  ElevenLabs TTS/STT: via custom.elevenlabs surrogate (no network call in --check)")
+    print(f"  voice ids:        neonotter/jarvis -> {media.VOICE_IDS['neonotter']} (both)")
+    print(f"  image generation: model {media.IMAGE_GEN_MODEL} — Pollinations free tier first (no key); Gemini fallback when billing is on (~$0.034/image)")
+    print("  web search: Brave Search HTML, no key — live results fed to Gemini with sources")
+    print("  video generation: Pollinations, needs a free API key (POLLINATIONS_API_KEY) — free signup at enter.pollinations.ai, free Quest credits, then ~$0.05/video")
+    # Phase 2.3 live voice receive (voice.py, experimental, mocked-tested only).
+    _v_ok, _v_reason = voice_mod.voice_available()
+    print(f"  voice receive:    {'ok (discord-ext-voice-recv + opus; EXPERIMENTAL, never live-tested)' if _v_ok else 'UNAVAILABLE: ' + _v_reason}")
+    problems = []
+    if not PATHS["inbox"].exists():
+        problems.append("inbox file missing")
+    if not PATHS["outbox"].exists():
+        problems.append("outbox file missing")
+    if problems:
+        print("CHECK FAILED: " + "; ".join(problems))
+        return 1
+    if not token:
+        print("CHECK OK (dry run): everything except the token is ready. "
+              "Set the token env var to connect.")
+    else:
+        print("CHECK OK: ready to connect.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="NeonOtter / Jarvis Discord bridge bot")
+    parser.add_argument("bot", nargs="?", default="neonotter", choices=BOT_NAMES,
+                        help="which bot to run (default: neonotter)")
+    parser.add_argument("--check", action="store_true",
+                        help="validate setup without connecting to Discord")
+    args = parser.parse_args(argv)
+    cfg = load_config()
+    bcfg = bot_config(cfg, args.bot)
+    init_paths(args.bot)
+    log = logging.getLogger(args.bot)
+
+    if args.check:
+        return run_check(cfg, args.bot)
+
+    token = os.environ.get(bcfg["token_env"])
+    if not token:
+        log.error(
+            "%s cannot log in: %s is not set. Hand the token to Muse via "
+            "the Secure Vault flow (see README) — never paste it in chat or "
+            "write it into a file.", bcfg["name"], bcfg["token_env"]
+        )
+        return 2
+    if not cfg.get("ben_discord_id"):
+        log.warning("BEN_DISCORD_ID is not set — the bot will log messages but reply to nobody.")
+
+    bot = BridgeBot(cfg, args.bot)
+    try:
+        bot.run(token, log_handler=None)
+    except discord.LoginFailure:
+        log.error("Discord login failed — the token is invalid or revoked. Check the token.")
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

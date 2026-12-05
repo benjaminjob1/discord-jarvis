@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Offline tests for Discord phase 2 (media + voice-channel speak).
+
+Everything is mocked: fake messages/attachments/voice clients, stubbed
+media functions, no network, no Discord connection.
+Run: .venv/bin/python test_media_phase2.py
+"""
+
+import asyncio
+import io
+import json
+import sys
+import tempfile
+import urllib.error
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bot  # noqa: E402
+import media  # noqa: E402
+
+BEN_ID = "12345"
+BOT_ID = "999"
+
+
+class FakeAuthor:
+    def __init__(self, user_id=BEN_ID, name="Ben", voice=None):
+        self.id = int(user_id)
+        self.name = name
+        self.bot = False
+        self.voice = voice
+
+    def __str__(self):
+        return self.name
+
+
+class FakeBotUser:
+    id = int(BOT_ID)
+
+
+class FakeChannel:
+    def __init__(self, name="general", channel_id=111):
+        self.name = name
+        self.id = channel_id
+        self.sent = []  # list of (text, file)
+
+    async def send(self, text=None, **kwargs):
+        self.sent.append((text, kwargs.get("file")))
+        return None
+
+
+class FakeGuild:
+    name = "Test Server"
+
+
+class FakeVoiceState:
+    def __init__(self, channel=None):
+        self.channel = channel
+
+
+class FakeVoiceClient:
+    def __init__(self, channel=None):
+        self.channel = channel
+        self._connected = True
+        self.played = []
+        self.disconnected = False
+
+    def is_connected(self):
+        return self._connected
+
+    def is_playing(self):
+        return False
+
+    def play(self, source, after=None):
+        self.played.append(source)
+        if after is not None:
+            after(None)
+
+    def stop(self):
+        pass
+
+    async def disconnect(self):
+        self._connected = False
+        self.disconnected = True
+
+    async def move_to(self, channel):
+        self.channel = channel
+
+
+class FakeVoiceChannel:
+    def __init__(self, name="voice-room"):
+        self.name = name
+        self.client = FakeVoiceClient(channel=self)
+
+    async def connect(self, **kwargs):
+        # Real discord.py connect() takes kwargs (e.g. cls=VoiceRecvClient).
+        return self.client
+
+
+class FakeAttachment:
+    def __init__(self, filename, content_type, data, size=None):
+        self.filename = filename
+        self.content_type = content_type
+        self._data = data
+        self.size = len(data) if size is None else size
+
+    async def read(self):
+        return self._data
+
+
+class FakeMessage:
+    def __init__(self, author, content="", guild=None, mentions=None,
+                 attachments=None, channel=None):
+        self.author = author
+        self.content = content
+        self.guild = guild
+        self.mentions = mentions or []
+        self.attachments = attachments or []
+        self.channel = channel or FakeChannel()
+        self.reactions = []
+
+    async def add_reaction(self, emoji):
+        self.reactions.append(emoji)
+
+
+def make_bot(tmp, bot_name="neonotter"):
+    bot.init_paths(bot_name)
+    bot.PATHS["inbox"] = Path(tmp) / f"inbox-{bot_name}.md"
+    bot.PATHS["outbox"] = Path(tmp) / f"outbox-{bot_name}.md"
+    bot.PATHS["state"] = Path(tmp) / f"state-{bot_name}.json"
+    cfg = bot.load_config()
+    cfg["ben_discord_id"] = BEN_ID
+    b = bot.BridgeBot(cfg, bot_name)
+    b._connection.user = FakeBotUser()
+    return b
+
+
+def inbox_text(tmp):
+    p = Path(tmp) / "inbox-neonotter.md"
+    return p.read_text() if p.exists() else ""
+
+
+async def run_tests():
+    failures = []
+
+    def check(name, cond, extra=""):
+        print(("ok: " if cond else "FAIL: ") + name + (f" ({extra})" if extra and not cond else ""))
+        if not cond:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # --- 1. Voice note -> STT -> direct reply (and speak if joined) ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        orig_direct = bot.try_direct_reply
+
+        async def fake_direct(bridge, text):
+            assert "[voice] hello bot" in text, text
+            return "Hi Ben, heard you."
+        bot.try_direct_reply = fake_direct
+        orig_stt = media.stt_text
+        media.stt_text = lambda data, mime="audio/ogg": "hello bot"
+        orig_tts = media.tts_bytes
+        media.tts_bytes = lambda text, voice_id, model_id="eleven_turbo_v2_5": b"FAKEMP3"
+        msg = FakeMessage(FakeAuthor(), content="",
+                          attachments=[FakeAttachment("voice.ogg", "audio/ogg", b"FAKEOGG")])
+        await b.on_message(msg)
+        check("voice note transcribed into inbox", "[voice] hello bot" in inbox_text(tmp))
+        check("direct reply sent as text", msg.channel.sent and msg.channel.sent[0][0] == "Hi Ben, heard you.")
+        check("direct reply appended to inbox", "Hi Ben, heard you." in inbox_text(tmp))
+        check("voice note: voice reply file sent too",
+              any(f is not None and f.filename == "voice.mp3" for _, f in msg.channel.sent))
+        media.stt_text = orig_stt
+        media.tts_bytes = orig_tts
+        bot.try_direct_reply = orig_direct
+
+        # --- 1b. /voice forces a voice reply (voice note + text) ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+
+        async def fake_direct_plain(bridge, text):
+            return "A joke for you, sir."
+        bot.try_direct_reply = fake_direct_plain
+        orig_tts = media.tts_bytes
+        media.tts_bytes = lambda text, voice_id, model_id="eleven_turbo_v2_5": b"FAKEMP3"
+        msg = FakeMessage(FakeAuthor(), content="/voice tell me a joke")
+        await b.on_message(msg)
+        check("/voice: text reply sent", msg.channel.sent and msg.channel.sent[0][0] == "A joke for you, sir.")
+        check("/voice: voice file sent too",
+              any(f is not None and f.filename == "voice.mp3" for _, f in msg.channel.sent))
+        bot.try_direct_reply = orig_direct
+        media.tts_bytes = orig_tts
+
+        # --- 1c. /voice with no message: plain prompt, no voice file ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        msg = FakeMessage(FakeAuthor(), content="/voice")
+        await b.on_message(msg)
+        check("/voice empty: prompt sent", msg.channel.sent and "What should I say?" in msg.channel.sent[0][0])
+        check("/voice empty: no voice file",
+              not any(f is not None for _, f in msg.channel.sent))
+
+        # --- 1d. Typed message: text only, no voice file ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        bot.try_direct_reply = fake_direct_plain
+        orig_tts = media.tts_bytes
+        media.tts_bytes = lambda text, voice_id, model_id="eleven_turbo_v2_5": b"FAKEMP3"
+        msg = FakeMessage(FakeAuthor(), content="hello there")
+        await b.on_message(msg)
+        check("typed: text reply sent", msg.channel.sent and msg.channel.sent[0][0] == "A joke for you, sir.")
+        check("typed: no voice file",
+              not any(f is not None for _, f in msg.channel.sent))
+        bot.try_direct_reply = orig_direct
+        media.tts_bytes = orig_tts
+
+        # --- 2. Fallback (no Gemini key): voice note still relayed, ack sent ---
+        b = make_bot(tmp)
+        b.gemini_key = ""
+        media.stt_text = lambda data, mime="audio/ogg": "fallback test"
+        msg = FakeMessage(FakeAuthor(), content="",
+                          attachments=[FakeAttachment("voice.ogg", "audio/ogg", b"FAKEOGG")])
+        await b.on_message(msg)
+        check("fallback: voice note in inbox", "[voice] fallback test" in inbox_text(tmp))
+        check("fallback: DM ack sent", msg.channel.sent and "passing that on" in msg.channel.sent[0][0])
+        media.stt_text = orig_stt
+
+        # --- 3. Photo with no key: plain message saying what is missing ---
+        b = make_bot(tmp)
+        b.gemini_key = ""
+        msg = FakeMessage(FakeAuthor(), content="",
+                          attachments=[FakeAttachment("pic.png", "image/png", b"FAKEPNG")])
+        await b.on_message(msg)
+        check("no-key photo: plain missing-key message",
+              msg.channel.sent and "no Gemini API key" in msg.channel.sent[0][0])
+        check("no-key photo: incoming message still in inbox",
+              "pic.png" in inbox_text(tmp) or "[photo]" in inbox_text(tmp))
+
+        # --- 4. STT failure: plain message saying transcription failed ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        media.stt_text = lambda data, mime="audio/ogg": None
+        msg = FakeMessage(FakeAuthor(), content="",
+                          attachments=[FakeAttachment("voice.ogg", "audio/ogg", b"FAKEOGG")])
+        await b.on_message(msg)
+        check("STT failure: plain message",
+              msg.channel.sent and "couldn't transcribe" in msg.channel.sent[0][0])
+        media.stt_text = orig_stt
+
+        # --- 5. Image generation, billing error: plain billing message ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        orig_gen = media.gemini_generate_image
+        orig_poll = media.pollinations_generate_image
+        media.gemini_generate_image = lambda key, prompt, model="gemini-nano-banana-2.1": None
+        media.pollinations_generate_image = lambda *a, **k: None
+        media.last_error = "billing: needs billing enabled"
+        msg = FakeMessage(FakeAuthor(), content="/image a dark navy cyber-otter")
+        await b.on_message(msg)
+        check("billing error: plain billing message",
+              msg.channel.sent and "billing" in msg.channel.sent[0][0].lower())
+        check("billing error: request in inbox", "/image a dark navy cyber-otter" in inbox_text(tmp))
+        media.gemini_generate_image = orig_gen
+        media.pollinations_generate_image = orig_poll
+        media.last_error = None
+
+        # --- 6. Image generation success via Gemini fallback: file sent, inbox noted ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        media.pollinations_generate_image = lambda *a, **k: None
+        media.gemini_generate_image = lambda key, prompt, model="gemini-nano-banana-2.1": b"\x89PNGFAKE"
+        msg = FakeMessage(FakeAuthor(), content="draw me a cat")
+        await b.on_message(msg)
+        check("image success: file attachment sent",
+              msg.channel.sent and msg.channel.sent[0][1] is not None
+              and msg.channel.sent[0][1].filename == "image.jpg")
+        check("image success: inbox notes it", "[image] draw me a cat" in inbox_text(tmp))
+        media.gemini_generate_image = orig_gen
+        media.pollinations_generate_image = orig_poll
+
+        # --- 6e. Image generation: free Pollinations tier tried first, Gemini not called ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        poll_calls = []
+        gen_calls = []
+
+        def fake_poll(*a, **k):
+            poll_calls.append(a)
+            return b"\xff\xd8\xffJPEGFAKE"
+
+        def fake_gen(*a, **k):
+            gen_calls.append(a)
+            return b"\x89PNGFAKE"
+        media.pollinations_generate_image = fake_poll
+        media.gemini_generate_image = fake_gen
+        msg = FakeMessage(FakeAuthor(), content="draw me a cat")
+        await b.on_message(msg)
+        check("pollinations-first: free tier file sent",
+              msg.channel.sent and msg.channel.sent[0][1] is not None
+              and msg.channel.sent[0][1].filename == "image.jpg")
+        check("pollinations-first: Gemini not called", not gen_calls)
+        check("pollinations-first: inbox notes free tier", "Pollinations (free tier)" in inbox_text(tmp))
+        media.gemini_generate_image = orig_gen
+        media.pollinations_generate_image = orig_poll
+
+        # --- 6f. Image triggers: "generate a pic" and "generate a picture" both work ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        media.pollinations_generate_image = lambda *a, **k: b"\xff\xd8\xffJPEGFAKE"
+        msg = FakeMessage(FakeAuthor(), content="generate a pic of a cat")
+        await b.on_message(msg)
+        check("pic trigger: file sent",
+              msg.channel.sent and msg.channel.sent[0][1] is not None
+              and msg.channel.sent[0][1].filename == "image.jpg")
+        check("pic trigger: inbox notes it", "[image] generate a pic of a cat" in inbox_text(tmp))
+        msg = FakeMessage(FakeAuthor(), content="generate a picture of a dog")
+        await b.on_message(msg)
+        check("picture trigger: file sent",
+              msg.channel.sent and msg.channel.sent[0][1] is not None
+              and msg.channel.sent[0][1].filename == "image.jpg")
+        check("picture trigger: inbox notes it", "[image] generate a picture of a dog" in inbox_text(tmp))
+        media.pollinations_generate_image = orig_poll
+
+        # --- 6b. Image generation with no key: free Pollinations tier ---
+        b = make_bot(tmp)
+        b.gemini_key = ""
+        media.pollinations_generate_image = lambda *a, **k: b"\xff\xd8\xffJPEGFAKE"
+        msg = FakeMessage(FakeAuthor(), content="draw me a cat")
+        await b.on_message(msg)
+        check("no-key image: free tier file sent",
+              msg.channel.sent and msg.channel.sent[0][1] is not None
+              and msg.channel.sent[0][1].filename == "image.jpg")
+        media.pollinations_generate_image = orig_poll
+
+        # --- 6c. Search: live results -> Gemini answer + sources ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        import search as search_mod
+        orig_search = search_mod.web_search
+        search_mod.web_search = lambda q, max_results=5: [
+            {"title": "Green Hell VR - CO-OP Mode Coming to PCVR on December 10!",
+             "url": "https://store.steampowered.com/news/app/1782330/view/699908403098552955",
+             "snippet": "Mark your calendars for December 10!"}]
+
+        async def fake_gemini_reply(key, model, prompt, text):
+            return "Co-op lands on Steam on 10 December."
+        orig_gemini_reply = bot.gemini_reply
+        bot.gemini_reply = fake_gemini_reply
+        msg = FakeMessage(FakeAuthor(), content="/search when does Green Hell VR co-op come to Steam?")
+        await b.on_message(msg)
+        check("search: Gemini answer sent with sources",
+              msg.channel.sent and "10 December" in msg.channel.sent[0][0]
+              and "store.steampowered.com" in msg.channel.sent[0][0])
+        search_mod.web_search = orig_search
+        bot.gemini_reply = orig_gemini_reply
+
+        # --- 6d. Video: free tier file sent ---
+        # The handler calls media.generate_video (Agnes first, Pollinations
+        # fallback), so stub that wrapper — not the Pollinations function
+        # underneath it.
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        orig_vid = media.generate_video
+        media.generate_video = lambda *a, **k: b"\x00\x00\x00\x18ftypisomFAKEMP4"
+        msg = FakeMessage(FakeAuthor(), content="/video a dark navy cyber-otter waving")
+        await b.on_message(msg)
+        check("video: file attachment sent",
+              any(f is not None and f.filename == "video.mp4" for _, f in msg.channel.sent))
+        check("video: inbox notes it", "[video] a dark navy cyber-otter waving" in inbox_text(tmp))
+        media.generate_video = orig_vid
+
+        # --- 7. !join / !leave with a fake voice channel ---
+        b = make_bot(tmp)
+        vc_channel = FakeVoiceChannel()
+        author = FakeAuthor(voice=FakeVoiceState(channel=vc_channel))
+        msg = FakeMessage(author, content="!join", guild=FakeGuild())
+        await b.on_message(msg)
+        check("!join connects", b._voice_client is vc_channel.client)
+        check("!join confirms in channel",
+              msg.channel.sent and "Joined voice-room" in msg.channel.sent[0][0])
+        msg2 = FakeMessage(author, content="!leave", guild=FakeGuild())
+        await b.on_message(msg2)
+        check("!leave disconnects", vc_channel.client.disconnected and b._voice_client is None)
+
+        # --- 8. !join when Ben is not in a voice channel ---
+        b = make_bot(tmp)
+        msg = FakeMessage(FakeAuthor(voice=FakeVoiceState(channel=None)),
+                          content="!join", guild=FakeGuild())
+        await b.on_message(msg)
+        check("!join with no channel: plain message",
+              msg.channel.sent and "not in a voice channel" in msg.channel.sent[0][0])
+        check("!join with no channel: not connected", b._voice_client is None)
+
+        # --- 9. Non-Ben user ignored (even with !join) ---
+        b = make_bot(tmp)
+        before = inbox_text(tmp)
+        msg = FakeMessage(FakeAuthor(user_id="777", name="SomeoneElse"),
+                          content="!join", guild=FakeGuild())
+        await b.on_message(msg)
+        check("non-Ben ignored", inbox_text(tmp) == before and not msg.channel.sent
+              and b._voice_client is None)
+
+        # --- 10. Photo described via vision, then direct reply ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        orig_desc = media.gemini_describe_image
+        media.gemini_describe_image = lambda *a, **k: "a tabby cat on a sofa"
+        seen = {}
+
+        async def fake_direct2(bridge, text):
+            seen["text"] = text
+            return "Cute cat."
+        bot.try_direct_reply = fake_direct2
+        msg = FakeMessage(FakeAuthor(), content="look at this",
+                          attachments=[FakeAttachment("cat.jpg", "image/jpeg", b"FAKEJPG")])
+        await b.on_message(msg)
+        check("photo described into inbox", "[photo] a tabby cat on a sofa" in inbox_text(tmp))
+        check("photo description passed to LLM", "[photo] a tabby cat on a sofa" in seen.get("text", ""))
+        check("photo reply sent", msg.channel.sent and msg.channel.sent[0][0] == "Cute cat.")
+        media.gemini_describe_image = orig_desc
+        bot.try_direct_reply = orig_direct
+
+        # --- 11. Speak: TTS bytes played into the joined voice channel ---
+        b = make_bot(tmp)
+        vc = FakeVoiceClient()
+        b._voice_client = vc
+        orig_tts = media.tts_bytes
+        media.tts_bytes = lambda text, voice_id, model_id="eleven_turbo_v2_5": b"FAKEMP3"
+        import glob
+        before = set(glob.glob(str(Path(tempfile.gettempdir()) / "tmp*.mp3")))
+        await b._speak_reply("Hello from the voice channel.")
+        check("speak: audio played", len(vc.played) == 1)
+        after = set(glob.glob(str(Path(tempfile.gettempdir()) / "tmp*.mp3")))
+        check("speak: temp file cleaned up", after == before,
+              f"new mp3s left in /tmp: {sorted(after - before)}")
+        media.tts_bytes = orig_tts
+
+        # --- 12. Oversize attachment skipped, plainly noted ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        msg = FakeMessage(FakeAuthor(), content="",
+                          attachments=[FakeAttachment("big.ogg", "audio/ogg", b"x", size=6 * 1024 * 1024)])
+        await b.on_message(msg)
+        check("oversize attachment: skipped with cap note",
+              msg.channel.sent and "5 MB cap" in msg.channel.sent[0][0])
+
+    # --- 13. media.py pure bits: billing detection + parsers (no network) ---
+    orig_urlopen = media.urllib.request.urlopen
+
+    def billing_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {},
+                                     io.BytesIO(b'{"error": {"message": "billing account not enabled"}}'))
+
+    media.urllib.request.urlopen = billing_urlopen
+    result = media.gemini_generate_image("fake-key", "a cat")
+    check("media: billing error -> None + last_error",
+          result is None and (media.last_error or "").startswith("billing:"),
+          str(media.last_error))
+    media.urllib.request.urlopen = orig_urlopen
+    check("media: image parser extracts inlineData",
+          media._parse_image({"candidates": [{"content": {"parts": [
+              {"text": "here"}, {"inlineData": {"data": "aGVsbG8="}}
+          ]}}]}) == b"hello")
+    check("media: text parser joins parts",
+          media._parse_text({"candidates": [{"content": {"parts": [
+              {"text": "Hello "}, {"text": "there"}]}}]}) == "Hello there")
+    check("media: VOICE_IDS both set",
+          media.VOICE_IDS["neonotter"] == "wDsJlOXPqcvIUKdLXjDs"
+          and media.VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
+    body, ctype = media._multipart_body({"model_id": "scribe_v2"}, "file",
+                                        "audio.ogg", "audio/ogg", b"ABC")
+    check("media: multipart body well-formed",
+          b"scribe_v2" in body and b"ABC" in body and ctype.startswith("multipart/form-data"))
+
+    print(f"{'ALL TESTS PASSED' if not failures else 'FAILURES: ' + str(failures)}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(run_tests()))
