@@ -28,7 +28,9 @@ BotFather instead of the Developer Portal).
   or by replying to one of its messages, and it answers. Anything else
   gets silence — even from Ben, and even when the message names another
   bot. That is the fix for 6 Dec 2026, when both bots answered a
-  question meant for one of them only. It reacts ✅ to a message it picked
+  question meant for one of them only. Exception: a message addressed to
+  both bots ("both of you", "you two", "you guys", "you all", "you
+  both", or naming both bots) is answered by both. It reacts ✅ to a message it picked
   up but could not answer directly, so Ben knows it was seen.
 - **Tell Muse** — say "tell Muse ...", "ask Muse ...", "pass this on to
   Muse ..." (or the same with "main" / "the main one") and the bot
@@ -41,6 +43,11 @@ BotFather instead of the Developer Portal).
   its real capabilities: VR worlds and avatars (Unity, Blender, Udon),
   image and video generation, voice notes and voice replies, web search,
   general chat and coding help. No generic capability dumps.
+- **Knows the other bot** — the bot knows NeonOtter, Ben's other AI
+  assistant, a playful dark navy cyber-otter. Both run Gemini 4 Argon
+  via OpenCode Go on Telegram and Discord, and the bot will answer for
+  both when Ben asks about "both of you" — it never pretends not to
+  know NeonOtter.
 - **Server questions (phase 3)** — ask "how many people are on the
   server", "who's online", "is Gareth online" or "what is Gareth
   playing" and the bot answers from real guild data (Server Members

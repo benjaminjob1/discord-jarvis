@@ -219,13 +219,33 @@ def main() -> int:
             asyncio.run(client.on_message(msg))
             assert sent == ["hello back"]
             print("ok: server 'Tell Jarvis ...' (no muse/main) -> normal direct reply")
+
+            # 6m. Server "both of you" -> processed (both-answer exception).
+            msg, sent, _ = server_message(999, "What models are both of you using?")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["hello back"]
+            print("ok: server 'both of you ...' -> processed (both bots answer)")
+
+            # 6n. Server naming BOTH bots -> processed.
+            msg, sent, _ = server_message(999, "Jarvis and OtherBot, what models are you using?")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["hello back"]
+            print("ok: server naming both bots -> processed")
+
+            # 6o. Server "you always ..." is NOT "you all" -> ignored.
+            before = inbox_text()
+            msg, sent, _ = server_message(999, "you always win")
+            asyncio.run(client.on_message(msg))
+            assert inbox_text() == before and sent == []
+            print("ok: server 'you always ...' is not a both-bots address -> ignored")
         finally:
             bot.try_direct_reply = orig_direct
 
     # 7. addressing.py pure functions: tell-Muse detection, name
-    # matching, leading-name stripping.
+    # matching, leading-name stripping, both-bots addressing.
     from addressing import (  # noqa: E402
-        contains_bot_name, detect_tell_muse, strip_leading_name)
+        contains_bot_name, contains_both_phrase, detect_tell_muse,
+        strip_leading_name)
     for text in ("tell Muse check the poll", "Tell main Muse to check it",
                  "tell Jarvis main to check it", "tell the main one hi",
                  "ask Muse what time it is", "pass this on to Muse: hi",
@@ -248,6 +268,12 @@ def main() -> int:
     assert strip_leading_name("Jarvis: hello", ("jarvis",)) == "hello"
     assert strip_leading_name("hello there", ("jarvis",)) == "hello there"
     print("ok: strip_leading_name (leading name only)")
+    for text in ("What models are both of you using?", "you two",
+                 "hey you guys", "you all", "you both", "BOTH OF YOU"):
+        assert contains_both_phrase(text) is True, text
+    for text in ("you always win", "hello", "", "you twofold"):
+        assert contains_both_phrase(text) is False, text
+    print("ok: contains_both_phrase (both-bots addressing)")
 
     # 8. System prompts: concise, short real-capability list only.
     from gemini import SYSTEM_PROMPTS  # noqa: E402
@@ -258,6 +284,15 @@ def main() -> int:
         assert "drafting" not in prompt, name
         assert "data analysis" not in prompt, name
     print("ok: system prompts (concise, real capabilities only)")
+
+    # 8b. Bot-to-bot awareness: each prompt names the other bot, the
+    # shared model and the shared platform.
+    assert "NeonOtter" in SYSTEM_PROMPTS["jarvis"]
+    for name, prompt in SYSTEM_PROMPTS.items():
+        assert "Gemini 4 Argon" in prompt, name
+        assert "OpenCode Go" in prompt, name
+        assert "Telegram and Discord" in prompt, name
+    print("ok: system prompts name the other bot (bot-to-bot awareness)")
 
     print(f"{'ALL TESTS PASSED' if failures == 0 else 'FAILURES: ' + str(failures)}")
     return 1 if failures else 0

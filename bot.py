@@ -107,7 +107,8 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
-from addressing import contains_bot_name, detect_tell_muse, strip_leading_name
+from addressing import (contains_bot_name, contains_both_phrase,
+                        detect_tell_muse, strip_leading_name)
 from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
 from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
@@ -872,11 +873,15 @@ class BridgeBot(discord.Client):
 
         # Server channels: reply ONLY when addressed to THIS bot — by
         # @mention, by name, or as a reply to one of its own messages.
-        # DMs are always addressed.
+        # Exception: a message addressed to BOTH bots ("both of you",
+        # "you two", "you guys", "you all", "you both", or naming both
+        # bots) is addressed to both, so both answer. DMs are always
+        # addressed.
         if not is_dm:
             addressed = (
                 is_mention
                 or contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
+                or contains_both_phrase(raw_text)
                 or await self._is_reply_to_me(message)
             )
             if not addressed:

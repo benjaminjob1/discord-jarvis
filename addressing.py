@@ -8,9 +8,11 @@ module never names a bot itself, so the same file is used by every bot.
 Group rule (6 Dec 2026): in a group or server channel a bot replies
 only when the message is addressed to IT specifically — by name, by
 @mention, or as a reply to one of its own messages. A message naming
-the other bot, or neither bot, gets silence. DMs are unchanged: the bot
-always replies there. Only Ben is ever answered (the caller's allowlist
-still applies first).
+the other bot, or neither bot, gets silence. Exception: a message
+addressed to BOTH bots ("both of you", "you two", "you guys", "you
+all", "you both", or naming both bots) is addressed to both, so both
+answer. DMs are unchanged: the bot always replies there. Only Ben is
+ever answered (the caller's allowlist still applies first).
 
 "tell Muse" rule (6 Dec 2026): when Ben says "tell Muse ...", "ask
 Muse ...", "pass this on to Muse ..." (or the same with "main" / "the
@@ -41,6 +43,23 @@ _NOT_A_FORWARD_RES = (
     re.compile(r"^\s*(?:(?:hi|hey|hello)[, ]+)?(?:please\s+)?ask me about\b",
                re.IGNORECASE),
 )
+
+
+# Phrases that address both bots at once (see contains_both_phrase).
+BOTH_PHRASES = ("both of you", "you two", "you guys", "you all", "you both")
+
+
+def contains_both_phrase(text: str) -> bool:
+    """True if `text` addresses BOTH bots at once — "both of you", "you
+    two", "you guys", "you all", "you both" (whole phrase,
+    case-insensitive). "you always" does NOT match "you all"."""
+    if not text:
+        return False
+    for phrase in BOTH_PHRASES:
+        if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)",
+                     text, re.IGNORECASE):
+            return True
+    return False
 
 
 def contains_bot_name(text: str, names) -> bool:
