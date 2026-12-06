@@ -188,11 +188,18 @@ class FakeBot:
         self.bot_cfg = {"name": displays.get(bot_name, bot_name)}
         self.other_display = ("Jarvis" if bot_name == "otherbot"
                               else "OtherBot")
-        # The peer's Discord user id (OTHER_BOT_IDS in bot.py) and the
-        # names Ben uses for each bot (ADDRESS_NAMES in bot.py).
-        peer_ids = {"otherbot": 1578782262445609020,
-                    "jarvis": 1578790788773449888}
+        # The peer's Discord user id (OTHER_BOT_IDS in bot.py — keyed
+        # by THIS bot's name, value is the OTHER bot's id).
+        peer_ids = {"otherbot": 1578790788773449888,  # JarvisBot#8151
+                    "jarvis": 1578782262445609020}  # OtherBot#1470
         self.other_bot_id = peer_ids.get(bot_name)
+        # This bot's own Discord user id (the login lines prove it:
+        # OtherBot#1470 is 1578782262445609020, JarvisBot#8151 is
+        # 1578790788773449888). The sink must drop its own id — a bot
+        # never receives its own audio back from Discord.
+        own_ids = {"otherbot": 1578782262445609020,
+                   "jarvis": 1578790788773449888}
+        self.discord_id = own_ids.get(bot_name)
         self.other_address_names = (("jarvis",) if bot_name == "otherbot"
                                     else ("otherbot", "neon otter"))
         self.address_names = (("otherbot", "neon otter")
@@ -449,6 +456,11 @@ class TestBridgeSink(unittest.IsolatedAsyncioTestCase):
         # The peer bot's audio reaches the session too (6 Dec 2026,
         # bot-to-bot voice) — matched by Discord user id, never a name.
         sink.write(FakeUser(bot.other_bot_id), FakeData(ben_pcm))
+        self.assertEqual(iface.frames_received, 2)
+        # The bot's OWN id is dropped (a bot never receives its own
+        # audio back) — this also guards the peer-id mapping: if
+        # other_bot_id were ever the bot's own id, this would fail.
+        sink.write(FakeUser(bot.discord_id), FakeData(ben_pcm))
         self.assertEqual(iface.frames_received, 2)
         sink.write(FakeUser(12345), FakeData(ben_pcm))  # someone else
         sink.write(None, FakeData(ben_pcm))             # no user
