@@ -53,6 +53,10 @@ def make_fake_elevenlabs():
             self.started = False
             self.ended = False
             self.fail_start = False
+            self.context_updates = []
+            # Raise RuntimeError (socket not up yet) this many times
+            # from send_contextual_update, then succeed.
+            self.fail_context_updates = 0
 
         async def start_session(self):
             if self.fail_start:
@@ -63,6 +67,13 @@ def make_fake_elevenlabs():
 
         async def _feed(self, audio):
             pass
+
+        async def send_contextual_update(self, text):
+            if self.fail_context_updates > 0:
+                self.fail_context_updates -= 1
+                raise RuntimeError(
+                    "Session not started or websocket not connected.")
+            self.context_updates.append(text)
 
         async def end_session(self):
             self.ended = True
@@ -155,6 +166,7 @@ class FakeVoiceRecvClient:
 
 class FakeTextChannel:
     def __init__(self):
+        self.id = 820169450070343720
         self.sent = []
 
 
@@ -170,6 +182,10 @@ class FakeBot:
         self.transcripts = []
         self.replies = []
         self.sent = []
+        displays = {"otherbot": "OtherBot", "jarvis": "Jarvis"}
+        self.bot_cfg = {"name": displays.get(bot_name, bot_name)}
+        self.other_display = ("Jarvis" if bot_name == "otherbot"
+                              else "OtherBot")
 
     def append_voice_transcript(self, where, text):
         self.transcripts.append((where, text))
@@ -1236,6 +1252,127 @@ class _FakePlayerWS:
 
     async def speak(self, state):
         self.speaking_calls.append((time.monotonic(), str(state)))
+
+
+# ---------------------------------------------------------------- voice <-> text sharing (6 Dec 2026)
+
+class TestVoiceTextSharing(unittest.IsolatedAsyncioTestCase):
+    """Voice turns reach the shared group-context file, and the recent
+    text thread reaches the voice agent as a contextual update."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+        import botchat as _botchat
+        self.botchat = _botchat
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(), self.state), bot
+
+    def _context_file(self):
+        return (Path(self.tmpdir.name)
+                / "group-context-820169450070343720.jsonl")
+
+    async def test_voice_turns_recorded_to_text_channel_file(self):
+        session, bot = self._session()
+        await session._on_user_transcript("say hello in the channel")
+        await session._on_agent_response("Hello Ben, will do")
+        entries = [json.loads(line)
+                   for line in self._context_file().read_text().splitlines()]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["source"], "voice")
+        self.assertEqual(entries[0]["speaker"], "Ben")
+        self.assertEqual(entries[0]["text"], "say hello in the channel")
+        self.assertEqual(entries[1]["speaker"], "OtherBot")
+        self.assertEqual(entries[1]["text"], "Hello Ben, will do")
+        # The inbox still gets both turns, as before.
+        self.assertEqual(len(bot.transcripts), 1)
+        self.assertEqual(len(bot.replies), 1)
+
+    async def test_agent_correction_recorded(self):
+        session, bot = self._session()
+        await session._on_agent_response_correction("trunc", "fixed line")
+        entries = [json.loads(line)
+                   for line in self._context_file().read_text().splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["text"], "(corrected) fixed line")
+        self.assertEqual(entries[0]["speaker"], "OtherBot")
+
+    async def test_session_start_context_sent(self):
+        # Seed the thread the voice agent should be told about.
+        base = Path(self.tmpdir.name)
+        self.botchat.record_group_message(base, 820169450070343720, "Ben",
+                                          "the poll closes at midday")
+        self.botchat.record_group_message(base, 820169450070343720,
+                                          "otherbot", "Yes, Sunday 12:00 UK")
+        session, bot = self._session()
+        try:
+            status, _ = await session.start()
+            self.assertEqual(status, "live")
+            await asyncio.wait_for(session._context_task, timeout=5)
+            updates = session.conversation.context_updates
+            self.assertEqual(len(updates), 1)
+            self.assertIn("the poll closes at midday", updates[0])
+            self.assertIn("Sunday 12:00 UK", updates[0])
+            self.assertIn("don't bring it up unprompted", updates[0])
+        finally:
+            await session.stop()
+
+    async def test_no_context_no_update(self):
+        session, bot = self._session()
+        try:
+            status, _ = await session.start()
+            self.assertEqual(status, "live")
+            await asyncio.wait_for(session._context_task, timeout=5)
+            self.assertEqual(session.conversation.context_updates, [])
+        finally:
+            await session.stop()
+
+    async def test_context_retries_until_socket_up(self):
+        # The SDK raises RuntimeError from send_contextual_update
+        # until the websocket connects; the sender retries on the
+        # public method only.
+        base = Path(self.tmpdir.name)
+        self.botchat.record_group_message(base, 820169450070343720, "Ben",
+                                          "remember the milk")
+        session, bot = self._session()
+        session.live = True
+        session.conversation = session._create_conversation()
+        session.conversation.fail_context_updates = 2
+        old_retry = cb.CONTEXT_RETRY_SECONDS
+        cb.CONTEXT_RETRY_SECONDS = 0.01
+        try:
+            session._maybe_send_session_context()
+            await asyncio.wait_for(session._context_task, timeout=5)
+        finally:
+            cb.CONTEXT_RETRY_SECONDS = old_retry
+        self.assertEqual(len(session.conversation.context_updates), 1)
+        self.assertIn("remember the milk",
+                      session.conversation.context_updates[0])
+
+    async def test_context_not_sent_when_session_ends(self):
+        base = Path(self.tmpdir.name)
+        self.botchat.record_group_message(base, 820169450070343720, "Ben",
+                                          "remember the milk")
+        session, bot = self._session()
+        session.live = False
+        session.conversation = session._create_conversation()
+        session._maybe_send_session_context()
+        await asyncio.wait_for(session._context_task, timeout=5)
+        self.assertEqual(session.conversation.context_updates, [])
 
 
 if __name__ == "__main__":

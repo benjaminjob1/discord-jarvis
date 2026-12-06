@@ -583,6 +583,19 @@ def main() -> int:
             assert direct_calls and "I use Argon for the hard stuff." in (
                 direct_calls[0][1] or ""), direct_calls
             print("ok: peer context in answer (other bot's server message in extra_context)")
+            # 10a-voice. A live-voice turn recorded in the same channel
+            # appears in the answering context too, so the text bot can
+            # answer about the voice session (6 Dec 2026).
+            botchat.record_voice_turn(
+                bot.bridge_dir(), 123, "otherbot", "Ben",
+                "say hello in the voice channel")
+            direct_calls.clear()
+            msg, sent = msg10("OtherBot, what did I say in voice?")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            assert direct_calls and "say hello in the voice channel" in (
+                direct_calls[0][1] or ""), direct_calls
+            print("ok: voice turns in answer (voice-channel turn in extra_context)")
             direct_calls.clear()
             msg, sent = msg10("what does Jarvis use?", guild=False,
                               channel_id=456)

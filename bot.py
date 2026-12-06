@@ -804,11 +804,14 @@ class BridgeBot(discord.Client):
         return msg_id
 
     def peer_context(self, chat_id) -> str | None:
-        """The other bot's recent messages in this server channel, as
-        one context block for the answering LLM (None when it has said
-        nothing there yet)."""
-        return botchat.peer_context_text(bridge_dir(), chat_id,
+        """The other bot's recent messages in this server channel,
+        plus recent live-voice turns with Ben there, as one context
+        block for the answering LLM (None when there is nothing).
+        Voice turns are shared, so both bots see the same ones."""
+        peer = botchat.peer_context_text(bridge_dir(), chat_id,
                                          self.bot_name, self.other_display)
+        voice = botchat.voice_context_text(bridge_dir(), chat_id)
+        return combine_extra_context(peer, voice)
 
     def voice_mode(self, chat_id) -> str:
         """This channel's voice-note reply mode: "both" (default),
@@ -1835,6 +1838,15 @@ class BridgeBot(discord.Client):
         # (and a stale one-off permission lapses).
         if not is_dm:
             botchat.note_ben_message(bridge_dir(), message.channel.id)
+            # Ben's own words in this server go into the shared context
+            # too (6 Dec 2026, voice<->text sharing): the voice agent
+            # reads the recent thread when a session starts, and the
+            # text bot needs Ben's lines to answer about the voice
+            # session. DMs stay out of the file, as before.
+            if raw_text:
+                botchat.record_group_message(bridge_dir(),
+                                             message.channel.id, "Ben",
+                                             raw_text)
 
         # A voice-message attachment with no text cannot carry a name,
         # so addressing is impossible: a BARE voice note in a server is

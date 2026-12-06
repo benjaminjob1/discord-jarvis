@@ -68,6 +68,14 @@ BOTCHAT_MAX_TURNS = 3
 # How many of the other bot's recent group messages go into the
 # answering context.
 CONTEXT_KEEP = 10
+# How many recent turns (text + voice) go into the voice agent's
+# session-start context, and how long that block may be.
+VOICE_CONTEXT_KEEP = 10
+CONTEXT_MAX_CHARS = 2000
+# The author marker for Ben's own messages recorded in the context
+# file (6 Dec 2026, voice<->text sharing): Ben's lines are context,
+# not peer-bot messages, so peer readers skip them.
+BEN_AUTHOR = "Ben"
 # Context file pruning: rewrite keeping the last N lines once the
 # file grows past M lines (best effort; losing a few context lines
 # is harmless).
@@ -109,15 +117,23 @@ def _lock_path(base_dir: Path) -> Path:
 # --- shared group context (visibility) ----------------------------------
 
 def record_group_message(base_dir: Path, chat_id, bot_name: str,
-                         text: str) -> None:
+                         text: str, source: str | None = None) -> None:
     """Append one of this bot's group replies to the shared context
     file for the chat. Never raises (a failed write must never break
-    a reply). DMs are never recorded — the caller checks that."""
+    a reply). DMs are never recorded — the caller checks that.
+    `bot_name` is the writing bot, or BEN_AUTHOR for one of Ben's own
+    messages in the server (6 Dec 2026, voice<->text sharing — the
+    voice agent reads the recent thread at session start). `source`
+    marks a non-text origin ("voice" for live-voice turns, written
+    by record_voice_turn); it is omitted from the entry when None,
+    so older entries without it read exactly as before."""
     if not text:
         return
     path = context_path(base_dir, chat_id)
     entry = {"bot": bot_name, "text": text,
              "ts": time.time()}
+    if source is not None:
+        entry["source"] = source
     try:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -145,7 +161,11 @@ def _prune_context(path: Path) -> None:
 def read_peer_messages(base_dir: Path, chat_id, my_bot: str,
                        limit: int = CONTEXT_KEEP) -> list[dict]:
     """The other bot's recent messages in this chat (oldest first),
-    at most `limit`. Unparsable lines are skipped. Never raises."""
+    at most `limit`. Unparsable lines are skipped. Never raises.
+    Ben's own recorded messages (bot == BEN_AUTHOR) are not peer-bot
+    messages, and live-voice turns (source == "voice") have their
+    own reader — both are skipped here so the "Recent messages from
+    X" block never misattributes them to the other bot."""
     path = context_path(base_dir, chat_id)
     entries: list[dict] = []
     try:
@@ -158,6 +178,10 @@ def read_peer_messages(base_dir: Path, chat_id, my_bot: str,
         except (json.JSONDecodeError, TypeError):
             continue
         if not isinstance(entry, dict) or entry.get("bot") == my_bot:
+            continue
+        if entry.get("bot") == BEN_AUTHOR:
+            continue
+        if entry.get("source") == "voice":
             continue
         if not entry.get("text"):
             continue
@@ -182,6 +206,139 @@ def peer_context_text(base_dir: Path, chat_id, my_bot: str,
     lines.append(f"Use these when Ben asks about {peer_display_name}; "
                  "they are what he actually said.")
     return "\n".join(lines)
+
+
+# --- voice <-> text sharing (6 Dec 2026) -------------------------------
+# The text bot could not see a live voice session: the transcript
+# lived only inside the ElevenLabs ConvAI session. Each voice turn is
+# now written to the same group-context file, marked source="voice",
+# so the text side can answer about the voice channel; and when a
+# voice session starts, the recent thread is handed to the agent as
+# a contextual update (see convai_bridge.py). Voice turns are Ben's
+# own speech in his own server, stored on his own VM alongside the
+# text messages already stored the same way — no new exposure.
+
+def record_voice_turn(base_dir: Path, chat_id, bot_name: str,
+                      speaker: str, text: str) -> None:
+    """Append one live-voice turn to the shared context file for the
+    chat: Ben's spoken utterance (speaker == BEN_AUTHOR) or the
+    agent's spoken reply (speaker == the bot's display name). The
+    entry carries source="voice" so peer readers skip it (it has its
+    own reader below) and the bot's own text side still sees it.
+    Never raises."""
+    if not text:
+        return
+    path = context_path(base_dir, chat_id)
+    entry = {"bot": bot_name, "text": text, "ts": time.time(),
+             "source": "voice", "speaker": speaker}
+    try:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _prune_context(path)
+    except Exception:  # noqa: BLE001 - context is best effort
+        pass
+
+
+def read_voice_turns(base_dir: Path, chat_id,
+                     limit: int = VOICE_CONTEXT_KEEP) -> list[dict]:
+    """Live-voice turns in this chat (oldest first), at most `limit`.
+    Each item is {"speaker", "text", "ts"}. Never raises."""
+    path = context_path(base_dir, chat_id)
+    turns: list[dict] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return turns
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("source") != "voice" or not entry.get("text"):
+            continue
+        turns.append({"speaker": entry.get("speaker") or entry.get("bot", "?"),
+                      "text": entry["text"],
+                      "ts": entry.get("ts", 0)})
+    return turns[-limit:] if limit else turns
+
+
+def _fit_turn_lines(turn_lines: list[str], header: str, footer: str,
+                    max_chars: int) -> list[str]:
+    """Drop the oldest turn lines until header + turns + footer fit
+    max_chars (keeps at least the newest turn)."""
+    fixed = len(header) + 1 + (len(footer) + 1 if footer else 0)
+    while (len(turn_lines) > 1
+           and sum(len(line) + 1 for line in turn_lines) + fixed > max_chars):
+        turn_lines.pop(0)
+    return turn_lines
+
+
+def voice_context_text(base_dir: Path, chat_id,
+                       limit: int = VOICE_CONTEXT_KEEP,
+                       max_chars: int = CONTEXT_MAX_CHARS) -> str | None:
+    """Recent live-voice turns in this chat as one context block for
+    the answering LLM, or None when there are none. Speaker labels
+    distinguish Ben's spoken words from the bot's spoken replies.
+    The block is prepended to the user's message (not to the system
+    prompt), so it only applies to that one answer."""
+    turns = read_voice_turns(base_dir, chat_id, limit)
+    if not turns:
+        return None
+    header = ("Recent live voice conversation with Ben in this server "
+              "(spoken aloud in the voice channel, not typed here):")
+    footer = ("Use these when Ben asks about the voice channel; they "
+              "are what was actually said there.")
+    turn_lines = [f"- {turn['speaker']} (voice): {turn['text']}"
+                  for turn in turns]
+    turn_lines = _fit_turn_lines(turn_lines, header, footer, max_chars)
+    return "\n".join([header] + turn_lines + [footer])
+
+
+def thread_context_text(base_dir: Path, chat_id,
+                        display_names: dict | None = None,
+                        limit: int = VOICE_CONTEXT_KEEP,
+                        max_chars: int = CONTEXT_MAX_CHARS) -> str | None:
+    """The recent thread in this chat — Ben's text messages, bot
+    replies, and live-voice turns — as one short block, for handing
+    to the voice agent when a session starts. Oldest first, so it
+    reads chronologically. None when the file has nothing usable.
+    `display_names` maps the bot keys stored in the file
+    ("otherbot"/"jarvis") to display names; without it the stored
+    values are used as-is."""
+    path = context_path(base_dir, chat_id)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    entries = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(entry, dict) or not entry.get("text"):
+            continue
+        entries.append(entry)
+    entries = entries[-limit:] if limit else entries
+    if not entries:
+        return None
+    names = display_names or {}
+    turn_lines = []
+    for entry in entries:
+        if entry.get("source") == "voice":
+            speaker = (entry.get("speaker")
+                       or names.get(entry.get("bot", ""), entry.get("bot", "?")))
+            turn_lines.append(f"- {speaker} (voice): {entry['text']}")
+        else:
+            who = entry.get("bot", "?")
+            turn_lines.append(f"- {names.get(who, who)}: {entry['text']}")
+    header = ("Context from this server's text chat just before this "
+              "voice session started. Use it if Ben refers back to "
+              "something said there; don't bring it up unprompted.")
+    turn_lines = _fit_turn_lines(turn_lines, header, "", max_chars)
+    return "\n".join([header] + turn_lines)
 
 
 # --- state file ----------------------------------------------------------

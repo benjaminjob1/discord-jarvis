@@ -631,5 +631,96 @@ class PendingMediaTests(unittest.TestCase):
                 botchat.pending_media(base, "123")["kind"], "video")
 
 
+class VoiceContextTests(unittest.TestCase):
+    """Voice <-> text sharing (6 Dec 2026): voice turns in the shared
+    context file, Ben's recorded text messages, and the thread block
+    handed to the voice agent at session start."""
+
+    def test_voice_turns_round_trip_with_speakers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_voice_turn(base, -100, "otherbot", "Ben",
+                                      "say hello in the channel")
+            botchat.record_voice_turn(base, -100, "otherbot", "OtherBot",
+                                      "Hello Ben, will do")
+            turns = botchat.read_voice_turns(base, -100)
+            self.assertEqual([(t["speaker"], t["text"]) for t in turns],
+                             [("Ben", "say hello in the channel"),
+                              ("OtherBot", "Hello Ben, will do")])
+
+    def test_voice_context_text_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertIsNone(botchat.voice_context_text(base, -100))
+            botchat.record_voice_turn(base, -100, "otherbot", "Ben",
+                                      "what did I say in voice")
+            text = botchat.voice_context_text(base, -100)
+            self.assertIn("Recent live voice conversation", text)
+            self.assertIn("- Ben (voice): what did I say in voice", text)
+            self.assertIn("what was actually said there", text)
+
+    def test_peer_context_skips_voice_turns_and_ben_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_group_message(base, -100, "jarvis", "peer line")
+            botchat.record_group_message(base, -100, "Ben",
+                                         "Ben's text line")
+            botchat.record_voice_turn(base, -100, "jarvis", "Ben",
+                                      "Ben's voice line")
+            botchat.record_voice_turn(base, -100, "jarvis", "Jarvis",
+                                      "Jarvis voice reply")
+            peers = botchat.read_peer_messages(base, -100, "otherbot")
+            self.assertEqual([p["text"] for p in peers], ["peer line"])
+            text = botchat.peer_context_text(base, -100, "otherbot",
+                                             "Jarvis")
+            self.assertNotIn("Ben's text line", text)
+            self.assertNotIn("Ben's voice line", text)
+            self.assertNotIn("Jarvis voice reply", text)
+
+    def test_thread_context_includes_all_three_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_group_message(base, -100, "Ben",
+                                         "the poll closes at midday")
+            botchat.record_group_message(base, -100, "otherbot",
+                                         "Yes, Sunday 12:00 UK")
+            botchat.record_voice_turn(base, -100, "otherbot", "Ben",
+                                      "and remind me about it")
+            text = botchat.thread_context_text(
+                base, -100,
+                display_names={"otherbot": "OtherBot"})
+            self.assertIn("- Ben: the poll closes at midday", text)
+            self.assertIn("- OtherBot: Yes, Sunday 12:00 UK", text)
+            self.assertIn("- Ben (voice): and remind me about it", text)
+            self.assertIn("don't bring it up unprompted", text)
+
+    def test_thread_context_keeps_last_ten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for i in range(12):
+                botchat.record_group_message(base, -100, "Ben", f"line {i}")
+            text = botchat.thread_context_text(base, -100)
+            self.assertNotIn("- Ben: line 0\n", text)
+            self.assertNotIn("- Ben: line 1\n", text)
+            self.assertIn("- Ben: line 11", text)
+
+    def test_thread_context_empty_file_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertIsNone(botchat.thread_context_text(base, -100))
+
+    def test_fit_turn_lines_drops_oldest(self):
+        lines = botchat._fit_turn_lines(["a", "b", "c"], "H", "F", 9)
+        self.assertEqual(lines, ["b", "c"])
+        lines = botchat._fit_turn_lines(["a", "b", "c"], "H", "F", 5)
+        self.assertEqual(lines, ["c"])
+
+    def test_empty_voice_text_not_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_voice_turn(base, -100, "otherbot", "Ben", "")
+            self.assertFalse(botchat.context_path(base, -100).exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -68,9 +68,15 @@ enforced here with local counters in the bot's state file:
 The voice agent is a second brain (spec §4): it runs on ElevenLabs, not
 the OpenCode orchestrator — no /model, no fan-out, no bot-to-bot
 awareness, no inbox/outbox relay of its own. Transcripts flow back to
-the inbox so Muse sees the conversation afterwards. The agent prompts
-live in `agent-prompts.md` (canonical source of truth, applied 6 Dec
-2026) and must never claim OpenCode / Argon / Haiku / Fable.
+the inbox so Muse sees the conversation afterwards. Voice<->text
+sharing (6 Dec 2026): each turn is also written to the shared
+group-context file for the session's text channel (marked
+source="voice"), so the text bot can answer about the voice session;
+and when a session starts, the recent text thread is handed to the
+agent as a contextual update, so it knows what Ben was just
+discussing in text. The agent prompts live in `agent-prompts.md`
+(canonical source of truth, applied 6 Dec 2026) and must never claim
+OpenCode / Argon / Haiku / Fable.
 
 Never tested against a live voice channel yet. The live voice test
 (a spoken sentence transcribed end to end in a private channel) is the
@@ -91,6 +97,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import discord
+
+import botchat
 
 log = logging.getLogger("convai")
 
@@ -117,6 +125,13 @@ COST_PER_MINUTE = 0.083           # ~$0.08 platform + LLM (Gemini Flash)
 IDLE_LEAVE_SECONDS = 600          # nobody speaks for 10 min -> leave
 BEN_GONE_GRACE_SECONDS = 60       # Ben leaves the channel -> leave after this
 WATCHDOG_INTERVAL_SECONDS = 30
+# Session-start context (6 Dec 2026, voice<->text sharing): how long
+# the background send retries while the SDK websocket is still
+# connecting, and how often it retries. The SDK's
+# send_contextual_update raises RuntimeError until the socket is up,
+# so the retry is on the public method only — no private attributes.
+CONTEXT_RETRY_SECONDS = 0.5
+CONTEXT_TIMEOUT_SECONDS = 15.0
 
 try:
     from elevenlabs.conversational_ai.conversation import AsyncAudioInterface
@@ -944,6 +959,10 @@ class ConvaiSession:
         self._ben_gone_since: float | None = None
         self._reconnect_tried = False
         self._ended = False
+        # Session-start context task (6 Dec 2026, voice<->text
+        # sharing): hands the recent text thread to the agent once
+        # the SDK socket is up; None when nothing is in flight.
+        self._context_task: asyncio.Task | None = None
         # Audio verdict (6 Dec 2026): whether the agent/user were heard
         # at all — read at stop() for the one-line audio summary.
         self._user_transcript_seen = False
@@ -963,6 +982,32 @@ class ConvaiSession:
 
     # -- events from the SDK -------------------------------------------
 
+    def _display_name(self) -> str:
+        cfg = getattr(self.bot, "bot_cfg", None) or {}
+        return cfg.get("name") or getattr(self.bot, "bot_name", "bot")
+
+    def _bridge_dir(self) -> Path:
+        """Directory holding the shared botchat files — the same
+        directory as this bot's state file."""
+        return Path(self.state_path).parent
+
+    def _record_voice_turn(self, speaker: str, text: str) -> None:
+        """One live-voice turn into the shared group-context file for
+        the session's text channel (6 Dec 2026, voice->text): the
+        text side reads it back as voice context, so it can answer
+        about the voice session. Best effort — a failed write must
+        never break voice."""
+        try:
+            channel = getattr(self, "text_channel", None)
+            chat_id = getattr(channel, "id", None)
+            if chat_id is None:
+                return
+            botchat.record_voice_turn(
+                self._bridge_dir(), chat_id,
+                getattr(self.bot, "bot_name", "bot"), speaker, text)
+        except Exception as exc:  # noqa: BLE001 - context is best effort
+            log.warning("Voice-turn record failed: %s", exc)
+
     async def _on_user_transcript(self, text: str) -> None:
         if not text or not text.strip():
             return
@@ -978,6 +1023,7 @@ class ConvaiSession:
             self.bot.append_voice_transcript(self.where, text.strip())
         except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
             log.warning("Inbox append (user transcript) failed: %s", exc)
+        self._record_voice_turn("Ben", text.strip())
 
     async def _on_agent_response(self, text: str) -> None:
         if not text or not text.strip():
@@ -988,6 +1034,7 @@ class ConvaiSession:
             self.bot.append_voice_reply(self.where, text.strip())
         except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
             log.warning("Inbox append (agent response) failed: %s", exc)
+        self._record_voice_turn(self._display_name(), text.strip())
 
     async def _on_agent_response_correction(self, original: str,
                                             corrected: str) -> None:
@@ -997,6 +1044,8 @@ class ConvaiSession:
             self.bot.append_voice_reply(self.where, f"(corrected) {corrected}")
         except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
             log.warning("Inbox append (correction) failed: %s", exc)
+        self._record_voice_turn(self._display_name(),
+                                f"(corrected) {corrected}")
 
     async def _on_disconnect(self, details) -> None:
         reason = getattr(details, "reason", "?")
@@ -1033,6 +1082,9 @@ class ConvaiSession:
                                 "reconnect — Ben will hear nothing in %s",
                                 self.where)
                 log.info("ConvAI reconnected")
+                # Fresh conversation, fresh agent state: re-send the
+                # text thread so the agent keeps the context.
+                self._maybe_send_session_context()
                 return
             except Exception as exc:  # noqa: BLE001 - reconnect failed
                 log.warning("ConvAI reconnect failed: %s", exc)
@@ -1060,6 +1112,70 @@ class ConvaiSession:
                 self._on_agent_response_correction),
             callback_disconnect=self._on_disconnect,
         )
+
+    # -- session-start context (6 Dec 2026, text->voice) ---------------
+
+    def _maybe_send_session_context(self) -> None:
+        """Hand the voice agent the recent text thread (see
+        _send_session_context). Non-blocking: a background task
+        retries until the SDK socket is up, and gives up quietly if
+        the session ends first. No-op when one is already in flight.
+        Never raises."""
+        if self._context_task is not None and not self._context_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._context_task = loop.create_task(self._send_session_context())
+
+    async def _send_session_context(self) -> None:
+        """Build the recent-thread block for the session's text channel
+        and send it to the agent as one contextual update — the SDK's
+        non-interrupting route for session-start context (it updates
+        the conversation state without prompting a reply). Retries
+        while the websocket is still connecting: start_session only
+        spawns the run task, so send_contextual_update raises
+        RuntimeError until the socket is up. Gives up quietly when
+        there is no recent thread, when the session ends, or when the
+        socket is still not up after CONTEXT_TIMEOUT_SECONDS — voice
+        still works then, just without the text context."""
+        try:
+            channel = getattr(self, "text_channel", None)
+            chat_id = getattr(channel, "id", None)
+            if chat_id is None:
+                return
+            names = {getattr(self.bot, "bot_name", "bot"):
+                     self._display_name()}
+            other_keys = [k for k in AGENT_IDS
+                          if k != getattr(self.bot, "bot_name", None)]
+            if other_keys:
+                names[other_keys[0]] = getattr(
+                    self.bot, "other_display", other_keys[0])
+            block = botchat.thread_context_text(
+                self._bridge_dir(), chat_id, display_names=names)
+            if not block:
+                return
+            deadline = time.monotonic() + CONTEXT_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if not self.live or self.conversation is None:
+                    return
+                try:
+                    await self.conversation.send_contextual_update(block)
+                    log.info("ConvAI session-start context sent (%d chars)",
+                             len(block))
+                    return
+                except RuntimeError:
+                    await asyncio.sleep(CONTEXT_RETRY_SECONDS)
+                except Exception as exc:  # noqa: BLE001 - context is best effort
+                    log.warning("ConvAI session-start context failed: %s", exc)
+                    return
+            log.warning("ConvAI session-start context not sent: socket "
+                        "not up in %.0fs", CONTEXT_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - context is best effort
+            log.warning("ConvAI session-start context failed: %s", exc)
 
     def _refresh_dave_hook(self) -> None:
         """(Re)install the DAVE transition hook + send-stats on the live
@@ -1212,6 +1328,8 @@ class ConvaiSession:
         self.last_user_at = self.start_time
         self.bot.convai_session = self
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        # Hand the agent the recent text thread (non-blocking).
+        self._maybe_send_session_context()
         log.info("ConvAI session live in %s (agent %s)", self.where, self.agent_id)
         warn = ""
         if monthly >= MONTHLY_WARN_MINUTES:
@@ -1298,6 +1416,9 @@ class ConvaiSession:
             except asyncio.CancelledError:
                 pass
             self._watchdog_task = None
+        if self._context_task is not None:
+            self._context_task.cancel()
+            self._context_task = None
         minutes = self.session_minutes()
         if self.conversation is not None:
             try:
