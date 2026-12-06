@@ -617,10 +617,11 @@ def invent_media_prompt() -> str:
     return random.choice(INVENTED_MEDIA_PROMPTS)
 
 
+# scrub-protect-start
 # --- Smart media prompts (6 Dec 2026) ----------------------------------
 # detect_media_intent hands the WHOLE message to the generator as the
 # prompt ("Hey bots can one of you generate a pic for this group (that
-# has me, Jarvis and OtherBot obs) thx") — and Pollinations does its
+# has me, Jarvis and NeonOtter obs) thx") — and Pollinations does its
 # best with the request framing, the meta-talk ("why this, pls generate
 # better") and names it cannot picture. Ben's 6 Dec incident: three
 # anime girls for a group pic, then a white cat for a group icon.
@@ -632,7 +633,7 @@ def invent_media_prompt() -> str:
 _MEDIA_SUBJECT_DESCRIPTIONS = {
     "ben": "Ben, a young man",
     "jarvis": "Jarvis, a silver robot butler in a black tuxedo",
-    "otherbot": "OtherBot, a dark navy cyber-otter",
+    "neonotter": "NeonOtter, a dark navy cyber-otter",
 }
 
 # Meta-talk and request framing that must never reach the generator.
@@ -648,14 +649,14 @@ _MEDIA_META_RE = re.compile(
 # the composer handles itself, subject words already described).
 _MEDIA_SCENE_FILLERS = {
     "this", "that", "has", "with", "in", "on", "at", "group", "icon",
-    "simple", "telegram", "jarvis", "otherbot", "neon", "otter", "ben",
+    "simple", "telegram", "jarvis", "neonotter", "neon", "otter", "ben",
     "me", "cyber", "us", "together", "better",
 }
 
 
 def _media_mentioned_subjects(text: str, reply_parent: str | None) -> list[str]:
     """Known subjects named in the request (or its replied-to parent):
-    "ben", "jarvis", "otherbot", in Ben-first order. "me" counts as
+    "ben", "jarvis", "neonotter", in Ben-first order. "me" counts as
     Ben only in a group context (another subject named, or "group" /
     "us" / "together" in the text) — "draw me a cat" is a request, not
     a portrait of Ben."""
@@ -666,15 +667,15 @@ def _media_mentioned_subjects(text: str, reply_parent: str | None) -> list[str]:
         found.append("ben")
     if re.search(r"\bjarvis\b", low):
         found.append("jarvis")
-    if re.search(r"\bneon\s*otter\b|\botherbot\b|\botter\b", low):
-        found.append("otherbot")
+    if re.search(r"\bneon\s*otter\b|\bneonotter\b|\botter\b", low):
+        found.append("neonotter")
     if "ben" not in found and re.search(r"\bme\b", low):
         groupish = ("group" in low or "together" in low
                     or re.search(r"\bus\b", low) is not None
                     or len(found) > 0)
         if groupish:
             found.insert(0, "ben")
-    order = ["ben", "jarvis", "otherbot"]
+    order = ["ben", "jarvis", "neonotter"]
     return sorted(found, key=order.index)
 
 
@@ -745,6 +746,7 @@ def build_media_prompt(text: str, kind: str,
     return raw
 
 
+# scrub-protect-end
 # --- Voice scripts (6 Dec 2026) ---------------------------------------
 # Same idea as build_media_prompt, for "say ...": the bot should speak
 # the CONTENT Ben asked for, not a chat reply about it. "say hello to
