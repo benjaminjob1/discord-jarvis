@@ -353,8 +353,125 @@ def test_env():
     check("ffmpeg present", voice.load_media() is not None)  # media.py exists
 
 
+def test_join_intent():
+    """Natural-language voice join/leave detection (6 Dec 2026,
+    #bots-chat incident: "can you join voice channel pls" must ACT).
+    Pure functions in voice.py."""
+    d = voice.detect_voice_join_intent
+    # The incident itself: a request, not a question.
+    check("join-intent: incident phrase fires as join-any",
+          d("can you join voice channel pls") == ("join-any", None))
+    check("join-intent: bare 'join voice' fires",
+          d("join voice") == ("join-any", None))
+    check("join-intent: 'join the voice channel' fires",
+          d("join the voice channel") == ("join-any", None))
+    check("join-intent: 'hop into voice' fires",
+          d("hop into voice") == ("join-any", None))
+    check("join-intent: 'come to voice' fires",
+          d("come to voice") == ("join-any", None))
+    check("join-intent: named channel extracted",
+          d("join the Bots voice channel") == ("join", "Bots"))
+    check("join-intent: 'join General' is a maybe (needs resolution)",
+          d("join General") == ("join-maybe", "General"))
+    check("join-intent: 'join the voice channel General' names General",
+          d("join the voice channel General") == ("join", "General"))
+    check("join-intent: 'join voice channel General pls' names General",
+          d("join voice channel General pls") == ("join", "General"))
+    check("join-intent: 'join me in voice' is join-self",
+          d("join me in voice") == ("join-self", None))
+    check("join-intent: 'join me in the voice channel' is join-self",
+          d("join me in the voice channel") == ("join-self", None))
+    check("join-intent: 'hop into the Bots voice channel' names Bots",
+          d("hop into the Bots voice channel") == ("join", "Bots"))
+    check("join-intent: 'hop into voice' is join-any",
+          d("hop into voice") == ("join-any", None))
+    check("join-intent: 'come to voice' is join-any",
+          d("come to voice") == ("join-any", None))
+    check("join-intent: 'join me' is join-self",
+          d("join me") == ("join-self", None))
+    check("join-intent: 'the one I am on pls' is join-self",
+          d("The one I am on pls") == ("join-self", None))
+    check("join-intent: 'the one I am on' alone is NOT a join",
+          d("The one I am on") is None)
+    check("join-intent: 'my channel pls' is join-self",
+          d("my channel pls") == ("join-self", None))
+    # Must NOT fire: a game, a poll, a future plan, a voice note.
+    check("join-intent: 'join me in VRChat' is only a maybe — the "
+          "handler falls through when no channel matches",
+          d("join me in VRChat") == ("join-maybe", "me in VRChat"))
+    check("join-intent: 'join the VR poll' is only a maybe",
+          d("join the VR poll") == ("join-maybe", "VR poll"))
+    check("join-intent: 'join voice later' does not fire",
+          d("join voice later") is None)
+    check("join-intent: 'join voice tomorrow' does not fire",
+          d("join voice tomorrow") is None)
+    check("join-intent: 'join the voice note' is only a maybe — the "
+          "handler falls through when no channel matches",
+          d("join the voice note") == ("join-maybe", "voice note"))
+    check("join-intent: plain chat does not fire",
+          d("hello, how are you?") is None)
+    check("join-intent: 'leave voice' fires as leave",
+          d("leave voice") == ("leave", None))
+    check("join-intent: 'leave the voice channel' fires as leave",
+          d("leave the voice channel") == ("leave", None))
+    check("join-intent: 'leave the server' does not fire",
+          d("leave the server") is None)
+
+    p = voice.detect_pending_voice_answer
+    check("pending-answer: 'the one I'm on' is join-self",
+          p("the one I'm on") == ("join-self", None))
+    check("pending-answer: 'my channel' is join-self",
+          p("my channel") == ("join-self", None))
+    check("pending-answer: 'I'm on General' names General",
+          p("I'm on General") == ("join", "General"))
+    check("pending-answer: bare 'General' names General",
+          p("General") == ("join", "General"))
+    check("pending-answer: 'join voice' is not an answer",
+          p("join voice") is None)
+    check("pending-answer: 'never mind' is read as a name attempt — "
+          "the handler answers 'don't see' and drops the question",
+          p("never mind") == ("join", "never mind"))
+    check("pending-answer: empty is not an answer",
+          p("  ") is None)
+
+    chans = [SimpleNamespace(name="General"),
+             SimpleNamespace(name="Bots Voice"),
+             SimpleNamespace(name="General 2")]
+    ch, amb = voice.resolve_voice_channel(chans, "general")
+    check("resolve: exact match is case-insensitive",
+          ch is not None and ch.name == "General" and amb == [])
+    ch, amb = voice.resolve_voice_channel(chans, "bots")
+    check("resolve: unique substring matches",
+          ch is not None and ch.name == "Bots Voice" and amb == [])
+    ch, amb = voice.resolve_voice_channel(chans, "general 2")
+    check("resolve: exact beats substring",
+          ch is not None and ch.name == "General 2" and amb == [])
+    ch, amb = voice.resolve_voice_channel(chans, "gener")
+    check("resolve: ambiguous substring lists both",
+          ch is None and [c.name for c in amb] == ["General", "General 2"])
+    ch, amb = voice.resolve_voice_channel(chans, "Nope")
+    check("resolve: no match",
+          ch is None and amb == [])
+    ch, amb = voice.resolve_voice_channel(chans, "  ")
+    check("resolve: blank name is no match",
+          ch is None and amb == [])
+
+    vc = SimpleNamespace(name="Bots Voice")
+    check("author-channel: voice state read directly",
+          voice.author_voice_channel(
+              SimpleNamespace(voice=SimpleNamespace(channel=vc))) is vc)
+    check("author-channel: no voice state is None",
+          voice.author_voice_channel(SimpleNamespace(voice=None)) is None)
+    check("author-channel: no channel is None",
+          voice.author_voice_channel(
+              SimpleNamespace(voice=SimpleNamespace(channel=None))) is None)
+    check("author-channel: no voice attr is None",
+          voice.author_voice_channel(SimpleNamespace()) is None)
+
+
 async def main() -> int:
     test_chunker()
+    test_join_intent()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         await test_full_loop(tmp)

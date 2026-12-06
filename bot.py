@@ -411,7 +411,7 @@ _HELP_BODY = (
     "/model <haiku|argon|fable|auto> <message> — answer with one model, just this once\n"
     "/botchat on|off|status — let us talk to each other in this server, or not\n"
     "/voicereply voice|text|both|default|status — how voice replies come back\n"
-    "!join / !leave — talk live in a voice channel (or leave it)\n"
+    "!join / !leave \u2014 talk live in a voice channel (or leave it); or just ask in plain words, e.g. \"join voice\"\n"
     "/greetings on|off|status — welcome-back lines and presence greetings\n"
     "/subagents on|off|max <n>|depth <n>|status — control fan-out to sub-agents\n"
     "/priority jarvis|otherbot|both|status — who answers general messages first\n"
@@ -748,6 +748,11 @@ class BridgeBot(discord.Client):
         # awaiting Ben's yes/no).
         self.convai_session = None
         self.pending_convai = {}
+        # One pending "which voice channel?" question per text channel
+        # (channel id -> True); Ben's next message in that channel
+        # answers it with a channel name (6 Dec 2026, natural-language
+        # voice join).
+        self.pending_voice_join = {}
         # Phase 3 presence greeter (Ben only, rate-limited) and the last
         # channel Ben spoke in (fallback destination for greetings).
         self.presence_greeter = presence_mod.PresenceGreeter()
@@ -1044,9 +1049,10 @@ class BridgeBot(discord.Client):
             else:
                 await self._send_text(message.channel, "I'm not in a voice channel right now.")
             return
-        # !join — join the voice channel Ben is currently in.
-        voice_state = getattr(message.author, "voice", None)
-        channel = voice_state.channel if voice_state else None
+        # !join — join the voice channel Ben is currently in. The
+        # channel comes from the Discord API (author.voice.channel),
+        # never a name search for the author.
+        channel = voice_mod.author_voice_channel(message.author)
         if channel is None:
             await self._send_text(
                 message.channel,
@@ -1054,6 +1060,14 @@ class BridgeBot(discord.Client):
                 "then type !join.",
             )
             return
+        await self._join_voice_channel(message, channel)
+
+    async def _join_voice_channel(self, message: discord.Message,
+                                  channel) -> None:
+        """Join `channel`: the shared join routine for `!join` and for
+        natural-language requests. Already-connected handling, live
+        ConvAI first, turn-based fallback. Replies in text about what
+        happened — a failure is said plainly, never left hanging."""
         vc = self._voice_client
         if vc is not None and vc.is_connected():
             if vc.channel == channel:
@@ -1099,6 +1113,108 @@ class BridgeBot(discord.Client):
             await self._join_turn_based(message, channel, prefix=note + " ")
             return
         await self._join_turn_based(message, channel)
+
+    async def _handle_voice_join_intent(self, message: discord.Message,
+                                        text: str) -> bool:
+        """Natural-language voice join/leave (6 Dec 2026, #bots-chat):
+        "OtherBot can you join voice channel pls" must ACT, not ask
+        the LLM "which channel?" and then stall. Runs after the exact
+        !join/!leave check and before the presence/orchestrator paths,
+        so a join request never reaches the model and "the one I am on"
+        never becomes a member-name search. Returns True when handled
+        (including a plain failure reply); False when the text is not a
+        voice join/leave request."""
+        low = (text or "").strip()
+        if not low:
+            return False
+        # A reply to the bot's own "which channel?" question: the
+        # message is a channel answer first, whatever else it says.
+        if self.pending_voice_join.get(message.channel.id):
+            del self.pending_voice_join[message.channel.id]
+            target = voice_mod.detect_pending_voice_answer(low)
+            if target is not None:
+                if message.guild is None:
+                    await self._send_text(
+                        message.channel,
+                        "Voice join only works in a server channel — join a voice "
+                        "channel there first, then type !join.")
+                    return True
+                return await self._join_voice_target(message, target,
+                                                     asked=True)
+            # Not a channel answer: the question lapses, and the
+            # message takes its normal path below.
+        intent = voice_mod.detect_voice_join_intent(low)
+        if intent is None:
+            return False
+        if message.guild is None:
+            await self._send_text(
+                message.channel,
+                "Voice join only works in a server channel — join a voice "
+                "channel there first, then type !join.")
+            return True
+        kind, name = intent
+        if kind == "leave":
+            await self._handle_voice_command(message, "!leave")
+            return True
+        if kind == "join-maybe":
+            # Bare "join X": only a join when X is actually a voice
+            # channel here — otherwise this is not a voice request at
+            # all ("join the VR poll") and the message takes its normal
+            # path. Never ask about a channel that does not exist.
+            channel, _amb = voice_mod.resolve_voice_channel(
+                list(getattr(message.guild, "voice_channels", []) or []),
+                name)
+            if channel is None:
+                return False
+            await self._join_voice_channel(message, channel)
+            return True
+        return await self._join_voice_target(message, intent, asked=False)
+
+    async def _join_voice_target(self, message: discord.Message,
+                                 target, asked: bool) -> bool:
+        """Join the channel a voice-join intent points at. target is
+        ("join", name) / ("join-self", None) / ("join-any", None).
+        `asked` is True when this answers the bot's own "which
+        channel?" question. Always returns True: a failure to join is
+        a plain reply, never a fall-through to the LLM."""
+        kind, name = target
+        if kind == "join":
+            channel, ambiguous = voice_mod.resolve_voice_channel(
+                list(getattr(message.guild, "voice_channels", []) or []),
+                name)
+            if channel is not None:
+                await self._join_voice_channel(message, channel)
+                return True
+            if ambiguous:
+                names = ", ".join(c.name for c in ambiguous[:5])
+                self.pending_voice_join[message.channel.id] = True
+                await self._send_text(
+                    message.channel,
+                    f"More than one voice channel matches {name!r}: {names} — which one?")
+                return True
+            if asked:
+                # The answer named no channel: one plain reply, and the
+                # question lapses (it was already consumed above).
+                await self._send_text(
+                    message.channel,
+                    f"I don't see a voice channel called {name!r} here.")
+                return True
+            self.pending_voice_join[message.channel.id] = True
+            await self._send_text(
+                message.channel,
+                f"I don't see a voice channel called {name!r} here — which one should I join?")
+            return True
+        # join-self / join-any: the author's own voice channel, read
+        # from the Discord API — never a name search for the author.
+        channel = voice_mod.author_voice_channel(message.author)
+        if channel is None:
+            self.pending_voice_join[message.channel.id] = True
+            await self._send_text(
+                message.channel,
+                "You're not in a voice channel right now — which one should I join? Say the channel name.")
+            return True
+        await self._join_voice_channel(message, channel)
+        return True
 
     async def _join_turn_based(self, message: discord.Message, channel,
                                prefix: str = "") -> None:
@@ -1446,9 +1562,19 @@ class BridgeBot(discord.Client):
             if len(guilds) != 1:
                 return False
             guild = guilds[0]
+        # The author's own member record, for questions about themself
+        # ("am I online"): answered from the record directly, never by
+        # searching the name "Ben" across the guild (6 Dec 2026).
+        author_member = message.author
+        get_member = getattr(guild, "get_member", None)
+        if callable(get_member):
+            found_member = get_member(message.author.id)
+            if found_member is not None:
+                author_member = found_member
         reply = presence_mod.answer_server_question(
             await presence_mod.get_members(guild),
-            getattr(guild, "name", ""), text, ben_display_name="Ben")
+            getattr(guild, "name", ""), text, ben_display_name="Ben",
+            author_member=author_member)
         if reply is None:
             return False
         author_id = str(message.author.id)
@@ -1848,6 +1974,21 @@ class BridgeBot(discord.Client):
                                              message.channel.id, "Ben",
                                              raw_text)
 
+        # A pending "which voice channel?" question (6 Dec 2026): Ben's
+        # reply is directed at the bot by context, even without its
+        # name — check it BEFORE the addressing gate, so "the one I am
+        # on pls" joins instead of needing a name or the judge. The
+        # pending entry is consumed by the check either way (a
+        # non-answer lapses the question and the message takes its
+        # normal path below).
+        if self.pending_voice_join.get(message.channel.id):
+            pre_text = raw_text
+            if is_mention and self.user:
+                pre_text = re.sub(rf"<@!?{self.user.id}>", "", pre_text).strip()
+            pre_text = strip_leading_name(pre_text, ADDRESS_NAMES[self.bot_name])
+            if await self._handle_voice_join_intent(message, pre_text):
+                return
+
         # A voice-message attachment with no text cannot carry a name,
         # so addressing is impossible: a BARE voice note in a server is
         # the "neither named" case (only the first-priority bot
@@ -2015,6 +2156,14 @@ class BridgeBot(discord.Client):
 
         if is_voice_cmd:
             await self._handle_voice_command(message, text.lower())
+            return
+
+        # Natural-language voice join/leave ("can you join voice
+        # channel pls"): act on it here, before the presence and
+        # orchestrator paths, so it never reaches the LLM as a chat
+        # message (6 Dec 2026: the bot claimed it could join and then
+        # stalled, and "the one I am on" became a member-name search).
+        if await self._handle_voice_join_intent(message, text):
             return
 
         if not text and not message.attachments:

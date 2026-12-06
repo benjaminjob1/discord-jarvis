@@ -267,11 +267,16 @@ def detect_server_question(text: str) -> tuple[str, str | None] | None:
 
 
 def answer_server_question(members: list, guild_name: str, text: str,
-                           ben_display_name: str = "Ben") -> str | None:
+                           ben_display_name: str = "Ben",
+                           author_member=None) -> str | None:
     """Deterministic answer to a server/presence question from real member
     data, or None if `text` is not such a question. Never raises: on any
     surprise, returns None so the caller falls through to the normal
-    Gemini/relay path."""
+    Gemini/relay path. `author_member` is the message author's own
+    member record: a question about themself ("am I online") is
+    answered from it directly, never by searching the name "Ben" across
+    the guild (6 Dec 2026: that search matched a bot and two other
+    names and asked "which one?")."""
     try:
         detected = detect_server_question(text)
         if detected is None:
@@ -311,18 +316,33 @@ def answer_server_question(members: list, guild_name: str, text: str,
                          + snap["offline"])
             return f"Members of {server} ({snap['total']}): {_short_list(all_names)}."
 
-        # Person-specific kinds need a member lookup.
+        # Person-specific kinds need a member lookup — except a question
+        # about the asker themself, which uses the author's own member
+        # record directly, never a name search (6 Dec 2026: searching
+        # "Ben" matched a bot and two other names and asked "which
+        # one?").
+        member = None
         if name and name.lower() in ("me", "i", "am i", "myself"):
-            name = ben_display_name
-        if not name:
-            return None
-        found = _find_member(members, name)
-        if not found:
-            return f"I don't see anyone called {name} on {server}."
-        if len(found) > 1:
-            names = ", ".join(_display_name(m) for m in found[:5])
-            return f"More than one match for {name}: {names} — which one?"
-        member = found[0]
+            # Use the author's own record only when it actually
+            # carries member data (a name and a status); a bare author
+            # object (no display name / no status) falls back to the
+            # name search, which finds the real member record.
+            if (author_member is not None
+                    and _display_name(author_member) != "?"
+                    and hasattr(author_member, "status")):
+                member = author_member
+            else:
+                name = ben_display_name
+        if member is None:
+            if not name:
+                return None
+            found = _find_member(members, name)
+            if not found:
+                return f"I don't see anyone called {name} on {server}."
+            if len(found) > 1:
+                names = ", ".join(_display_name(m) for m in found[:5])
+                return f"More than one match for {name}: {names} — which one?"
+            member = found[0]
         label = _display_name(member)
         status = _status_of(member)
         activity = describe_activity(member)

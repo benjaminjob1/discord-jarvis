@@ -41,6 +41,7 @@ import ctypes.util
 import io
 import logging
 import math
+import re
 import shutil
 import threading
 import time
@@ -680,6 +681,211 @@ async def attach_listening(bot, vc, channel) -> str:
         log.warning("attach_listening failed: %s", exc)
         bot.voice_session = None
         return f"Joined, but listening failed ({exc}) — speak-only mode."
+
+
+# ---------------------------------------------------------------------------
+# Natural-language voice join/leave (6 Dec 2026, #bots-chat incident)
+#
+# Ben asked "OtherBot can you join voice channel pls" and the text bot
+# answered "Which channel should I hop into?" — then fumbled the
+# follow-up ("The one I am on pls") into a member-name search. Joining
+# only worked via the literal `!join` command, so the text handler had
+# no action path at all. These pure helpers give it one: detect a
+# join/leave request in plain words and resolve the target channel, so
+# bot.py can hand it to the same join routine `!join` uses.
+# Discord-only: Telegram has no live voice channels.
+#
+# Deliberately strict: a join only fires on an explicit voice marker
+# (voice / vc / voice channel) or a self-referential channel phrase,
+# so "join me in VRChat" (a game, not a voice channel) and "join the
+# VR poll" never trigger a join. A future plan ("join voice later")
+# does not fire either. And a bare "can you join voice?" is treated
+# as a request, not a capability question: joining is instantly
+# reversible (!leave), while answering with a claim and then stalling
+# is exactly the bug being fixed.
+
+# A join request that is a future plan, not a request right now.
+_FUTURE_MARKERS = ("later", "tomorrow", "in a bit", "in a while",
+                   "afterwards", "afterward", "next time", "sometime")
+
+# "voice" as a noun — but not "voice note" / "voice reply" / "voice
+# message" (a voice note is not a voice channel).
+_VOICE_NOUN = (r"(?:voice channel|voice chat|"
+               r"voice(?!\s+(?:note|reply|message|memo))|vc)")
+
+_LEAVE_RE = re.compile(
+    r"\b(?:leave|drop out of|drop from|disconnect from|disconnect)\b"
+    r"[^.?!]{0,30}?\b" + _VOICE_NOUN + r"\b", re.IGNORECASE)
+_JOIN_VOICE_RE = re.compile(
+    r"\bjoin\b([^.?!]{0,40}?)\b" + _VOICE_NOUN + r"\b", re.IGNORECASE)
+_HOP_VOICE_RE = re.compile(
+    r"\b(?:hop|jump|get|come|pop|drop)\s+(?:in|into|on|to)\b"
+    r"([^.?!]{0,20}?)\b" + _VOICE_NOUN + r"\b", re.IGNORECASE)
+_JOIN_ME_RE = re.compile(
+    r"\bjoin\b\s+(?:me|us)\b(?:\s+in\s+(?:the\s+)?(?:" + _VOICE_NOUN + r")\b)?"
+    r"(?:\s+(?:pls|please))?\s*[.?!]*$", re.IGNORECASE)
+_BARE_JOIN_RE = re.compile(r"^join\s+(.+?)[.?!]*$", re.IGNORECASE)
+
+# Self-referential channel phrases: "the one I am on", "my channel",
+# "the channel I'm in", "where I am". These only count as a join
+# request with a join verb, a pls/please, or as the answer to the
+# bot's own "which channel?" question — on their own they are just as
+# likely a presence question ("the one I am on" also reads as "am I
+# online?").
+_SELF_REF_RES = (
+    re.compile(r"\bthe one\s+(?:i'?m|i am)\s+(?:on|in)\b", re.IGNORECASE),
+    re.compile(r"\bmy\s+(?:voice\s+)?channel\b", re.IGNORECASE),
+    re.compile(r"\bthe channel\s+(?:i'?m|i am)\s+(?:on|in)\b", re.IGNORECASE),
+    re.compile(r"\bwhere\s+(?:i'?m|i am)\b", re.IGNORECASE),
+)
+_ON_NAME_RE = re.compile(
+    r"\b(?:i'?m|i am)\s+(?:on|in)\s+(.+?)[.?!]*$", re.IGNORECASE)
+
+
+def _clean_channel_name(raw: str) -> str:
+    """Strip filler words from a captured channel-name fragment:
+    "the Bots" -> "Bots", "me in the" -> "me", "  General  " ->
+    "General", "into the Bots" -> "Bots", "General pls" -> "General"."""
+    words = (raw or "").strip().split()
+    while words and words[0].lower() in ("the", "into", "in", "to", "on"):
+        words.pop(0)
+    while words and words[-1].lower() in ("in", "on", "the", "pls", "please"):
+        words.pop()
+    return " ".join(words)
+
+
+def _has_self_ref(text: str) -> bool:
+    return any(rx.search(text) for rx in _SELF_REF_RES)
+
+
+def detect_voice_join_intent(text):
+    """Detect a natural-language voice join/leave request.
+
+    Returns ("join", name) for a named channel ("join the Bots voice
+    channel", "join General"), ("join-self", None) for the author's
+    own channel ("join me", "the one I'm on pls"), ("join-any", None)
+    for a bare request ("join voice", "hop into voice"), ("leave",
+    None), ("join-maybe", name) for a bare "join X" (the caller must
+    resolve X against the guild's voice channels — when it matches
+    nothing, the text is not a voice request at all), or None. Never
+    raises."""
+    try:
+        low = (text or "").strip()
+        if not low:
+            return None
+        lowered = low.lower()
+        if any(m in lowered for m in _FUTURE_MARKERS):
+            return None
+        if _LEAVE_RE.search(low):
+            return ("leave", None)
+        m = _JOIN_VOICE_RE.search(low)
+        if m:
+            name = _clean_channel_name(m.group(1))
+            if not name:
+                # A name may follow the voice noun: "join the voice
+                # channel General", "join voice Bots". The text after
+                # the matched noun is the name.
+                tail = _clean_channel_name(low[m.end():])
+                if tail:
+                    return ("join", tail)
+                return ("join-any", None)
+            if name.lower() in ("me", "us"):
+                return ("join-self", None)
+            return ("join", name)
+        m = _HOP_VOICE_RE.search(low)
+        if m:
+            name = _clean_channel_name(m.group(1))
+            if name and name.lower() not in ("me", "us"):
+                return ("join", name)
+            tail = _clean_channel_name(low[m.end():])
+            if tail:
+                return ("join", tail)
+            return ("join-any", None)
+        if _JOIN_ME_RE.search(low):
+            return ("join-self", None)
+        if _has_self_ref(low) and (
+                re.search(r"\b(?:join|hop|come|jump)\b", lowered)
+                or re.search(r"\b(?:pls|please)\b", lowered)):
+            return ("join-self", None)
+        m = _BARE_JOIN_RE.match(low)
+        if m:
+            name = _clean_channel_name(m.group(1))
+            if name and name.lower() not in ("voice", "vc"):
+                return ("join-maybe", name)
+        return None
+    except Exception:  # noqa: BLE001 - a detection failure is "no intent"
+        return None
+
+
+def detect_pending_voice_answer(text):
+    """Interpret a reply to the bot's own "which channel?" question.
+
+    Returns ("join-self", None) for "the one I'm on" / "my channel",
+    ("join", name) for a channel name ("General", "I'm on General"),
+    or None when the text is not a channel answer (the caller then
+    drops the pending question and lets the message take its normal
+    path — a fresh request like "join voice" falls through to the
+    fresh-intent check instead). Never raises."""
+    try:
+        low = (text or "").strip()
+        if not low:
+            return None
+        # A fresh join/leave request is not a channel answer: let the
+        # caller handle it as a new intent. A bare "join X" is still
+        # a name, so it passes through as one.
+        intent = detect_voice_join_intent(low)
+        if intent is not None and intent[0] != "join-maybe":
+            return None
+        if intent is not None:
+            return ("join", intent[1])
+        if _has_self_ref(low):
+            return ("join-self", None)
+        m = _ON_NAME_RE.search(low)
+        if m:
+            name = _clean_channel_name(m.group(1))
+            if name:
+                return ("join", name)
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _\-'&]{0,60}", low):
+            return ("join", low.strip())
+        return None
+    except Exception:  # noqa: BLE001 - a detection failure is "no answer"
+        return None
+
+
+def resolve_voice_channel(channels, name):
+    """Resolve a voice channel by name from a guild's voice channels.
+    Exact (case-insensitive) match wins; otherwise a case-insensitive
+    substring match. Returns (channel, []) on a single match,
+    (None, matches) when several substring-match (ask which one),
+    (None, []) when nothing matches. `channels` is any iterable of
+    objects with a `.name`. Never raises."""
+    try:
+        q = (name or "").strip().lower()
+        if not q:
+            return None, []
+        chans = list(channels or [])
+        for c in chans:
+            if (getattr(c, "name", "") or "").lower() == q:
+                return c, []
+        subs = [c for c in chans
+                if q in (getattr(c, "name", "") or "").lower()]
+        if len(subs) == 1:
+            return subs[0], []
+        return None, subs
+    except Exception:  # noqa: BLE001 - a lookup failure is "no match"
+        return None, []
+
+
+def author_voice_channel(author):
+    """The voice channel the author is currently in, or None. Reads
+    message.author.voice.channel directly from the Discord API — never
+    a name search for the author (6 Dec 2026: "the one I am on" was
+    fuzzy-matched across server members instead). Never raises."""
+    try:
+        voice = getattr(author, "voice", None)
+        return getattr(voice, "channel", None) if voice else None
+    except Exception:  # noqa: BLE001 - no voice state is "not in a channel"
+        return None
 
 
 async def join_voice(bot, channel) -> str:

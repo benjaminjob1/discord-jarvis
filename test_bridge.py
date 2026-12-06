@@ -1279,6 +1279,225 @@ def main() -> int:
             bot.try_direct_reply = orig_direct11
             bot.orchestrate = orig_orch11
 
+        # 12. Natural-language voice join (6 Dec 2026, #bots-chat
+        # incident): "OtherBot can you join voice channel pls" must
+        # JOIN, not ask the LLM. Fake guild/author voice state and a
+        # fake ConvAI start returning ("live", note); no network.
+        assert bot.convai_bridge is not None, \
+            "convai_bridge must import for the voice-join tests"
+        orig_start12 = bot.convai_bridge.start_convai_session
+        start_calls12 = []
+
+        async def _fake_start12(_client, channel, _text_channel, _state):
+            start_calls12.append(channel.name)
+            return (None, "live",
+                    f"Joined voice #{channel.name} — I'm live in the channel now.")
+
+        async def _fake_start_error12(_client, channel, _text_channel, _state):
+            start_calls12.append(channel.name)
+            return (None, "error",
+                    "ConvAI is unavailable right now — the voice service didn't start.")
+
+        bot.convai_bridge.start_convai_session = _fake_start12
+        try:
+            def chan12(name, cid):
+                return SimpleNamespace(name=name, id=cid, guild=None)
+
+            general12 = chan12("General", 111)
+            bots12 = chan12("Bots Voice", 112)
+            voice_a12 = chan12("Voice A", 113)
+            voice_b12 = chan12("Voice B", 114)
+
+            def author12(voice_channel):
+                return SimpleNamespace(
+                    bot=False, id=999,
+                    display_name="Ben - VR and more Group Admin",
+                    name="ben", status="online", activities=[],
+                    voice=(SimpleNamespace(channel=voice_channel)
+                           if voice_channel is not None else None))
+
+            def guild12(channels, author_member):
+                g = SimpleNamespace(
+                    name="TestServer", id=777, voice_channels=channels,
+                    members=[author_member] if author_member else [])
+                g.get_member = lambda uid: (author_member
+                                            if author_member is not None
+                                            and uid == author_member.id
+                                            else None)
+                for c in channels:
+                    c.guild = g
+                return g
+
+            def msg12(content, author_member, guild, channel_id=123):
+                sent = []
+
+                async def _send(text=None, file=None, **kw):
+                    sent.append(text)
+
+                async def _react(*a, **k):
+                    return None
+
+                async def _reply(text=None, **kw):
+                    sent.append(text)
+                    return SimpleNamespace()
+
+                channel = SimpleNamespace(name="bots-chat", id=channel_id,
+                                          send=_send)
+                return SimpleNamespace(
+                    id=1, author=author_member, guild=guild,
+                    channel=channel, content=content, mentions=[],
+                    attachments=[], reference=None, add_reaction=_react,
+                    reply=_reply), sent
+
+            me12 = author12(general12)
+            g12 = guild12([general12, bots12, voice_a12, voice_b12], me12)
+
+            # 12a. Incident replay: "can you join voice channel pls"
+            # while sitting in General -> joins General, live.
+            msg, sent = msg12("OtherBot can you join voice channel pls",
+                              me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #General — I'm live in the channel now."], sent
+            assert start_calls12 == ["General"], start_calls12
+            assert client.pending_voice_join == {}
+            print("ok: incident replay — plain-words join joins the author's channel")
+
+            # 12b. Named channel: "join the Bots Voice channel".
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join the Bots Voice channel",
+                              me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #Bots Voice — I'm live in the channel now."], sent
+            assert start_calls12 == ["Bots Voice"], start_calls12
+            print("ok: named channel join — 'join the Bots Voice channel'")
+
+            # 12c. "join the voice channel General" names General.
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join the voice channel General",
+                              me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #General — I'm live in the channel now."], sent
+            assert start_calls12 == ["General"], start_calls12
+            print("ok: named channel join — 'join the voice channel General'")
+
+            # 12d. Not in a voice channel: asks which channel (once),
+            # then the UNADDRESSED reply "General" joins it (the bot
+            # asked, so the reply needs no name).
+            me_none12 = author12(None)
+            g12b = guild12([general12, bots12, voice_a12, voice_b12],
+                           me_none12)
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join voice pls", me_none12, g12b)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["You're not in a voice channel right now — which one should I join? Say the channel name."], sent
+            assert client.pending_voice_join.get(123) is True
+            assert start_calls12 == []
+            msg, sent = msg12("General", me_none12, g12b)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #General — I'm live in the channel now."], sent
+            assert start_calls12 == ["General"], start_calls12
+            assert client.pending_voice_join == {}
+            print("ok: not-in-a-channel — asks once, unaddressed 'General' joins")
+
+            # 12e. Ambiguous name: "Voice" matches Bots Voice + Voice
+            # A + Voice B -> asks which, then "Voice B" joins it.
+            me_none12b = author12(None)
+            g12c = guild12([general12, bots12, voice_a12, voice_b12],
+                           me_none12b)
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join voice pls", me_none12b, g12c)
+            asyncio.run(client.on_message(msg))
+            assert client.pending_voice_join.get(123) is True
+            msg, sent = msg12("Voice", me_none12b, g12c)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["More than one voice channel matches 'Voice': Bots Voice, Voice A, Voice B — which one?"], sent
+            assert client.pending_voice_join.get(123) is True
+            assert start_calls12 == []
+            msg, sent = msg12("Voice B", me_none12b, g12c)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #Voice B — I'm live in the channel now."], sent
+            assert start_calls12 == ["Voice B"], start_calls12
+            print("ok: ambiguous name — asks which, 'Voice B' joins")
+
+            # 12f. Unknown channel name: one plain reply, no join.
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join the voice channel Nope",
+                              me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["I don't see a voice channel called 'Nope' here — which one should I join?"], sent
+            assert client.pending_voice_join.get(123) is True
+            assert start_calls12 == []
+            client.pending_voice_join.clear()
+            print("ok: unknown channel name — plain reply, no join")
+
+            # 12g. Join failure: ConvAI error -> the failure is said
+            # plainly, no second question, no crash.
+            bot.convai_bridge.start_convai_session = _fake_start_error12
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot join voice pls", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["ConvAI is unavailable right now — the voice service didn't start."], sent
+            assert start_calls12 == ["General"], start_calls12
+            bot.convai_bridge.start_convai_session = _fake_start12
+            print("ok: join failure — plain failure message")
+
+            # 12h. !join regression: still joins the author's channel.
+            start_calls12.clear()
+            msg, sent = msg12("OtherBot !join", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #General — I'm live in the channel now."], sent
+            assert start_calls12 == ["General"], start_calls12
+            print("ok: !join regression — still joins the author's channel")
+
+            # 12i. "join the VR poll" is NOT a voice request: it falls
+            # through to the normal chat path (stubbed here).
+            orig_direct12 = bot.try_direct_reply
+            orig_orch12 = bot.orchestrate
+
+            async def _fake_direct12(_bridge, text, **kw):
+                return "poll answer"
+
+            async def _fake_orch12(*_a, **_k):
+                return {"route": "chat_simple", "model": "claude-haiku-5-5",
+                        "action": "answer", "text": None, "parts": []}
+
+            bot.try_direct_reply = _fake_direct12
+            bot.orchestrate = _fake_orch12
+            try:
+                start_calls12.clear()
+                msg, sent = msg12("OtherBot join the VR poll", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert sent == ["poll answer"], sent
+                assert start_calls12 == []
+                assert client.pending_voice_join == {}
+                print("ok: 'join the VR poll' falls through to chat, no voice join")
+            finally:
+                bot.try_direct_reply = orig_direct12
+                bot.orchestrate = orig_orch12
+
+            # 12j. "leave voice" when not in a channel: plain reply.
+            msg, sent = msg12("OtherBot leave voice", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["I'm not in a voice channel right now."], sent
+            print("ok: 'leave voice' when not joined — plain reply")
+
+            # 12k. DM: voice join is server-only.
+            msg, sent = msg12("join voice pls", me12, None, channel_id=456)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Voice join only works in a server channel — join a voice "
+                            "channel there first, then type !join."], sent
+            assert start_calls12 == []
+            print("ok: DM voice join — server-only reply")
+
+            # 12l. "am I online?" is answered about the AUTHOR directly
+            # (no "more than one match for Ben"), via the member record.
+            msg, sent = msg12("OtherBot am I online?", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Ben - VR and more Group Admin is online."], sent
+            print("ok: 'am I online?' answered about the author, no name search")
+        finally:
+            bot.convai_bridge.start_convai_session = orig_start12
+
     # 7. addressing.py pure functions: tell-Muse detection, name
     # matching, leading-name stripping, both-bots addressing.
     from addressing import (  # noqa: E402

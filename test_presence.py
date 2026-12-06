@@ -176,6 +176,45 @@ def main() -> int:
         members, "TestServer", "what am i playing?", ben_display_name="Ben")
         == "Ben is playing Green Hell VR.")
 
+    # --- 4c. "am I" resolves by the author's own record, never a name
+    # search (6 Dec 2026, #bots-chat incident: "the one I am on" was
+    # answered with "More than one match for Ben: Ben's Bot
+    # (OpenClaw), Ben - VR and more Group Admin, Ender-3 Manager —
+    # which one?"). With the author's member record passed in, the
+    # question is answered about them directly.
+    ben_admin = fake_member(999, "Ben - VR and more Group Admin", "online",
+                            [discord.Game(name="Green Hell VR")])
+    ben_bot = fake_member(11, "Ben's Bot (OpenClaw)", "online", is_bot=True)
+    ender = fake_member(12, "Ender-3 Manager (Currently)", "online")
+    ender.name = "ben_ender"  # username matches "ben" too, like live
+    incident_members = [ben_admin, ben_bot, ender,
+                        fake_member(2, "Gareth", "online")]
+    check("answer: 'am I online' with author record answers about the author",
+          presence.answer_server_question(
+              incident_members, "TestServer", "am I online?",
+              author_member=ben_admin)
+          == "Ben - VR and more Group Admin is online, playing Green Hell VR.")
+    check("answer: 'what game am I on' with author record answers about the author",
+          presence.answer_server_question(
+              incident_members, "TestServer", "what game am I on?",
+              author_member=ben_admin)
+          == "Ben - VR and more Group Admin is playing Green Hell VR.")
+    check("answer: 'am I online' with an offline author says offline",
+          presence.answer_server_question(
+              incident_members, "TestServer", "am I online?",
+              author_member=fake_member(999, "Ben - VR and more Group Admin",
+                                        "offline"))
+          == "Ben - VR and more Group Admin is offline right now.")
+    check("answer: other people still resolve by name when author passed",
+          presence.answer_server_question(
+              incident_members, "TestServer", "is Gareth online?",
+              author_member=ben_admin) == "Gareth is online.")
+    check("answer: without the author record the ambiguous name still asks",
+          presence.answer_server_question(
+              incident_members, "TestServer", "am I online?")
+          == "More than one match for Ben: Ben - VR and more Group Admin, "
+             "Ben's Bot (OpenClaw), Ender-3 Manager (Currently) — which one?")
+
     # --- 5. greeter cooldown rules -----------------------------------------
     greeter = presence.PresenceGreeter(cooldown_seconds=3600)
     ben_off = fake_member(999, "Ben", "offline")
