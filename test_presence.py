@@ -285,6 +285,7 @@ def main() -> int:
 
         guild = fake_guild("TestServer", members)
         msg = SimpleNamespace(
+            id=1001,
             author=SimpleNamespace(bot=False, id=999, voice=None),
             guild=guild, channel=SimpleNamespace(name="general", id=123, send=_send),
             content="OtherBot, how many people are on the server?",
@@ -300,6 +301,7 @@ def main() -> int:
         before = inbox
         sent.clear()
         msg2 = SimpleNamespace(
+            id=1002,
             author=SimpleNamespace(bot=False, id=999, voice=None),
             guild=guild, channel=SimpleNamespace(name="general", id=123, send=_send),
             content="how many people are on the server?",

@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""Realtime voice in Discord voice channels — ElevenLabs Conversational AI
+bridge (Route B, spec `realtime-voice-spec.md` §3).
+
+While the bot is in a voice channel, Ben's speech is streamed to an
+ElevenLabs agent (OtherBot / Jarvis) over a WebSocket and the agent's
+voice is streamed back into the channel, in real time, with interruptions.
+This is the LIVE path. The turn-based pipeline in `voice.py` (silence
+chunk -> STT -> LLM -> TTS) is kept as the fallback when a ConvAI session
+cannot start, and as the only path when this module is unavailable.
+
+Architecture (see spec §3.2):
+  Discord voice (Opus 48 kHz stereo, DAVE-encrypted on the wire)
+    -> VoiceRecvClient (DAVE-patched receive lib, see requirements.txt)
+    -> BridgeSink (Ben-only: every other speaker's audio is dropped)
+    -> DiscordAudioInterface: resample 48 kHz stereo -> 16 kHz mono,
+       feed the SDK's input callback in 4000-sample (250 ms) chunks
+    -> ElevenLabs AsyncConversation (official Python SDK)
+    -> agent audio (PCM16 16 kHz mono) -> resample -> 48 kHz stereo
+    -> PcmAudioSource -> Discord voice send
+    -> user_transcript / agent_response events -> inbox
+    -> interruption event -> flush the playback queue immediately
+
+DAVE (spec §2): Discord enforced end-to-end encryption for voice on
+2 Mar 2026. The stock `discord-ext-voice-recv==0.5.2a179` intercepts
+packets BEFORE decryption, so it is deaf on the current stack. The
+requirements pin is the reviewed PR #54 fork (commit e0cc062...), which
+decrypts via the voice client's DAVE session before Opus decode. One gap
+in that fork, noted in the Phase 0 review: its opus-decode path still
+has one bare `except:` (opus.py:184, FEC fallback) — the jstewart fork
+tightened it to `except Exception`, but that fork (0.5.3a) is older and
+lacks this pin's stale-key resync and dave_session-None guard, so the
+pin stays. A payload-120 screenshare guard was also expected on the
+jstewart fork, but a 6 Dec grep of both trees found no such guard in
+either — screenshare packets hit the decrypt path, fail, and inflate the
+`dave_failures` counter; dropped silently, functionally harmless but
+noisy. The sink below never lets a bad frame kill the reader thread, so
+the worst case is a noisy counter, not a dead session.
+
+Costs (spec §1.4 — secondary sources, dashboard is the source of truth):
+Starter includes 75 conversational minutes/month; overage $0.08/min +
+LLM (~$0.083/min total with Gemini Flash). Guardrails (spec §5), all
+enforced here with local counters in the bot's state file:
+  * 60-minute session cap (text warning at 55 min, then the session ends).
+  * 60 agent-minutes per bot per day (hard refusal, no confirm flow).
+  * Monthly: warning at 60 of the 75 included minutes; past 75 the bot
+    asks Ben to confirm before starting ("yes" starts it anyway).
+  * Auto-leave: Ben leaves the channel (60 s grace), or nobody speaks
+    for 10 minutes.
+  * One live bot per channel (the bot Ben !joins is the live one).
+  * Ben-only hearing: only Ben's audio is forwarded to ElevenLabs.
+
+The voice agent is a second brain (spec §4): it runs on ElevenLabs, not
+the OpenCode orchestrator — no /model, no fan-out, no bot-to-bot
+awareness, no inbox/outbox relay of its own. Transcripts flow back to
+the inbox so Muse sees the conversation afterwards. The agent prompts
+live in `agent-prompts.md` (canonical source of truth, applied 6 Dec
+2026) and must never claim OpenCode / Argon / Haiku / Fable.
+
+Never tested against a live voice channel yet. The live voice test
+(a spoken sentence transcribed end to end in a private channel) is the
+build gate — join + playback passing proves nothing about receive.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import shutil
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import discord
+
+log = logging.getLogger("convai")
+
+# ElevenLabs Conversational AI agents (verified live 6 Dec 2026).
+AGENT_IDS = {
+    "otherbot": "agent_5401m918jqfnez2bs6mdrrhgppvf",
+    "jarvis": "agent_1301m91dth8dfkx8nt82jwgrj0nh",
+}
+
+# Audio formats.
+DISCORD_RATE = 48000          # Discord voice: 48 kHz stereo s16le
+AGENT_RATE = 16000            # ElevenLabs ConvAI: 16 kHz mono s16le PCM
+FRAME_BYTES = 3840            # one 20 ms Discord frame (48 kHz stereo)
+SDK_CHUNK_SAMPLES = 4000      # 250 ms at 16 kHz (SDK recommendation)
+
+# Guardrails (spec §5). Prices are the spec's secondary-source numbers;
+# the ElevenLabs dashboard is the source of truth for the bill.
+SESSION_CAP_SECONDS = 3600        # 60 min per !join session
+SESSION_WARN_SECONDS = 3300       # warn at 55 min
+DAILY_CAP_MINUTES = 60            # per bot per day
+MONTHLY_INCLUDED_MINUTES = 75     # Starter plan
+MONTHLY_WARN_MINUTES = 60         # warn when the total crosses this
+COST_PER_MINUTE = 0.083           # ~$0.08 platform + LLM (Gemini Flash)
+IDLE_LEAVE_SECONDS = 600          # nobody speaks for 10 min -> leave
+BEN_GONE_GRACE_SECONDS = 60       # Ben leaves the channel -> leave after this
+WATCHDOG_INTERVAL_SECONDS = 30
+
+try:
+    from elevenlabs.conversational_ai.conversation import AsyncAudioInterface
+except ImportError:  # SDK not installed: module still imports; start() refuses.
+    class AsyncAudioInterface:  # type: ignore[no-redef]
+        """Stub so convai_bridge imports without the ElevenLabs SDK."""
+
+        async def start(self, input_callback):
+            raise NotImplementedError("ElevenLabs SDK not installed")
+
+        async def stop(self):
+            raise NotImplementedError("ElevenLabs SDK not installed")
+
+        async def output(self, audio: bytes):
+            raise NotImplementedError("ElevenLabs SDK not installed")
+
+        async def interrupt(self):
+            raise NotImplementedError("ElevenLabs SDK not installed")
+
+
+def elevenlabs_api_key() -> str:
+    """ElevenLabs API key for the SDK client: env var first, then the
+    shared media module's resolver (same dual-source rule as media.py —
+    the VM has no surrogate mechanism, so the env var is the live path)."""
+    import os
+    key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        import media
+        resolver = getattr(media, "_env_elevenlabs_key", None)
+        if callable(resolver):
+            return resolver()
+    except Exception:  # noqa: BLE001 - media absent is fine
+        pass
+    return ""
+
+
+def convai_available() -> tuple[bool, str]:
+    """(available, reason). Cheap pre-flight for --check and !join."""
+    try:
+        import elevenlabs  # noqa: F401
+    except ImportError:
+        return False, "ElevenLabs Python SDK not installed (see requirements.txt)"
+    if not elevenlabs_api_key():
+        return False, "ELEVENLABS_API_KEY is not set"
+    try:
+        import discord.ext.voice_recv  # noqa: F401
+    except ImportError as exc:
+        return False, f"discord-ext-voice-recv not installed ({exc})"
+    try:
+        import nacl  # noqa: F401
+    except ImportError:
+        return False, "PyNaCl not installed"
+    if not shutil.which("ffmpeg"):
+        return False, "ffmpeg not found in PATH"
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        return False, "scipy not installed (resampling needs it)"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------- resampling
+
+class StreamingResampler:
+    """Stateful 48 kHz stereo <-> 16 kHz mono resampling (scipy FIR).
+
+    Chunk boundaries must not click: the FIR state (lfilter zi) is carried
+    across chunks, so a continuous stream resamples cleanly. `audioop` is
+    not used (removed in Python 3.13).
+    """
+
+    def __init__(self) -> None:
+        from scipy.signal import firwin
+        # 101-tap lowpass at 7.5 kHz (just under the 8 kHz Nyquist of the
+        # 16 kHz side). Group delay ~1 ms at 48 kHz — inaudible here.
+        self._dec_taps = firwin(101, 7500, fs=DISCORD_RATE)
+        self._up_taps = firwin(101, 7500, fs=DISCORD_RATE) * 3.0
+        self._dec_zi = None
+        self._up_zi = None
+
+    def downsample(self, stereo_pcm: bytes) -> bytes:
+        """48 kHz stereo s16le -> 16 kHz mono s16le."""
+        import numpy as np
+        from scipy.signal import lfilter, lfilter_zi
+        if not stereo_pcm:
+            return b""
+        if len(stereo_pcm) % 2:
+            stereo_pcm = stereo_pcm + b"\x00"  # pad a stray trailing byte
+        x = np.frombuffer(stereo_pcm, dtype="<i2").astype(np.float32) / 32768.0
+        if len(x) % 2:  # odd sample count cannot form stereo pairs
+            x = x[:-1]
+        x = x.reshape(-1, 2).mean(axis=1)  # downmix stereo -> mono
+        if self._dec_zi is None:
+            self._dec_zi = lfilter_zi(self._dec_taps, 1.0) * x[0]
+        y, self._dec_zi = lfilter(self._dec_taps, 1.0, x, zi=self._dec_zi)
+        y = y[::3]
+        return (np.clip(y, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+    def upsample(self, mono_pcm: bytes) -> bytes:
+        """16 kHz mono s16le -> 48 kHz stereo s16le."""
+        import numpy as np
+        from scipy.signal import lfilter, lfilter_zi
+        if not mono_pcm:
+            return b""
+        if len(mono_pcm) % 2:
+            mono_pcm = mono_pcm + b"\x00"  # pad a stray trailing byte
+        x = np.frombuffer(mono_pcm, dtype="<i2").astype(np.float32) / 32768.0
+        x_up = np.zeros(len(x) * 3, dtype=np.float32)
+        x_up[::3] = x
+        if self._up_zi is None:
+            self._up_zi = lfilter_zi(self._up_taps, 1.0) * x_up[0]
+        y, self._up_zi = lfilter(self._up_taps, 1.0, x_up, zi=self._up_zi)
+        y = (np.clip(y, -1.0, 1.0) * 32767).astype("<i2")
+        stereo = np.empty(len(y) * 2, dtype="<i2")
+        stereo[0::2] = y
+        stereo[1::2] = y
+        return stereo.tobytes()
+
+
+# ---------------------------------------------------------------- playback
+
+class PcmAudioSource(discord.AudioSource):
+    """Queue-backed PCM source for Discord voice send.
+
+    read() returns exactly one 20 ms frame; when starved it pads with
+    silence so playback stays smooth. Only finish() ends the stream
+    (read() returns b"" once finished and drained). Thread-safe: read()
+    runs on discord.py's playback thread, feed()/clear() on the loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._done = False
+
+    def feed(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        with self._lock:
+            self._buf.extend(pcm)
+
+    def clear(self) -> None:
+        """Drop all buffered (unplayed) audio — interruption handling."""
+        with self._lock:
+            self._buf.clear()
+
+    def buffered_ms(self) -> float:
+        with self._lock:
+            return len(self._buf) / 192.0  # 192000 bytes/s at 48 kHz stereo
+
+    def finish(self) -> None:
+        self._done = True
+
+    def read(self) -> bytes:
+        with self._lock:
+            if self._done and not self._buf:
+                return b""
+            if len(self._buf) >= FRAME_BYTES:
+                out = bytes(self._buf[:FRAME_BYTES])
+                del self._buf[:FRAME_BYTES]
+                return out
+            out = bytes(self._buf) + b"\x00" * (FRAME_BYTES - len(self._buf))
+            self._buf.clear()
+            return out
+
+    def is_opus(self) -> bool:
+        return False
+
+
+# ---------------------------------------------------------------- audio iface
+
+class DiscordAudioInterface(AsyncAudioInterface):
+    """Feeds Discord voice audio into the ElevenLabs SDK and plays the
+    agent's audio back into the channel.
+
+    Input: the voice-recv sink calls feed_pcm() from the reader thread
+    (Ben-only — the sink drops everyone else first). A feeder task on the
+    event loop resamples to 16 kHz mono and calls the SDK's input
+    callback in 4000-sample chunks. Output: the SDK calls output() with
+    agent PCM (16 kHz mono); it is resampled to 48 kHz stereo and queued
+    into the PcmAudioSource. interrupt() flushes the queue so the agent
+    never talks over Ben with stale audio — it does NOT stop Discord
+    playback: the source pads silence while starved, so the stream
+    stays live and the next agent audio flows immediately. (Stopping
+    playback on interrupt was the 6 Dec silent-audio bug: nothing ever
+    restarted it, so queued agent audio was never heard.)
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._resampler = StreamingResampler()
+        self._in_queue: asyncio.Queue = asyncio.Queue()
+        self._in_buf = bytearray()
+        self._source = PcmAudioSource()
+        self._input_callback = None
+        self._feeder_task: asyncio.Task | None = None
+        self._running = False
+        self.frames_received = 0
+        self.frames_dropped_not_running = 0
+        self.last_frame_at: float | None = None
+
+    @property
+    def source(self) -> PcmAudioSource:
+        return self._source
+
+    def feed_pcm(self, pcm: bytes) -> None:
+        """Hand one 20 ms Discord frame to the feeder (reader thread)."""
+        if not self._running:
+            self.frames_dropped_not_running += 1
+            return
+        self.frames_received += 1
+        self.last_frame_at = time.monotonic()
+        self._loop.call_soon_threadsafe(self._in_queue.put_nowait, pcm)
+
+    async def start(self, input_callback) -> None:
+        # Re-entry (reconnect): the SDK stopped the interface on
+        # disconnect; start fresh with a new source and feeder, and drop
+        # any partial input buffered from the dead session.
+        if self._source._done:
+            self._source = PcmAudioSource()
+        self._in_buf.clear()
+        self._input_callback = input_callback
+        self._running = True
+        if self._feeder_task is None or self._feeder_task.done():
+            self._feeder_task = asyncio.create_task(self._feeder_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._feeder_task is not None:
+            self._feeder_task.cancel()
+            try:
+                await self._feeder_task
+            except asyncio.CancelledError:
+                pass
+            self._feeder_task = None
+        self._source.finish()
+
+    async def output(self, audio: bytes) -> None:
+        """Agent audio (16 kHz mono) -> 48 kHz stereo -> playback queue."""
+        try:
+            self._source.feed(self._resampler.upsample(audio))
+        except Exception as exc:  # noqa: BLE001 - never break the SDK loop
+            log.warning("Agent audio resample failed: %s", exc)
+
+    async def interrupt(self) -> None:
+        """Server interruption: drop queued agent audio.
+
+        Playback itself is NOT stopped: PcmAudioSource pads silence
+        while starved, so the stream stays live and the agent's next
+        audio flows straight through. Stopping playback here used to
+        leave the session silently deaf (nothing restarted it).
+        """
+        self._source.clear()
+
+    async def _feeder_loop(self) -> None:
+        while self._running:
+            try:
+                frame = await asyncio.wait_for(self._in_queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            try:
+                mono = self._resampler.downsample(frame)
+            except Exception as exc:  # noqa: BLE001 - one bad frame is not fatal
+                log.warning("Input resample failed: %s", exc)
+                continue
+            self._in_buf.extend(mono)
+            while len(self._in_buf) >= SDK_CHUNK_SAMPLES * 2:
+                chunk = bytes(self._in_buf[:SDK_CHUNK_SAMPLES * 2])
+                del self._in_buf[:SDK_CHUNK_SAMPLES * 2]
+                try:
+                    await self._input_callback(chunk)
+                except Exception as exc:  # noqa: BLE001 - WS may be down
+                    log.warning("SDK input callback failed: %s", exc)
+
+
+def make_bridge_sink(session) -> object:
+    """voice-recv sink that feeds the bridge. Ben-only: every other
+    speaker (including the other bot and this bot itself) is dropped
+    before any audio reaches ElevenLabs. The sink holds the SESSION, not
+    the audio interface: on a reconnect the session swaps in a fresh
+    interface and the sink follows it automatically. Import is lazy so
+    this module loads when voice-recv is absent; callers check
+    convai_available()."""
+    from discord.ext import voice_recv
+
+    class BridgeSink(voice_recv.AudioSink):
+        def wants_opus(self) -> bool:
+            return False  # decoded PCM, 48 kHz stereo s16le
+
+        def write(self, user, data) -> None:
+            try:
+                if user is None or not getattr(data, "pcm", None):
+                    return
+                if str(getattr(user, "id", "")) != str(session.bot.ben_id):
+                    return
+                iface = session.interface
+                if iface is not None:
+                    iface.feed_pcm(data.pcm)
+            except Exception as exc:  # noqa: BLE001 - never kill the reader
+                log.warning("Bridge sink write failed: %s", exc)
+
+        def cleanup(self) -> None:
+            pass
+
+    return BridgeSink()
+
+
+# ---------------------------------------------------------------- counters
+
+def _month_key(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m")
+
+
+def _day_key(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+
+
+def load_convai_counters(state_path) -> dict:
+    """{"monthly": {YYYY-MM: minutes}, "daily": {YYYY-MM-DD: minutes}}."""
+    try:
+        data = json.loads(Path(state_path).read_text())
+        counters = data.get("convai", {})
+        if isinstance(counters, dict):
+            return {
+                "monthly": dict(counters.get("monthly", {})),
+                "daily": dict(counters.get("daily", {})),
+            }
+    except Exception:  # noqa: BLE001 - missing/corrupt state starts empty
+        pass
+    return {"monthly": {}, "daily": {}}
+
+
+def save_convai_counters(state_path, counters: dict) -> None:
+    """Merge the counters back into the bot's state file, preserving the
+    other keys (sent_replies etc.). Read-modify-write, like bot.py."""
+    try:
+        path = Path(state_path)
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:  # noqa: BLE001 - missing/corrupt state
+            data = {}
+        data["convai"] = counters
+        path.write_text(json.dumps(data, indent=2))
+    except Exception as exc:  # noqa: BLE001 - counters must never kill the bot
+        log.warning("Could not save ConvAI counters: %s", exc)
+
+
+def minutes_used(state_path) -> tuple[int, int]:
+    """(monthly minutes, daily minutes) from the local counters."""
+    counters = load_convai_counters(state_path)
+    return (int(counters["monthly"].get(_month_key(), 0)),
+            int(counters["daily"].get(_day_key(), 0)))
+
+
+def add_minutes(state_path, minutes: int) -> None:
+    counters = load_convai_counters(state_path)
+    counters["monthly"][_month_key()] = (
+        int(counters["monthly"].get(_month_key(), 0)) + minutes)
+    counters["daily"][_day_key()] = (
+        int(counters["daily"].get(_day_key(), 0)) + minutes)
+    save_convai_counters(state_path, counters)
+
+
+# ---------------------------------------------------------------- session
+
+class ConvaiSession:
+    """One live realtime voice session: Discord voice + ElevenLabs agent.
+
+    Owned by the bot (bot.convai_session) while live. The turn-based
+    VoiceSession (voice.py) is NOT attached at the same time — one sink
+    per voice client — so starting this session replaces it, and the
+    turn-based path is the fallback when this session cannot start.
+    """
+
+    def __init__(self, bot, channel, text_channel, state_path,
+                 force: bool = False) -> None:
+        self.bot = bot
+        self.channel = channel
+        self.text_channel = text_channel
+        self.state_path = state_path
+        self.agent_id = AGENT_IDS[bot.bot_name]
+        self.force = force
+        self.vc = None
+        self.interface: DiscordAudioInterface | None = None
+        self.conversation = None
+        self.conversation_id: str | None = None
+        self.live = False
+        self.start_time: float | None = None
+        self.last_user_at: float | None = None
+        self.last_agent_at: float | None = None
+        self._watchdog_task: asyncio.Task | None = None
+        self._warned_55 = False
+        self._no_frames_warned = False
+        self._ben_gone_since: float | None = None
+        self._reconnect_tried = False
+        self._ended = False
+
+    @property
+    def where(self) -> str:
+        guild = getattr(self.channel, "guild", None)
+        name = getattr(self.channel, "name", "?")
+        return f"voice #{name} in {guild.name if guild else '?'}"
+
+    def session_minutes(self) -> int:
+        """Whole minutes billed so far (rounded up, min 1 once live)."""
+        if self.start_time is None:
+            return 0
+        return max(1, math.ceil((time.monotonic() - self.start_time) / 60.0))
+
+    # -- events from the SDK -------------------------------------------
+
+    async def _on_user_transcript(self, text: str) -> None:
+        if not text or not text.strip():
+            return
+        self.last_user_at = time.monotonic()
+        try:
+            from addressing import detect_tell_muse
+            if detect_tell_muse(text):
+                log.info("Tell-Muse request via voice call — relayed in inbox")
+        except Exception:  # noqa: BLE001 - addressing import is best-effort
+            pass
+        try:
+            self.bot.append_voice_transcript(self.where, text.strip())
+        except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+            log.warning("Inbox append (user transcript) failed: %s", exc)
+
+    async def _on_agent_response(self, text: str) -> None:
+        if not text or not text.strip():
+            return
+        self.last_agent_at = time.monotonic()
+        try:
+            self.bot.append_voice_reply(self.where, text.strip())
+        except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+            log.warning("Inbox append (agent response) failed: %s", exc)
+
+    async def _on_agent_response_correction(self, original: str,
+                                            corrected: str) -> None:
+        # The corrected line replaces the truncated one in the record.
+        self.last_agent_at = time.monotonic()
+        try:
+            self.bot.append_voice_reply(self.where, f"(corrected) {corrected}")
+        except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+            log.warning("Inbox append (correction) failed: %s", exc)
+
+    async def _on_disconnect(self, details) -> None:
+        reason = getattr(details, "reason", "?")
+        log.info("ConvAI disconnected: %s", details)
+        if reason == "error" and self.live and not self._reconnect_tried:
+            # One automatic reconnect (a new conversation = a new
+            # billing session; Ben is told in text if it happens).
+            self._reconnect_tried = True
+            log.warning("ConvAI session dropped — one reconnect attempt")
+            try:
+                await self.bot._send_text(
+                    self.text_channel,
+                    "The live voice session dropped — reconnecting…")
+            except Exception:  # noqa: BLE001 - text note is best-effort
+                pass
+            # Stop the dead interface first: the SDK may or may not have
+            # stopped it on the drop, and a leaked feeder task would keep
+            # feeding the old (dead) conversation's callback.
+            if self.interface is not None:
+                try:
+                    await self.interface.stop()
+                except Exception as exc:  # noqa: BLE001 - best-effort
+                    log.warning("Old interface stop failed: %s", exc)
+            try:
+                self.conversation = self._create_conversation()
+                await self.conversation.start_session()
+                # Reconnect swaps the interface (and its source) — restart
+                # playback with the new live source or the agent is silent.
+                if not self._ensure_playing():
+                    log.warning("ConvAI playback did NOT restart after "
+                                "reconnect — Ben will hear nothing in %s",
+                                self.where)
+                log.info("ConvAI reconnected")
+                return
+            except Exception as exc:  # noqa: BLE001 - reconnect failed
+                log.warning("ConvAI reconnect failed: %s", exc)
+        if self.live:
+            await self.stop("The live voice session ended.")
+
+    # -- lifecycle ------------------------------------------------------
+
+    def _create_conversation(self):
+        """Build a fresh AsyncConversation (single-use: a reconnect needs
+        a new one). The SDK fetches the signed URL itself at start."""
+        from elevenlabs import ElevenLabs
+        from elevenlabs.conversational_ai.conversation import AsyncConversation
+        client = ElevenLabs(api_key=elevenlabs_api_key())
+        loop = asyncio.get_running_loop()
+        self.interface = DiscordAudioInterface(loop)
+        return AsyncConversation(
+            client=client,
+            agent_id=self.agent_id,
+            requires_auth=True,
+            audio_interface=self.interface,
+            callback_user_transcript=self._on_user_transcript,
+            callback_agent_response=self._on_agent_response,
+            callback_agent_response_correction=(
+                self._on_agent_response_correction),
+            callback_disconnect=self._on_disconnect,
+        )
+
+    def _ensure_playing(self) -> bool:
+        """Start Discord playback of the interface's live source.
+
+        discord.py only sends audio while something is playing, so the
+        agent's queued PCM is never heard unless vc.play(source) runs
+        (the 6 Dec silent-audio bug: start() never called it). Uses the
+        CURRENT interface source — the SDK recreates the source on
+        start/reconnect, so a stale source object would drain an
+        empty/dead queue. No-op when the live source is already
+        playing; if a stale source is playing (pre-reconnect), stop it
+        and start the live one. Returns True when the live source is
+        playing afterwards.
+        """
+        vc = self.vc
+        iface = self.interface
+        if vc is None or iface is None:
+            return False
+        source = iface.source
+        try:
+            playing = vc.is_playing()
+        except Exception:  # noqa: BLE001 - treat as not playing
+            playing = False
+        if playing and getattr(vc, "source", None) is source:
+            return True
+        if playing:
+            try:
+                vc.stop()
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                log.warning("ConvAI playback swap stop failed: %s", exc)
+        try:
+            vc.play(source)
+        except Exception as exc:  # noqa: BLE001 - play failure is logged
+            log.warning("ConvAI vc.play() failed: %s", exc)
+            return False
+        try:
+            playing_now = vc.is_playing()
+        except Exception:  # noqa: BLE001
+            playing_now = True
+        log.info("ConvAI playback started (source id=%s, is_playing=%s)",
+                 id(source), playing_now)
+        return True
+
+    async def start(self) -> tuple[str, str]:
+        """Start the session. Returns (status, message):
+        "live" — talking; "needs_confirm" — monthly minutes past 75, Ben
+        must confirm; "fallback" — ConvAI unavailable, caller should use
+        the turn-based path; "error" — could not start at all."""
+        ok, reason = convai_available()
+        if not ok:
+            return "fallback", f"Live voice unavailable ({reason}) — falling back to turn-based listening."
+        monthly, daily = minutes_used(self.state_path)
+        if daily >= DAILY_CAP_MINUTES:
+            return ("error",
+                    f"I've used {daily} live voice minutes today (cap "
+                    f"{DAILY_CAP_MINUTES}) — no more live sessions until "
+                    f"tomorrow. Text still works.")
+        if monthly >= MONTHLY_INCLUDED_MINUTES and not self.force:
+            return ("needs_confirm",
+                    f"I've used about {monthly} of your {MONTHLY_INCLUDED_MINUTES} "
+                    f"included live voice minutes this month — past that "
+                    f"it's about ${COST_PER_MINUTE:.3f}/min. Start anyway? "
+                    f"(yes / no)")
+        if monthly >= MONTHLY_WARN_MINUTES and not self.force:
+            log.info("Monthly ConvAI minutes at %d of %d — Ben will be warned",
+                     monthly, MONTHLY_INCLUDED_MINUTES)
+        # Connect first: without a voice client there is no session.
+        try:
+            from discord.ext import voice_recv
+            from voice import voice_available
+            ok, vreason = voice_available()
+            if not ok:
+                return "fallback", f"Voice receive unavailable ({vreason}) — falling back to turn-based listening."
+            self.vc = await self.channel.connect(cls=voice_recv.VoiceRecvClient)
+        except Exception as exc:  # noqa: BLE001 - join failure is a plain reply
+            log.warning("ConvAI voice connect failed: %s", exc)
+            self.vc = None
+            return ("error",
+                    "I couldn't join the voice channel — check I have "
+                    "permission to connect and speak there.")
+        self.bot._voice_client = self.vc
+        self.bot.voice_client = self.vc
+        try:
+            self.conversation = self._create_conversation()
+            sink = make_bridge_sink(self)
+            try:
+                self.vc.listen(sink)
+            except Exception as exc:  # noqa: BLE001 - listen failure -> fallback
+                log.warning("ConvAI listen() failed: %s", exc)
+                await self._disconnect_only()
+                return ("fallback",
+                        "Joined, but listening failed — falling back to "
+                        "turn-based listening.")
+            await self.conversation.start_session()
+            # The SDK called interface.start() during session start, so
+            # the source above is the live one — start Discord playback
+            # of it now, or the agent's audio queues and is never heard.
+            if not self._ensure_playing():
+                log.warning("ConvAI playback did NOT start — Ben will "
+                            "hear nothing in %s", self.where)
+        except Exception as exc:  # noqa: BLE001 - ConvAI start failure -> fallback
+            log.warning("ConvAI session start failed: %s", exc)
+            await self._disconnect_only()
+            return ("fallback",
+                    "The live voice session couldn't start — falling back "
+                    "to turn-based listening.")
+        self.live = True
+        self.start_time = time.monotonic()
+        self.last_user_at = self.start_time
+        self.bot.convai_session = self
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        log.info("ConvAI session live in %s (agent %s)", self.where, self.agent_id)
+        warn = ""
+        if monthly >= MONTHLY_WARN_MINUTES:
+            warn = (f" (about {monthly} of your {MONTHLY_INCLUDED_MINUTES} "
+                    f"included minutes used this month)")
+        return ("live",
+                f"Joined {self.channel.name} — talking live. Type !leave "
+                f"when you're done.{warn}")
+
+    async def _disconnect_only(self) -> None:
+        """Tear down the voice client without touching counters/inbox."""
+        vc, self.vc = self.vc, None
+        if vc is not None:
+            try:
+                if vc.is_listening():
+                    vc.stop_listening()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await vc.disconnect()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Voice disconnect failed: %s", exc)
+        if getattr(self.bot, "_voice_client", None) is vc:
+            self.bot._voice_client = None
+        self.bot.voice_client = None
+
+    async def stop(self, note: str | None = None) -> str:
+        """End the session, record minutes, leave the channel."""
+        if self._ended:
+            return "Left the voice channel."
+        self._ended = True
+        self.live = False
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+            self._watchdog_task = None
+        minutes = self.session_minutes()
+        if self.conversation is not None:
+            try:
+                await asyncio.wait_for(self.conversation.end_session(),
+                                       timeout=5.0)
+            except Exception as exc:  # noqa: BLE001 - end is best-effort
+                log.warning("ConvAI end_session failed: %s", exc)
+            try:
+                self.conversation_id = await asyncio.wait_for(
+                    self.conversation.wait_for_session_end(), timeout=5.0)
+            except Exception:  # noqa: BLE001 - id is nice-to-have
+                pass
+            self.conversation = None
+        if self.interface is not None:
+            try:
+                await self.interface.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Audio interface stop failed: %s", exc)
+        await self._disconnect_only()
+        if getattr(self.bot, "convai_session", None) is self:
+            self.bot.convai_session = None
+        if self.start_time is not None and minutes > 0:
+            add_minutes(self.state_path, minutes)
+            cost = minutes * COST_PER_MINUTE
+            try:
+                self.bot.append_voice_reply(
+                    self.where,
+                    f"session ended — {minutes} min, ~${cost:.2f}")
+            except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+                log.warning("Inbox append (session end) failed: %s", exc)
+        log.info("ConvAI session stopped (%s)", note or "leave")
+        return "Left the voice channel."
+
+    # -- watchdog --------------------------------------------------------
+
+    async def _watchdog_loop(self) -> None:
+        """Session cap, idle auto-leave, Ben-gone auto-leave, receive
+        health. Runs every 30 s while live; never raises."""
+        while self.live:
+            try:
+                await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
+                if not self.live or self.vc is None:
+                    return
+                now = time.monotonic()
+                age = now - (self.start_time or now)
+                if age >= SESSION_CAP_SECONDS:
+                    await self.bot._send_text(
+                        self.text_channel,
+                        "The 60-minute live voice session is up — leaving "
+                        "the channel. Type !join to start a new one.")
+                    await self.stop("60-minute session cap reached")
+                    return
+                if age >= SESSION_WARN_SECONDS and not self._warned_55:
+                    self._warned_55 = True
+                    try:
+                        await self.bot._send_text(
+                            self.text_channel,
+                            "Five minutes left in this live voice session "
+                            "(60-minute cap).")
+                    except Exception:  # noqa: BLE001 - warning is best-effort
+                        pass
+                last_activity = self.last_user_at or self.start_time or now
+                if now - last_activity >= IDLE_LEAVE_SECONDS:
+                    try:
+                        await self.bot._send_text(
+                            self.text_channel,
+                            "Nobody spoke for 10 minutes — leaving the "
+                            "voice channel.")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await self.stop("idle for 10 minutes")
+                    return
+                ben_here = any(
+                    str(getattr(m, "id", "")) == str(self.bot.ben_id)
+                    for m in getattr(self.vc.channel, "members", []))
+                if not ben_here:
+                    if self._ben_gone_since is None:
+                        self._ben_gone_since = now
+                    elif now - self._ben_gone_since >= BEN_GONE_GRACE_SECONDS:
+                        await self.stop("Ben left the channel")
+                        return
+                else:
+                    self._ben_gone_since = None
+                # Receive health: frames should arrive while Ben is in the
+                # channel. Zero frames after a minute is the DAVE-deafness
+                # symptom — log it (the live voice test is the real gate).
+                if (self.interface is not None
+                        and self.interface.frames_received == 0
+                        and age > 60 and not self._no_frames_warned):
+                    self._no_frames_warned = True
+                    log.warning(
+                        "No audio frames received after 60 s in %s — "
+                        "possible DAVE deafness (see spec §2); the live "
+                        "voice test is the gate", self.where)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001 - watchdog must never die
+                log.warning("ConvAI watchdog error: %s", exc)
+
+
+# ---------------------------------------------------------------- entry
+
+async def start_convai_session(bot, channel, text_channel,
+                               state_path, force: bool = False):
+    """Create + start a ConvAI session. Returns (session, status, message)
+    with status in {"live", "needs_confirm", "fallback", "error"} (see
+    ConvaiSession.start). On "live" the session is registered on the bot
+    (bot.convai_session); on anything else it is not."""
+    session = ConvaiSession(bot, channel, text_channel, state_path,
+                            force=force)
+    status, message = await session.start()
+    return session, status, message
