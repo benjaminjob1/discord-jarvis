@@ -724,6 +724,160 @@ class TestConvaiSession(unittest.IsolatedAsyncioTestCase):
         await session.stop()
 
 
+class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
+    """The 6 Dec 2026 loop-guard fix: the peer-exchange cap must be
+    a recoverable backstop, not a one-way ratchet. Drives the real
+    gate (voice_output_action) with a live peer session registered
+    in the tmpdir state file."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670  # BXR voice channel
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(),
+                                self.state), bot
+
+    async def _live_with_peer(self, partner=None):
+        """A live session with the peer registered (so the output
+        gate runs). Returns (session, bot)."""
+        session, bot = self._session()
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        voice_state.register_voice_session(self.base, self.channel,
+                                           "jarvis")
+        if partner is not None:
+            voice_state.set_active_partner(self.base, self.channel,
+                                           partner)
+        # The start-time output cached peer-live=False; force a
+        # re-read now the peer is registered.
+        session._peer_live_cache = (0.0, False)
+        return session, bot
+
+    async def _peer_turn(self, session, text, ben_frames=0,
+                         peer_frames=10):
+        """Drive one peer-attributed transcript (frame counts set by
+        hand — the sink tags them in production)."""
+        session.interface._turn_frames = {"ben": ben_frames,
+                                          "peer": peer_frames}
+        await session._on_user_transcript(text)
+
+    async def test_silent_response_does_not_burn_cap(self):
+        # Disposition is checked BEFORE the guard counts (fix 3): a
+        # peer turn this bot was never going to play (partner None
+        # -> "silent") must not consume one of the cap's exchanges.
+        session, _bot = await self._live_with_peer(partner=None)
+        await self._peer_turn(session, "some peer words here")
+        self.assertEqual(session._turn_disposition, "silent")
+        await session._on_agent_response("a reply Ben never hears")
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(session.interface.gated_dropped_chunks, 1)
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 0)
+        await session.stop()
+
+    async def test_fragment_peer_turn_does_not_count(self):
+        # Garbled peer audio ("...") never counts toward the cap
+        # (fix 7); the next real peer turn counts once.
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(session, "...")
+        self.assertTrue(session._turn_is_fragment)
+        await session._on_agent_response("yeah?")
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 0)
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        self.assertFalse(session._turn_is_fragment)
+        await session._on_agent_response("VR is great")
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 1)
+        await session.stop()
+
+    async def test_ben_frames_over_peer_audio_reset_cap(self):
+        # A Ben turn spoken over peer audio is attributed "peer" by
+        # majority — but any Ben frames at all reset the cap (fix 4).
+        session, _bot = await self._live_with_peer(partner=None)
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(
+            voice_state.try_peer_exchange(self.base, self.channel))
+        await self._peer_turn(session, "some peer words here",
+                              ben_frames=2, peer_frames=10)
+        self.assertEqual(session._turn_speaker, "peer")
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(
+            voice_state.try_peer_exchange(self.base, self.channel))
+        await session.stop()
+
+    async def test_guard_drop_sends_no_correction(self):
+        # A guard-dropped response must not prompt the agent with a
+        # correction — the correction itself sustained the 6 Dec echo
+        # loop (fix 6).
+        session, _bot = await self._live_with_peer(partner="both")
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel))
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        await session._on_agent_response("VR is great")
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(session.interface.gated_dropped_chunks, 1)
+        self.assertFalse(any(
+            "exchange cap" in update
+            for update in session.conversation.context_updates))
+        await session.stop()
+
+    async def test_reset_peer_guard(self):
+        # Ben typing in the session's text channel resets the cap
+        # (fix 4) — the on_message hook calls this method.
+        session, _bot = await self._live_with_peer(partner="both")
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(
+            voice_state.try_peer_exchange(self.base, self.channel))
+        session.reset_peer_guard()
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(
+            voice_state.try_peer_exchange(self.base, self.channel))
+        await session.stop()
+
+    async def test_new_session_starts_at_zero(self):
+        # Starting a session resets the cap (fix 1): a session that
+        # ended capped never hands its cap to the next one.
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(
+            voice_state.try_peer_exchange(self.base, self.channel))
+        session, _bot = self._session()
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 0)
+        await session.stop()
+
+
 class TestAvailability(unittest.TestCase):
     def test_convai_available_reports_sdk_missing(self):
         # Hermetic (6 Dec 2026): merely removing the fake is not

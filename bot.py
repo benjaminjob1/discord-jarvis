@@ -151,6 +151,7 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
+import voice_state
 
 try:
     import convai_bridge
@@ -1114,6 +1115,24 @@ class BridgeBot(discord.Client):
             session, status, note = await convai_bridge.start_convai_session(
                 self, channel, message.channel, PATHS["state"])
             if status == "live":
+                # Two-bot voice (6 Dec 2026, loop-guard fix): the
+                # active partner is decided at join — "both" when the
+                # peer is already live in this channel, else this bot
+                # alone. Without this, peer turns are disposition
+                # "silent" (partner None) until Ben first speaks a
+                # both-address in voice — the 6 Dec silence, where
+                # the bots never answered each other at all.
+                try:
+                    if voice_state.peer_voice_live(
+                            bridge_dir(), channel.id, self.bot_name):
+                        voice_state.set_active_partner(
+                            bridge_dir(), channel.id, "both")
+                    else:
+                        voice_state.set_active_partner(
+                            bridge_dir(), channel.id, self.bot_name)
+                except Exception as exc:  # noqa: BLE001 - best effort
+                    self.log.debug("Voice partner set at join failed: %s",
+                                   exc)
                 await self._send_text(message.channel, note)
                 return
             if status == "needs_confirm":
@@ -1988,6 +2007,21 @@ class BridgeBot(discord.Client):
                 botchat.record_group_message(bridge_dir(),
                                              message.channel.id, "Ben",
                                              raw_text)
+            # Ben typed in the live voice session's text channel: the
+            # voice loop-guard cap resets too (6 Dec 2026,
+            # loop-guard fix) — in the last session he typed the
+            # join/leave without ever speaking, so the voice-only
+            # reset never fired and the cap stayed tripped.
+            session = getattr(self, "convai_session", None)
+            if (session is not None
+                    and getattr(session, "live", False)
+                    and getattr(session, "text_channel", None) is not None
+                    and message.channel.id
+                    == session.text_channel.id):
+                try:
+                    session.reset_peer_guard()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
 
         # A pending "which voice channel?" question (6 Dec 2026): Ben's
         # reply is directed at the bot by context, even without its

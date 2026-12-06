@@ -230,6 +230,82 @@ class TestRegistryAndFloor(unittest.TestCase):
         self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
         self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
 
+    def test_register_resets_cap(self):
+        # A session that ended capped must not hand its cap to the
+        # next session (6 Dec 2026, loop-guard fix): registering a
+        # new session resets the count to 0.
+        for _ in range(vs.MAX_PEER_EXCHANGES):
+            self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+
+    def test_unregister_resets_cap(self):
+        # A session that ends leaves no tripped cap behind for the
+        # next one (6 Dec 2026, loop-guard fix).
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        for _ in range(vs.MAX_PEER_EXCHANGES):
+            self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
+        vs.unregister_voice_session(self.base, self.channel, "otherbot")
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+
+    def test_rolling_window_recovers(self):
+        # The cap counts only exchanges inside the rolling window
+        # (6 Dec 2026, loop-guard fix): once the window moves on,
+        # the bots may exchange again without Ben speaking.
+        for _ in range(vs.MAX_PEER_EXCHANGES):
+            self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
+        # Age every exchange past the window by hand.
+        state = vs._load_voice_state(self.base)
+        channel = state["channels"][str(self.channel)]
+        channel["peer_exchange_times"] = [
+            t - (vs.PEER_EXCHANGE_WINDOW_SECONDS + 1.0)
+            for t in channel["peer_exchange_times"]]
+        vs._save_voice_state(self.base, state)
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 1)
+
+    def test_rolling_window_partial(self):
+        # Only the exchanges inside the window count: three aged out
+        # of four leaves one, so two more may go before the cap.
+        for _ in range(vs.MAX_PEER_EXCHANGES):
+            self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        state = vs._load_voice_state(self.base)
+        channel = state["channels"][str(self.channel)]
+        times = channel["peer_exchange_times"]
+        channel["peer_exchange_times"] = [
+            t - (vs.PEER_EXCHANGE_WINDOW_SECONDS + 1.0)
+            for t in times[:3]] + times[3:]
+        vs._save_voice_state(self.base, state)
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 1)
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
+
+
+class TestFragmentTranscript(unittest.TestCase):
+    def test_fragments(self):
+        # Garbled peer audio transcribes as fragments — noise must
+        # not burn the loop-guard cap (6 Dec 2026, loop-guard fix).
+        self.assertTrue(vs.is_fragment_transcript(""))
+        self.assertTrue(vs.is_fragment_transcript("..."))
+        self.assertTrue(vs.is_fragment_transcript("Yeah"))
+        self.assertTrue(vs.is_fragment_transcript("Hey, Dave."))
+        self.assertTrue(vs.is_fragment_transcript("Um, so."))
+
+    def test_real_turns_are_not_fragments(self):
+        self.assertFalse(
+            vs.is_fragment_transcript("What do you think of VR?"))
+        self.assertFalse(vs.is_fragment_transcript("I agree with you"))
+        self.assertFalse(
+            vs.is_fragment_transcript("Tell me a joke, please"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

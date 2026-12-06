@@ -408,10 +408,21 @@ class DiscordAudioInterface(AsyncAudioInterface):
         """The speaker of the turn that just ended, by frame majority
         since the last transcript: "ben" or "peer". Resets the counts.
         Ties go to Ben (a mixed turn is usually Ben interrupting)."""
+        speaker, _ben, _peer = self.attribute_turn_detailed()
+        return speaker
+
+    def attribute_turn_detailed(self) -> tuple[str, int, int]:
+        """(speaker, ben_frames, peer_frames) for the turn that just
+        ended — same majority rule as attribute_turn, plus the raw
+        counts. The session needs the Ben count, not just the winner:
+        a Ben turn spoken over peer audio is attributed "peer" by
+        majority, but any Ben frames at all mean Ben is participating
+        and the loop-guard cap must reset (6 Dec 2026, loop-guard
+        fix). Resets the counts."""
         ben = self._turn_frames.get("ben", 0)
         peer = self._turn_frames.get("peer", 0)
         self._turn_frames = {"ben": 0, "peer": 0}
-        return "peer" if peer > ben else "ben"
+        return ("peer" if peer > ben else "ben"), ben, peer
 
     def feed_pcm(self, pcm: bytes, speaker: str = "ben") -> None:
         """Hand one 20 ms Discord frame to the feeder (reader thread).
@@ -1097,10 +1108,17 @@ class ConvaiSession:
         # "ben", "peer" or None (greeting — no transcript yet);
         # _turn_disposition is "answer", "answer_both", "silent" or
         # "undecided". _turn_decided_at timestamps the decision (the
-        # both-order delay is measured from it).
+        # both-order delay is measured from it). _turn_is_fragment is
+        # True when the turn just transcribed is too short to be a
+        # real turn (a garbled peer fragment) — it never counts
+        # toward the loop-guard cap.
         self._turn_speaker: str | None = None
         self._turn_disposition = "undecided"
         self._turn_decided_at = 0.0
+        # Whether the turn just transcribed is a fragment (6 Dec 2026,
+        # loop-guard fix): garbled peer audio transcribes as "..." or
+        # a word or two, and noise must not burn the loop-guard cap.
+        self._turn_is_fragment = False
         # The voice floor (voice_state.py): True while this session
         # holds it. Released by the floor task when output drains +
         # the session has been quiet; also released on stop().
@@ -1151,6 +1169,18 @@ class ConvaiSession:
             value = False
         self._peer_live_cache = (now, value)
         return value
+
+    def reset_peer_guard(self) -> None:
+        """Ben typed in the session's text channel: reset the
+        loop-guard cap (6 Dec 2026, loop-guard fix). In the last
+        session he typed the join/leave without ever speaking, so
+        the voice-only reset never fired and the cap stayed tripped
+        — a text message is Ben participating too. Best effort."""
+        try:
+            voice_state.reset_peer_exchanges(
+                self._bridge_dir(), self.channel.id)
+        except Exception:  # noqa: BLE001 - guard reset is best effort
+            pass
 
     def _is_priority_bot(self) -> bool:
         """True when this bot is the channel's priority bot for a
@@ -1248,21 +1278,13 @@ class ConvaiSession:
         # Loop guard: a response triggered by the peer's voice counts
         # toward the peer-exchange cap (once per response, not per
         # chunk). When the cap is hit, both agents stay silent until
-        # Ben speaks again — the cap is the backstop against an
-        # endless bot-to-bot exchange.
-        if self._turn_speaker == "peer" \
-                and not self._peer_exchange_counted_for_response:
-            self._peer_exchange_counted_for_response = True
-            if not voice_state.try_peer_exchange(
-                    self._bridge_dir(), self.channel.id):
-                log.info("ConvAI voice loop guard: peer-exchange cap "
-                         "(%d) reached — staying silent",
-                         voice_state.MAX_PEER_EXCHANGES)
-                if not self._correction_sent_for_response:
-                    self._correction_sent_for_response = True
-                    await self._send_voice_correction(
-                        "the bot-to-bot exchange cap was reached")
-                return "drop"
+        # Ben speaks again or the rolling window moves on — the cap
+        # is the backstop against an endless bot-to-bot exchange.
+        # The disposition is checked FIRST (6 Dec 2026, loop-guard
+        # fix): a response this bot was never going to play ("silent")
+        # must not burn one of the cap's exchanges. A fragment turn
+        # (garbled peer audio) never counts either — noise must not
+        # burn the cap.
         disposition = self._turn_disposition
         if disposition == "silent":
             if not self._correction_sent_for_response:
@@ -1270,6 +1292,20 @@ class ConvaiSession:
                 await self._send_voice_correction(
                     "Ben was addressing the other bot")
             return "drop"
+        if self._turn_speaker == "peer" \
+                and not self._turn_is_fragment \
+                and not self._peer_exchange_counted_for_response:
+            self._peer_exchange_counted_for_response = True
+            if not voice_state.try_peer_exchange(
+                    self._bridge_dir(), self.channel.id):
+                log.info("ConvAI voice loop guard: peer-exchange cap "
+                         "(%d) reached — staying silent",
+                         voice_state.MAX_PEER_EXCHANGES)
+                # No correction for a guard-dropped response: the
+                # agent cannot act on it, and the correction itself
+                # prompts another response — which sustained the
+                # 6 Dec echo loop.
+                return "drop"
         if disposition == "answer_both" and not self._is_priority_bot():
             # Both addressed: the non-priority bot waits out the order
             # delay so the priority bot speaks first.
@@ -1448,12 +1484,29 @@ class ConvaiSession:
         self._user_transcript_seen = True
         self.last_user_at = time.monotonic()
         speaker = "ben"
+        ben_frames = 0
         if self.interface is not None:
             try:
-                speaker = self.interface.attribute_turn()
+                (speaker, ben_frames,
+                 _peer_frames) = self.interface.attribute_turn_detailed()
             except Exception:  # noqa: BLE001 - a failed read is a Ben turn
                 speaker = "ben"
+                ben_frames = 1
         self._turn_speaker = speaker
+        # A fragment turn (garbled peer audio: "...", a word or two)
+        # never counts toward the loop-guard cap.
+        self._turn_is_fragment = (
+            speaker == "peer"
+            and voice_state.is_fragment_transcript(text))
+        # The cap resets on ANY Ben frames in the turn (6 Dec 2026,
+        # loop-guard fix), not just a Ben-majority turn: a Ben turn
+        # spoken over peer audio is attributed "peer" by majority,
+        # but Ben is participating and the exchange is not peer-only.
+        # A turn attributed "ben" also resets — including the
+        # no-frames tie, which the majority rule calls Ben.
+        if ben_frames > 0 or speaker == "ben":
+            voice_state.reset_peer_exchanges(
+                self._bridge_dir(), self.channel.id)
         # A new turn supersedes a gated response to the previous turn.
         if self.interface is not None and self.interface.gated_bytes > 0:
             dropped = self.interface.drop_gated()
@@ -1467,8 +1520,6 @@ class ConvaiSession:
                     "a new turn arrived before your previous response "
                     "was played")
         if speaker == "ben":
-            voice_state.reset_peer_exchanges(
-                self._bridge_dir(), self.channel.id)
             try:
                 priority = botchat.priority_setting(
                     self._bridge_dir(), self.text_channel.id)

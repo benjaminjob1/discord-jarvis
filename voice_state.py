@@ -31,10 +31,13 @@ State file (voice-state.json), keyed by voice channel id:
   to (one bot's name, "both", or None when no turn has decided it
   yet). A turn that names neither bot keeps the current partner; a
   turn naming the other bot (or inviting it in) switches it.
-- peer_exchanges: consecutive responses triggered by the PEER's voice
-  (bot-to-bot turns). Reset whenever Ben speaks. The loop guard caps
-  it (MAX_PEER_EXCHANGES) — after that many peer-only turns the bots
-  go quiet until Ben speaks again. The 60-minute session cap in
+- peer_exchanges: peer-triggered responses (bot-to-bot turns) inside
+  the rolling window (PEER_EXCHANGE_WINDOW_SECONDS). Reset whenever
+  Ben speaks or types in the session's text channel, and on session
+  register/unregister — a new session never starts capped. The loop
+  guard caps it (MAX_PEER_EXCHANGES) — after that many peer-only
+  turns inside the window the bots go quiet until Ben speaks again
+  or the window moves on. The 60-minute session cap in
   convai_bridge.py is the backstop behind it.
 
 decide_voice_turn() is the voice mirror of the text addressing rules
@@ -55,6 +58,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -80,6 +84,12 @@ BOTH_ORDER_DELAY_SECONDS = 2.5
 # Consecutive peer-triggered responses before the loop guard stops
 # the exchange (Ben speaking resets the count to 0).
 MAX_PEER_EXCHANGES = 4
+# The cap counts only exchanges inside this rolling window (6 Dec
+# 2026, loop-guard fix): an exchange older than the window falls out
+# of the count, so the guard is a backstop against a runaway echo,
+# not a one-way ratchet that stays tripped for the rest of the
+# session — or into the next one.
+PEER_EXCHANGE_WINDOW_SECONDS = 60.0
 # How long a response may sit in the gated buffer waiting for the
 # floor before it is dropped as stale (a new turn supersedes it
 # sooner — see ConvaiSession._on_user_transcript).
@@ -145,7 +155,8 @@ def _voice_lock_path(base_dir: Path) -> Path:
 
 def _default_channel_state() -> dict:
     return {"sessions": {}, "floor": {"holder": None, "since": 0.0},
-            "active_partner": None, "peer_exchanges": 0}
+            "active_partner": None, "peer_exchanges": 0,
+            "peer_exchange_times": []}
 
 
 def _load_voice_state(base_dir: Path) -> dict:
@@ -202,7 +213,25 @@ def _channel_state(state: dict, channel_id) -> dict:
         channel["sessions"] = {}
     if not isinstance(channel.get("floor"), dict):
         channel["floor"] = {"holder": None, "since": 0.0}
+    if not isinstance(channel.get("peer_exchange_times"), list):
+        channel["peer_exchange_times"] = []
     return channel
+
+
+def _prune_peer_exchanges(channel: dict, now: float) -> list:
+    """Drop peer-exchange timestamps older than the rolling window
+    and sync the stored count to what is left. A legacy channel with
+    no timestamp list (written before the window existed) starts
+    clean — its stale count is dropped, never carried forward."""
+    times = channel.get("peer_exchange_times")
+    if not isinstance(times, list):
+        times = []
+    cutoff = now - PEER_EXCHANGE_WINDOW_SECONDS
+    kept = [t for t in times
+            if isinstance(t, (int, float)) and t > cutoff]
+    channel["peer_exchange_times"] = kept
+    channel["peer_exchanges"] = len(kept)
+    return kept
 
 
 # --- session registry ----------------------------------------------------
@@ -210,13 +239,17 @@ def _channel_state(state: dict, channel_id) -> dict:
 def register_voice_session(base_dir: Path, channel_id,
                            bot_name: str) -> None:
     """Mark this bot's ConvAI session live in the channel (with a
-    fresh heartbeat). Idempotent."""
+    fresh heartbeat). Idempotent. Also resets the peer-exchange cap
+    (6 Dec 2026, loop-guard fix): a new session never starts capped
+    by the previous session's exchanges."""
     now = time.time()
 
     def _fn(state):
         channel = _channel_state(state, channel_id)
         channel["sessions"][bot_name] = {"started_at": now,
                                          "heartbeat": now}
+        channel["peer_exchanges"] = 0
+        channel["peer_exchange_times"] = []
         return None
     _update_voice_state(base_dir, _fn)
 
@@ -224,7 +257,10 @@ def register_voice_session(base_dir: Path, channel_id,
 def unregister_voice_session(base_dir: Path, channel_id,
                              bot_name: str) -> None:
     """Remove this bot's session from the channel (on stop). Also
-    releases the floor if this bot held it. No-op when absent."""
+    releases the floor if this bot held it, and resets the
+    peer-exchange cap (6 Dec 2026, loop-guard fix) — a session that
+    ends leaves no tripped cap behind for the next one. No-op when
+    absent."""
     def _fn(state):
         channel = _channel_state(state, channel_id)
         channel["sessions"].pop(bot_name, None)
@@ -232,6 +268,8 @@ def unregister_voice_session(base_dir: Path, channel_id,
         if floor.get("holder") == bot_name:
             floor["holder"] = None
             floor["since"] = 0.0
+        channel["peer_exchanges"] = 0
+        channel["peer_exchange_times"] = []
         return None
     _update_voice_state(base_dir, _fn)
 
@@ -362,11 +400,18 @@ def set_active_partner(base_dir: Path, channel_id, partner) -> None:
 # --- loop guard ----------------------------------------------------------
 
 def peer_exchange_count(base_dir: Path, channel_id) -> int:
-    """Consecutive peer-triggered responses in this channel."""
+    """Peer-triggered responses in this channel inside the rolling
+    window (6 Dec 2026, loop-guard fix). A legacy channel with no
+    timestamp list falls back to the stored count."""
     state = _load_voice_state(base_dir)
     channel = state["channels"].get(str(channel_id))
     if not isinstance(channel, dict):
         return 0
+    times = channel.get("peer_exchange_times")
+    if isinstance(times, list):
+        cutoff = time.time() - PEER_EXCHANGE_WINDOW_SECONDS
+        return sum(1 for t in times
+                   if isinstance(t, (int, float)) and t > cutoff)
     try:
         return int(channel.get("peer_exchanges", 0) or 0)
     except (TypeError, ValueError):
@@ -375,28 +420,43 @@ def peer_exchange_count(base_dir: Path, channel_id) -> int:
 
 def try_peer_exchange(base_dir: Path, channel_id) -> bool:
     """Atomically check the loop guard and count one peer-triggered
-    response: True when the exchange may continue (count was below
-    MAX_PEER_EXCHANGES, now incremented), False when the cap is
-    reached and the bots must go quiet until Ben speaks."""
+    response: True when the exchange may continue (fewer than
+    MAX_PEER_EXCHANGES inside the rolling window, now incremented),
+    False when the cap is reached and the bots must go quiet until
+    Ben speaks or the window moves on."""
     def _fn(state):
         channel = _channel_state(state, channel_id)
-        try:
-            count = int(channel.get("peer_exchanges", 0) or 0)
-        except (TypeError, ValueError):
-            count = 0
-        if count >= MAX_PEER_EXCHANGES:
+        kept = _prune_peer_exchanges(channel, time.time())
+        if len(kept) >= MAX_PEER_EXCHANGES:
             return False
-        channel["peer_exchanges"] = count + 1
+        kept.append(time.time())
+        channel["peer_exchange_times"] = kept
+        channel["peer_exchanges"] = len(kept)
         return True
     return bool(_update_voice_state(base_dir, _fn))
 
 
 def reset_peer_exchanges(base_dir: Path, channel_id) -> None:
-    """Ben spoke: the peer-exchange count resets to 0."""
+    """Ben spoke (or typed in the session's text channel): the
+    peer-exchange count and its window reset to 0."""
     def _fn(state):
-        _channel_state(state, channel_id)["peer_exchanges"] = 0
+        channel = _channel_state(state, channel_id)
+        channel["peer_exchanges"] = 0
+        channel["peer_exchange_times"] = []
         return None
     _update_voice_state(base_dir, _fn)
+
+
+def is_fragment_transcript(text: str) -> bool:
+    """True when a transcribed turn is too short to be a real turn:
+    fewer than 3 words after stripping punctuation. Garbled peer
+    audio transcribes as fragments ("...", "Yeah", "Hey, Dave") —
+    noise must not burn the loop-guard cap (6 Dec 2026, loop-guard
+    fix). Pure function — unit-tested in test_voice_state.py."""
+    if not text or not text.strip():
+        return True
+    words = re.findall(r"[A-Za-z0-9']+", text)
+    return len(words) < 3
 
 
 # --- addressing decision (pure) ------------------------------------------
