@@ -206,6 +206,26 @@ OTHER_BOT_IDS = {
 
 # Phase 2 media limits (see media.py).
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # ~5 MB per attachment
+# A reply quotes at most this much of its parent's text for the
+# answering LLM (6 Dec 2026): without the quote a reply like
+# "ignore that" is unresolvable.
+REPLY_PARENT_MAX_CHARS = 500
+
+
+def format_reply_context(author: str, text: str) -> str:
+    """One context block for the answering LLM: this message replies
+    to `author`'s message, quoted. The model resolves references
+    like "that", "it" or "what I said" against the quote."""
+    return (f"This message is a reply to a message from {author}: "
+            f"\"{text}\"\nResolve references like \"that\", \"it\" or "
+            "\"what I said\" against the quoted message.")
+
+
+def combine_extra_context(*parts: str | None) -> str | None:
+    """Join context blocks for one answer (reply parent, peer
+    context, ...) — skips the empty ones, None when all are empty."""
+    joined = "\n\n".join(p for p in parts if p)
+    return joined or None
 AUDIO_EXTS = {"ogg", "mp3", "wav", "m4a", "opus"}
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
 # "pic" triggers also match "picture" ("generate a pic" is a substring of
@@ -846,9 +866,10 @@ class BridgeBot(discord.Client):
                 "can see each other's messages. Say it in the server, "
                 "addressed to one of us.")
 
-    async def _reply_to_user_id(self, message: discord.Message):
-        """The user id of the message this one replies to, or None.
-        Uses the resolved reference when cached, else fetches it."""
+    async def _resolve_reference(self, message: discord.Message):
+        """The message `message` replies to, or None. Uses the
+        resolved reference when cached, else fetches it. Never
+        raises (an unresolvable reference is just no parent)."""
         ref = getattr(message, "reference", None)
         if ref is None:
             return None
@@ -859,10 +880,38 @@ class BridgeBot(discord.Client):
             except Exception as exc:  # noqa: BLE001 - unresolvable reference
                 self.log.debug("Could not resolve reply reference: %s", exc)
                 return None
+        return resolved
+
+    async def _reply_to_user_id(self, message: discord.Message):
+        """The user id of the message this one replies to, or None."""
+        resolved = await self._resolve_reference(message)
         if resolved is None:
             return None
         author = getattr(resolved, "author", None)
         return getattr(author, "id", None) if author is not None else None
+
+    async def _reply_parent(self, message: discord.Message):
+        """(author name, truncated text) of the message `message`
+        replies to, or (None, None). One level only — the parent's
+        own reference is never followed. A reply to a photo / voice
+        note has no text to quote.
+
+        Without this the bots cannot resolve references: the
+        reference was only ever resolved for addressing (who the
+        reply is to), never for content — the same gap the Telegram
+        bots had (6 Dec 2026)."""
+        resolved = await self._resolve_reference(message)
+        if resolved is None:
+            return None, None
+        text = (getattr(resolved, "content", None) or "").strip()
+        if not text:
+            return None, None
+        if len(text) > REPLY_PARENT_MAX_CHARS:
+            text = text[:REPLY_PARENT_MAX_CHARS].rstrip() + "…"
+        author = getattr(resolved, "author", None)
+        name = (getattr(author, "display_name", None)
+                or getattr(author, "name", None) or "someone")
+        return name, text
 
     async def _is_reply_to_other(self, message: discord.Message) -> bool:
         """True if `message` replies to one of the OTHER bot's messages."""
@@ -1434,16 +1483,7 @@ class BridgeBot(discord.Client):
     async def _is_reply_to_me(self, message: discord.Message) -> bool:
         """True if `message` replies to one of this bot's own messages.
         Uses the resolved reference when cached, else fetches it."""
-        ref = getattr(message, "reference", None)
-        if ref is None:
-            return False
-        resolved = getattr(ref, "resolved", None)
-        if resolved is None and getattr(ref, "message_id", None):
-            try:
-                resolved = await message.channel.fetch_message(ref.message_id)
-            except Exception as exc:  # noqa: BLE001 - unresolvable reference
-                self.log.debug("Could not resolve reply reference: %s", exc)
-                return False
+        resolved = await self._resolve_reference(message)
         if resolved is None:
             return False
         author = getattr(resolved, "author", None)
@@ -2324,6 +2364,17 @@ class BridgeBot(discord.Client):
         peer_context = (None if is_dm
                         else self.peer_context(message.channel.id))
 
+        # A reply quotes its parent for the answering LLM (6 Dec
+        # 2026): without it a reply like "ignore that" is
+        # unresolvable — the bots only ever saw the reply's own text.
+        # The reply block goes to answers for THIS message only; a
+        # pending fan-out confirmation answers the held text, so it
+        # keeps plain peer context.
+        reply_author, reply_text = await self._reply_parent(message)
+        reply_context = (format_reply_context(reply_author, reply_text)
+                         if reply_text else None)
+        extra_context = combine_extra_context(reply_context, peer_context)
+
         # Pending live-voice confirmation (one per channel): Ben's next
         # conversational message confirms ("yes") or declines ("no")
         # starting a live session past the 75 included minutes.
@@ -2483,6 +2534,7 @@ class BridgeBot(discord.Client):
                 (".png", ".jpg", ".jpeg", ".gif", ".webp"))
             for a in message.attachments)
         context = {"is_reply": await self._is_reply_to_me(message),
+                   "reply_parent": reply_text,
                    "has_voice": has_audio, "has_photo": has_photo,
                    "command": None}
         decision = await orchestrate(
@@ -2616,7 +2668,7 @@ class BridgeBot(discord.Client):
         reply = await try_direct_reply(
             self, inbox_text, model=decision["model"],
             annotate=not (force_voice or smart_voice or had_voice),
-            extra_context=peer_context,
+            extra_context=extra_context,
             voice_delivery=speak)
         if reply is not None:
             if prefix:

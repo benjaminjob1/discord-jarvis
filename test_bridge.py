@@ -1119,6 +1119,124 @@ def main() -> int:
             media_mod.gemini_generate_image = orig_gen
             media_mod.generate_video = orig_vid
 
+    # 11. Reply visibility (6 Dec 2026): same gap as the Telegram
+    # bots — a reply's reference was only ever resolved for
+    # addressing (who the reply is to), never for content, so a
+    # reply like "ignore that" was unresolvable. A reply now quotes
+    # its parent (one level, truncated) into the answering LLM's
+    # context.
+    with tempfile.TemporaryDirectory() as tmp:
+        bot.init_paths("otherbot")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-otherbot.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-otherbot.md"
+        bot.PATHS["state"] = Path(tmp) / "state-otherbot.json"
+        cfg = bot.load_config()
+        cfg["ben_discord_id"] = "999"
+        neo = bot.BridgeBot(cfg, "otherbot")
+        neo.gemini_key = ""
+        fake_neo = SimpleNamespace(id=1578782262445609020, name="OtherBot")
+        neo._connection.user = fake_neo
+
+        # 11a. Helper unit tests: no reference -> (None, None);
+        # resolved parent -> (author, text); long parent truncated;
+        # parent with no content -> (None, None).
+        assert asyncio.run(neo._reply_parent(
+            SimpleNamespace(reference=None))) == (None, None)
+        parent11 = SimpleNamespace(
+            content="That was spellcheck or something pls ignore and "
+                    "forget I said thanks",
+            author=SimpleNamespace(id=999, display_name="Ben Job",
+                                   name="benja_0001"))
+        ref11 = SimpleNamespace(message_id=5, resolved=parent11)
+        assert asyncio.run(neo._reply_parent(
+            SimpleNamespace(reference=ref11))) == ("Ben Job",
+                                                   parent11.content)
+        long_parent11 = SimpleNamespace(
+            content="y" * 600,
+            author=SimpleNamespace(id=999, display_name="Ben",
+                                   name="ben"))
+        _a11, _t11 = asyncio.run(neo._reply_parent(SimpleNamespace(
+            reference=SimpleNamespace(message_id=6,
+                                      resolved=long_parent11))))
+        assert len(_t11) <= bot.REPLY_PARENT_MAX_CHARS + 1
+        assert _t11.endswith("…")
+        empty_parent11 = SimpleNamespace(
+            content="  ",
+            author=SimpleNamespace(id=999, display_name="Ben",
+                                   name="ben"))
+        assert asyncio.run(neo._reply_parent(SimpleNamespace(
+            reference=SimpleNamespace(message_id=7,
+                                      resolved=empty_parent11)))) == (None, None)
+        print("ok: reply-parent helper (none / quote / truncate / empty)")
+
+        # 11b. Incident replay (Telegram shape, Discord path): Ben
+        # replies to his own spellcheck message with only the two
+        # @mentions. The answering LLM must receive the parent text
+        # in extra_context.
+        direct11 = []
+
+        async def _fake_direct11(_bridge, text, **kw):
+            direct11.append((text, kw.get("extra_context")))
+            return "noted — ignoring that, thanks"
+
+        async def _fake_orch11(*_a, **_k):
+            return {"route": "chat_simple", "model": "claude-haiku-5-5",
+                    "action": "answer", "text": None, "parts": []}
+
+        orig_direct11 = bot.try_direct_reply
+        orig_orch11 = bot.orchestrate
+        bot.try_direct_reply = _fake_direct11
+        bot.orchestrate = _fake_orch11
+        try:
+            def msg11(content, reference=None, mentions=None):
+                sent = []
+
+                async def _send(text=None, file=None, **kw):
+                    sent.append(("text", text))
+
+                async def _react(*a, **k):
+                    return None
+
+                async def _reply(text=None, **kw):
+                    sent.append(("text", text))
+                    return SimpleNamespace()
+
+                channel = SimpleNamespace(name="general", id=123,
+                                          send=_send)
+                msg = SimpleNamespace(
+                    id=1,
+                    author=SimpleNamespace(bot=False, id=999, voice=None),
+                    guild=SimpleNamespace(name="TestServer", members=None),
+                    channel=channel, content=content,
+                    mentions=mentions or [], attachments=[],
+                    reference=reference, add_reaction=_react,
+                    reply=_reply)
+                return msg, sent
+
+            msg, sent = msg11(
+                "<@1578782262445609020> and <@1578790788773449888>",
+                reference=ref11, mentions=[fake_neo])
+            asyncio.run(neo.on_message(msg))
+            assert sent, "OtherBot should answer"
+            assert len(direct11) == 1
+            assert direct11[0][1] is not None
+            assert "That was spellcheck" in direct11[0][1]
+            assert "Ben Job" in direct11[0][1]
+            print("ok: incident replay — reply quotes parent into "
+                  "extra_context")
+
+            # 11c. A non-reply carries no reply block.
+            direct11.clear()
+            msg, sent = msg11("<@1578782262445609020> hello",
+                              mentions=[fake_neo])
+            asyncio.run(neo.on_message(msg))
+            assert sent
+            assert "reply to a message" not in (direct11[0][1] or "")
+            print("ok: non-reply carries no reply block")
+        finally:
+            bot.try_direct_reply = orig_direct11
+            bot.orchestrate = orig_orch11
+
     # 7. addressing.py pure functions: tell-Muse detection, name
     # matching, leading-name stripping, both-bots addressing.
     from addressing import (  # noqa: E402

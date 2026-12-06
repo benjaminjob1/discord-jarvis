@@ -782,6 +782,11 @@ async def triage_via_go(bridge, text: str, context: dict | None) -> dict | None:
         f"photo={bool(ctx.get('has_photo'))}, "
         f"command={ctx.get('command') or 'none'}"
     )
+    # A reply carries its parent's text (6 Dec 2026): without it the
+    # router judges a bare "ignore that" with nothing to resolve it
+    # against. One level, already truncated by the caller.
+    if ctx.get("reply_parent"):
+        user_text += f"\nReplying to: {ctx['reply_parent']}"
     try:
         raw = await opencode_reply(
             bridge.opencode_key, TRIAGE_MODEL, TRIAGE_SYSTEM_PROMPT,
