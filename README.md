@@ -206,8 +206,9 @@ the unit file itself.)
 ## Direct-LLM mode (phase 2 — text, built 4 Dec 2026; OpenCode Go primary since 6 Dec 2026)
 
 If `OPENCODE_API_KEY` is set in the bot's environment, the bot answers Ben
-itself via OpenCode Go (see `opencode.py`, default model `gemini-4-argon` —
-Gemini 4 Argon through Go's Gemini endpoint) instead of waiting for Muse to
+itself via the orchestrator (see below), which picks a model per
+message — Haiku for simple chat, Fable for hard messages, Argon as
+the fallback — instead of waiting for Muse to
 reply through the outbox file. The incoming message AND the bot's own reply
 are still appended to the inbox, so Muse keeps full visibility and can step
 in. If the OpenCode call fails, or the key is not set, the bot falls back to
@@ -222,9 +223,9 @@ the outbox as before.
   (`ses_discord-<bot>`); the code sets it, no config needed. Note Go is
   built for coding agents and traffic is monitored — bot chat use is
   off-label and could be cut off; that is why Gemini stays as fallback.
-- `OPENCODE_MODEL` — optional, default `gemini-4-argon` in `opencode.py`.
-  Any Go model id works (e.g. `claude-haiku-5-5`, `kimi-k3`); a
-  `opencode_model` key in `config.json` also works; the env var wins.
+- `OPENCODE_MODEL` — optional; honoured as a fallback for
+  `OPENCODE_STRONG_MODEL` (the strong tier — see below). The
+  per-message model is picked by the orchestrator, not this var.
 - `GEMINI_API_KEY` — Gemini API key from Google AI Studio, now the fallback
   LLM. Never hardcode it, never write it into a file; pass it in the
   environment.
@@ -235,6 +236,88 @@ the outbox as before.
   launchers.
 - `./run.sh <bot> --check` reports whether each key is set and which model
   will be used.
+
+## Orchestrator + model routing (built 6 Dec 2026)
+
+Every text message that passes the addressing check goes through the
+orchestrator (`orchestrator.py`, `routing.py`), not a single direct LLM
+call. Two tiers:
+
+- **Tier 1, Claude Haiku 5.5 (`claude-haiku-5-5`) via OpenCode Go** —
+  cheap ($0.10 in / $0.50 out per 1M) and fast. It only classifies the
+  message (plain chat, code, image, video, voice, search, forward to
+  Muse) and answers simple messages directly. It never decides fan-out,
+  worker briefs, or whether a task is complex enough to split.
+- **Tier 2, the strong model** — every judgment call: whether to fan
+  out, how to split the work, what each worker is told to do, and which
+  model each worker gets. Simple subtasks get Haiku; hard subtasks get
+  the strong model. The confirmation question is composed by the strong
+  model, not Haiku. If the strong model is Fable and credits are
+  absent, tier 2 falls back to Argon, never to Haiku.
+
+**Fast paths** (skip the triage call): explicit commands go straight to
+their handler; "tell Muse ..." forwards; voice notes go to voice; very
+short plain messages (<=60 chars, no code block) go straight to Haiku;
+messages with a fenced code block or over 600 chars go straight to the
+strong model. Only the ambiguous middle ground gets a triage call. If
+triage is uncertain (confidence < 0.5) or the call fails, the strong
+model answers.
+
+**Strong model: Fable 5.2 (`claude-fable-5-2`, $8 in / $40 out per 1M),
+pay-as-you-go only, NOT on Go.** Fable is called through the
+pay-as-you-go endpoint `https://opencode.ai/inference/anthropic/v1/messages`
+(the Go base is `https://opencode.ai/inference/go`; same Personal API
+key, billing is workspace-level Console credits — verified against
+OpenCode's official Harnesses doc, 6 Dec 2026). `OPENCODE_STRONG_MODEL`
+overrides the strong model (default `claude-fable-5-2`;
+`OPENCODE_MODEL` is honoured as a fallback for it; `gemini-4-argon`
+also works, via Go). If a Fable call fails for lack of Console credits
+(402/403/entitlement), the orchestrator falls back once to Argon via
+Go, then to Gemini, then to the relay — never leaving a message
+unanswered, never retrying Fable in a loop. A no-credits fallback
+appends one short note to the reply, at most once per hour per bot:
+"A note, sir: Fable needs Console credits, so Argon answered instead." Ben has not bought Console credits yet, so Fable calls fail and
+Argon answers until he does; do not buy credits here.
+
+**Model indicator:** Argon replies carry no tag (it is the default).
+A reply actually produced by Haiku or Fable ends with one short line:
+"— via Haiku" / "— via Fable". Text replies only; voice replies are
+untagged. A Fable→Argon fallback gets no tag, plus the no-credits note
+above where it applies.
+
+**`/model` command** (like `/voice`, one message only): `/model` alone
+shows the current mode; `/model haiku <message>`, `/model argon
+<message>`, `/model fable <message>` force that model for that one
+message; `/model auto` (or no override) returns to automatic routing.
+Explicit `/model fable` is strict: if Fable is unavailable the bot
+replies "Fable needs Console credits first, so I can't use it yet."
+and does NOT answer with another model.
+
+**Multi-subagent fan-out:** when a task is large or has clearly
+separable independent parts, tier 2 may split it (max 3 sub-agents per
+message), run them in parallel, then combine into one reply. Only when
+the parts are genuinely independent and the task is big enough; a
+single straightforward question always gets a single direct answer.
+**Confirmation gate:** when unsure whether fan-out is warranted, the
+bot asks Ben first (a yes/no question; one pending confirmation per
+chat) and holds the task; "no" means a single direct answer.
+**Nested sub-agents:** a worker may itself spin up sub-agents, max
+depth 2 below the orchestrator, max 3 children per parent, max 9
+workers total per message. Only strong-model workers may propose a
+split; Haiku workers always answer directly. The same confirmation
+gate, fallback chain and tag rules apply at every level.
+**Tree report:** the reply ends with a tree inside the same message —
+"— combined from {N} workers:" then one line per worker, "• {title} —
+{Model}", nested workers indented two spaces under their parent; every
+worker shows its model, including Argon. The bot sends the reply with
+the first level, then edits it as nested lines land; a failed edit
+leaves the last good version, never a new message per level. Order at
+the end of a fan-out reply: combined answer, no-credits note (if any),
+tree, combiner tag (if Haiku/Fable).
+
+Tests: `test_orchestrator.py` (58 tests: fast paths, triage/planner
+parsing, confirmation, tree, nesting, caps, opencode fallback, tags),
+`test_bridge.py` (§15 `/model`, §16 orchestrator wiring), `test_media_phase2.py`..
 
 ## Phase 2 — voice notes, photos, image generation, voice speak (built 4 Dec 2026)
 

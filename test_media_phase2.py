@@ -153,7 +153,7 @@ async def run_tests():
         b.gemini_key = "fake-key"
         orig_direct = bot.try_direct_reply
 
-        async def fake_direct(bridge, text):
+        async def fake_direct(bridge, text, **_kw):
             assert "[voice] hello bot" in text, text
             return "Hi Ben, heard you."
         bot.try_direct_reply = fake_direct
@@ -177,7 +177,7 @@ async def run_tests():
         b = make_bot(tmp)
         b.gemini_key = "fake-key"
 
-        async def fake_direct_plain(bridge, text):
+        async def fake_direct_plain(bridge, text, **_kw):
             return "A joke for you, sir."
         bot.try_direct_reply = fake_direct_plain
         orig_tts = media.tts_bytes
@@ -341,8 +341,11 @@ async def run_tests():
              "url": "https://store.steampowered.com/news/app/1782330/view/699908403098552955",
              "snippet": "Mark your calendars for December 10!"}]
 
-        async def fake_direct_reply(bridge, text):
-            return "Co-op lands on Steam on 10 December."
+        async def fake_direct_reply(bridge, text, **_kw):
+            # Mirror the real try_direct_reply: the search handler
+            # passes the sources as `suffix`, appended to the answer.
+            return ("Co-op lands on Steam on 10 December."
+                    + (_kw.get("suffix") or ""))
         orig_direct_reply = bot.try_direct_reply
         bot.try_direct_reply = fake_direct_reply
         msg = FakeMessage(FakeAuthor(), content="/search when does Green Hell VR co-op come to Steam?")
@@ -417,7 +420,7 @@ async def run_tests():
         media.gemini_describe_image = lambda *a, **k: "a tabby cat on a sofa"
         seen = {}
 
-        async def fake_direct2(bridge, text):
+        async def fake_direct2(bridge, text, **_kw):
             seen["text"] = text
             return "Cute cat."
         bot.try_direct_reply = fake_direct2

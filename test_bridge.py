@@ -187,7 +187,7 @@ def main() -> int:
         # the forward path skips it.
         orig_direct = bot.try_direct_reply
 
-        async def _fake_direct(_bridge, _text):
+        async def _fake_direct(_bridge, _text, **_kwargs):
             return "hello back"
 
         bot.try_direct_reply = _fake_direct
@@ -240,6 +240,203 @@ def main() -> int:
             print("ok: server 'you always ...' is not a both-bots address -> ignored")
         finally:
             bot.try_direct_reply = orig_direct
+
+        # 9. /model command and orchestrator wiring (stubbed
+        # orchestrate; the orchestrator itself is covered by
+        # test_orchestrator.py). No model key is set, so the real
+        # fan-out path fails every part and falls back to a single
+        # direct answer — which is exactly the behaviour under test.
+        from routing import CHEAP_MODEL, FABLE_MODEL  # noqa: E402
+        orig_direct9 = bot.try_direct_reply
+        orig_orch9 = bot.orchestrate
+        direct_calls = []
+        decision = {"route": "chat_simple", "model": CHEAP_MODEL,
+                    "action": "answer", "text": None, "parts": []}
+
+        async def _fake_direct9(_bridge, text, model=None, annotate=True,
+                                strict=False, **_kw):
+            # Only the strict /model fable call refuses when Fable is
+            # unavailable (no Console credits); ordinary Fable routing
+            # would fall back to Argon and still answer.
+            if model == FABLE_MODEL and strict:
+                return None
+            direct_calls.append((text, model, annotate))
+            return "direct answer"
+
+        async def _fake_orch9(*_args, **_kwargs):
+            return dict(decision)
+
+        bot.try_direct_reply = _fake_direct9
+        bot.orchestrate = _fake_orch9
+        try:
+            def dm9(content):
+                sent = []
+                edits = []
+
+                async def _send(text, _store=sent):
+                    _store.append(text)
+
+                async def _reply(text, _store=sent, _edits=edits):
+                    _store.append(text)
+                    fake_sent = SimpleNamespace()
+                    async def _edit(content=None, **_kw):
+                        _edits.append(content)
+                    fake_sent.edit = _edit
+                    return fake_sent
+
+                async def _react(*_a, **_k):
+                    return None
+
+                channel = SimpleNamespace(name="dm", id=456, send=_send)
+                msg = SimpleNamespace(
+                    author=SimpleNamespace(bot=False, id=999, voice=None),
+                    guild=None, channel=channel, content=content,
+                    mentions=[], attachments=[], reference=None,
+                    add_reaction=_react, reply=_reply,
+                )
+                return msg, sent, edits
+
+            def server9(content):
+                msg, sent, edits = dm9(content)
+                msg.guild = SimpleNamespace(name="TestServer")
+                msg.channel = SimpleNamespace(name="general", id=123,
+                                              send=msg.channel.send)
+                return msg, sent, edits
+
+            fan_parts = [{"title": "lore", "prompt": "Write the lore.",
+                          "model": CHEAP_MODEL},
+                         {"title": "mechanics", "prompt": "Design mechanics.",
+                          "model": bot.strong_model()}]
+
+            # 9a. Bare /model shows the current mode.
+            msg, sent, _ = dm9("/model")
+            asyncio.run(client.on_message(msg))
+            assert sent and "Model routing is automatic" in sent[0]
+            assert "Claude Haiku 5.5" in sent[0] and "Fable" in sent[0]
+            print("ok: /model alone -> shows current mode")
+
+            # 9b. /model haiku forces Haiku for that message.
+            msg, sent, _ = dm9("/model haiku tell me a joke")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["direct answer"]
+            print("ok: /model haiku <message> -> forced Haiku reply")
+
+            # 9c. /model fable with no credits: brief refusal, no fallback.
+            msg, sent, _ = dm9("/model fable hello")
+            asyncio.run(client.on_message(msg))
+            assert sent == [bot.FABLE_REPLY]
+            print("ok: /model fable (no credits) -> brief refusal, no silent fallback")
+
+            # 9d. Unknown model name.
+            msg, sent, _ = dm9("/model bogus hello")
+            asyncio.run(client.on_message(msg))
+            assert sent and "don't know that model" in sent[0]
+            assert "haiku, argon, fable or auto" in sent[0]
+            print("ok: /model bogus -> unknown-model reply")
+
+            # 9e. /model fable with no message.
+            msg, sent, _ = dm9("/model fable")
+            asyncio.run(client.on_message(msg))
+            assert sent and "What should I ask?" in sent[0]
+            print("ok: /model fable (no message) -> needs-message reply")
+
+            # 9f. /model haiku tell-Muse: relayed, ack only.
+            msg, sent, _ = dm9("/model haiku tell Muse hi")
+            asyncio.run(client.on_message(msg))
+            assert "tell Muse hi" in inbox_text()
+            assert sent == ["Very good, sir — passing that on."]
+            print("ok: /model haiku tell Muse ... -> relayed, ack only")
+
+            # 9g. DM, chat_simple -> Haiku direct reply.
+            decision.update(route="chat_simple", model=CHEAP_MODEL,
+                            action="answer", parts=[])
+            direct_calls.clear()
+            msg, sent, _ = dm9("hello there")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["direct answer"]
+            assert direct_calls == [("hello there", CHEAP_MODEL, True)]
+            print("ok: DM chat_simple -> direct reply via Haiku")
+
+            # 9h. DM, forward_to_muse (a phrasing the regex misses) ->
+            # relayed, ack only, no direct call.
+            decision.update(route="forward_to_muse", model=CHEAP_MODEL,
+                            action="answer", parts=[])
+            direct_calls.clear()
+            msg, sent, _ = dm9("Muse should know about the poll")
+            asyncio.run(client.on_message(msg))
+            assert "Muse should know about the poll" in inbox_text()
+            assert sent == ["Very good, sir — passing that on."]
+            assert direct_calls == []
+            print("ok: DM forward_to_muse -> relayed, ack only (no generated reply)")
+
+            # 9i. DM, fan_out -> runs (all parts fail with no key) and
+            # falls back to a single direct answer.
+            decision.update(route="chat_hard", model=bot.strong_model(),
+                            action="fan_out", parts=fan_parts)
+            direct_calls.clear()
+            msg, sent, _ = dm9("Design a VR world with lore and mechanics.")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["direct answer"]
+            assert len(direct_calls) == 1 and direct_calls[0][1] == bot.strong_model()
+            print("ok: DM fan_out with all parts failing -> single direct answer")
+
+            # 9j. DM, confirm_fan_out -> question sent, pending stored.
+            decision.update(route="chat_hard", model=bot.strong_model(),
+                            action="confirm_fan_out", parts=fan_parts,
+                            reason="This is a big task with separate parts.",
+                            confirm_question="Shall I split this into 2 parts? (yes / no)")
+            msg, sent, edits_q = dm9("Design a VR world with lore and mechanics.")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Shall I split this into 2 parts? (yes / no)"]
+            assert 456 in client.pending_fanout
+            print("ok: DM confirm_fan_out -> question sent, pending stored")
+
+            # 9k. Next DM "yes" -> fan-out runs (parts fail, no key) and
+            # falls back to a single direct answer, editing the question
+            # message (the edit lands on the 9j call's fake message).
+            direct_calls.clear()
+            msg, sent, _ = dm9("yes")
+            asyncio.run(client.on_message(msg))
+            assert edits_q == ["direct answer"]
+            assert direct_calls and direct_calls[0][0] == "Design a VR world with lore and mechanics."
+            assert 456 not in client.pending_fanout
+            print("ok: DM 'yes' after confirm -> fan-out runs, fallback direct answer")
+
+            # 9l. Confirm again, then "no" -> single direct answer.
+            decision.update(route="chat_hard", model=bot.strong_model(),
+                            action="confirm_fan_out", parts=fan_parts,
+                            reason="This is a big task with separate parts.",
+                            confirm_question="Shall I split this into 2 parts? (yes / no)")
+            msg, sent, edits_q2 = dm9("Design a VR world with lore and mechanics.")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Shall I split this into 2 parts? (yes / no)"]
+            direct_calls.clear()
+            msg, sent, _ = dm9("no")
+            asyncio.run(client.on_message(msg))
+            assert edits_q2 == ["direct answer"]
+            assert direct_calls and direct_calls[0][0] == "Design a VR world with lore and mechanics."
+            assert 456 not in client.pending_fanout
+            print("ok: DM 'no' after confirm -> single direct answer, pending cleared")
+
+            # 9m. Server, addressed by name, chat_simple -> direct reply.
+            decision.update(route="chat_simple", model=CHEAP_MODEL,
+                            action="answer", parts=[])
+            direct_calls.clear()
+            msg, sent, _ = server9("Jarvis hello there")
+            asyncio.run(client.on_message(msg))
+            assert sent == ["direct answer"]
+            assert direct_calls == [("hello there", CHEAP_MODEL, True)]
+            print("ok: server addressed by name, chat_simple -> direct reply")
+
+            # 9n. Server naming the other bot -> ignored entirely.
+            before = inbox_text()
+            msg, sent, _ = server9("OtherBot hello there")
+            asyncio.run(client.on_message(msg))
+            assert inbox_text() == before and sent == []
+            print("ok: server naming the other bot -> ignored")
+        finally:
+            bot.try_direct_reply = orig_direct9
+            bot.orchestrate = orig_orch9
 
     # 7. addressing.py pure functions: tell-Muse detection, name
     # matching, leading-name stripping, both-bots addressing.

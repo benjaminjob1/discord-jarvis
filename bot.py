@@ -114,6 +114,13 @@ from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
     try_direct_reply,
 )
+from orchestrator import (INTERIM_SUFFIX, format_fanout_confirmation,
+                          format_fanout_tree, orchestrate,
+                          parse_confirmation, pending_fanout_entry,
+                          resume_fan_out, run_fan_out)
+from routing import (FABLE_REPLY, fable_note_for, model_mode_text,
+                     model_tag, parse_model_command, resolve_model,
+                     should_send_fable_note, strong_model)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -175,6 +182,10 @@ def load_config() -> dict:
                 "token_env": "DISCORD_TOKEN_JARVIS",
                 "ack_dm": "Very good, sir — passing that on.",
                 "status_activity": {"type": "listening", "name": "sir"},
+                "fable_note": "A note, sir: Fable needs Console credits, so Argon answered instead.",
+                "fanout_confirm_template": ("{reason} I could split this into {n} parts — {titles} — "
+                                            "and run them in parallel, then combine the answers. It "
+                                            "would cost somewhat more. Shall I proceed, sir? (yes / no)"),
             },
         },
     }
@@ -388,6 +399,17 @@ class BridgeBot(discord.Client):
         self.opencode_model = opencode_model(cfg)
         self.opencode_session = opencode_session_id("discord", bot_name)
         self.system_prompt = SYSTEM_PROMPTS[bot_name]
+        # Per-bot voice for the Fable no-credits note and the fan-out
+        # confirmation question (routing/orchestrator fall back to
+        # neutral defaults when these are absent, e.g. in tests).
+        self.fable_note = self.bot_cfg.get("fable_note")
+        self.fanout_confirm_template = self.bot_cfg.get("fanout_confirm_template")
+        # One pending fan-out confirmation per channel (channel id ->
+        # entry from orchestrator.pending_fanout_entry, plus the
+        # "message" key holding the question message to edit on
+        # resume); Ben's next message in that channel confirms or
+        # declines it.
+        self.pending_fanout = {}
         # Phase 3 presence greeter (Ben only, rate-limited) and the last
         # channel Ben spoke in (fallback destination for greetings).
         self.presence_greeter = presence_mod.PresenceGreeter()
@@ -757,9 +779,8 @@ class BridgeBot(discord.Client):
             return False
         reply = await try_direct_reply(
             self, search.format_search_context(query, results)
-            + "\n\nBen's question: " + text)
-        if reply is not None:
-            reply = reply + "\n\n" + search.format_sources(results)
+            + "\n\nBen's question: " + text,
+            suffix="\n\n" + search.format_sources(results))
         if reply is None:
             lines = [f'Here is what I found for "{query}":']
             for item in results:
@@ -852,6 +873,115 @@ class BridgeBot(discord.Client):
         return (author is not None and self.user is not None
                 and author.id == self.user.id)
 
+    async def _fanout_final_text(self, result: dict, where: str) -> str:
+        """Build the final fan-out reply text (combined answer, plus
+        the no-credits note, the worker tree and the combiner tag)
+        and append it to the inbox. `result` is a run_fan_out /
+        resume_fan_out return dict with text set."""
+        reply = result["text"]
+        if result["no_credits"] and should_send_fable_note(self):
+            reply += "\n" + fable_note_for(self)
+        reply += "\n\n" + format_fanout_tree(result["nodes"])
+        tag = model_tag(result["combiner"])
+        if tag:
+            reply += "\n" + tag
+        self.append_reply_block(where, reply)
+        return reply
+
+    async def _deliver_text(self, message: discord.Message, body: str,
+                            ref_msg=None) -> bool:
+        """Deliver one reply: edit the referenced message when given
+        (a confirmation question being answered), else reply to the
+        incoming message. Best effort; True when the text reached Ben."""
+        if ref_msg is not None:
+            try:
+                await ref_msg.edit(content=body)
+                return True
+            except discord.DiscordException as exc:
+                self.log.warning("Could not edit resumed message: %s", exc)
+        try:
+            await message.reply(body)
+            return True
+        except discord.DiscordException as exc:
+            self.log.warning("Could not send reply: %s", exc)
+            return False
+
+    async def _run_fanout_reply(self, message: discord.Message, text: str,
+                                where: str, parts: list[dict],
+                                sent=None) -> bool:
+        """Run a fan-out and deliver it as ONE message: sent with the
+        first tree level, edited as nested lines land, ending with the
+        combined answer + full tree. `sent` resumes editing an
+        existing message (a confirmation question). Returns True when
+        delivered (or when a nested confirmation question is shown and
+        pending), False when every part failed (caller falls back to a
+        single direct answer) or the question never reached Ben."""
+        chat_key = message.channel.id
+
+        async def show(body: str) -> bool:
+            """Show `body` in the fan-out message: send first, edit
+            after. A failed edit leaves the last good version in
+            place (never a new message per level)."""
+            nonlocal sent
+            if sent is not None:
+                try:
+                    await sent.edit(content=body)
+                    return True
+                except discord.DiscordException as exc:
+                    self.log.warning("Could not edit fan-out message: %s", exc)
+                    return False
+            try:
+                sent = await message.reply(body)
+                return True
+            except discord.DiscordException as exc:
+                self.log.warning("Could not send fan-out message: %s", exc)
+                return False
+
+        async def on_progress(nodes) -> None:
+            await show(format_fanout_tree(nodes) + INTERIM_SUFFIX)
+
+        result = await run_fan_out(self, text, parts,
+                                   on_progress=on_progress)
+        if result.get("needs_confirmation") is not None:
+            nc = result["needs_confirmation"]
+            question = format_fanout_confirmation(
+                self, nc["proposal"]["reason"], nc["proposal"]["parts"],
+                nc["proposal"].get("confirm_question", ""))
+            body = format_fanout_tree(result["nodes"]) + "\n\n" + question
+            shown = await show(body)
+            if not shown and sent is not None:
+                # The edit failed: the question still has to reach
+                # Ben. One new message (not one per level).
+                try:
+                    sent = await message.reply(body)
+                    shown = True
+                except discord.DiscordException as exc:
+                    self.log.warning("Could not send fan-out question: %s", exc)
+            if shown:
+                entry = pending_fanout_entry(
+                    text,
+                    {"parts": parts,
+                     "reason": nc["proposal"]["reason"],
+                     "confirm_question": nc["proposal"].get(
+                         "confirm_question", ""),
+                     "route": "chat_hard", "model": strong_model()},
+                    nested=nc)
+                if sent is not None:
+                    entry["message"] = sent
+                self.pending_fanout[chat_key] = entry
+                return True
+            return False
+        if result["text"] is None:
+            return False  # every part failed
+        final = await self._fanout_final_text(result, where)
+        if not await show(final):
+            # Edit/send failed: one fresh reply so the answer arrives.
+            try:
+                await message.reply(final)
+            except discord.DiscordException as exc:
+                self.log.warning("Could not send fan-out reply: %s", exc)
+        return True
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
@@ -942,18 +1072,199 @@ class BridgeBot(discord.Client):
                 await self._send_text(message.channel, reply)
                 return
 
+        # /model <name> <message> forces one model for that one message
+        # (like /voice); bare /model shows the current mode. Handled
+        # before the orchestrator — it overrides it for this message.
+        # Explicit commands bypass a pending fan-out confirmation (it
+        # waits for Ben's next conversational message).
+        low = text.lower()
+        if low == "/model" or low.startswith("/model "):
+            msg_id = new_msg_id()
+            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            action, model_text = parse_model_command(text)
+            if action == "show":
+                reply = model_mode_text()
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action == "fable":
+                # Strict: Fable only, no silent fallback to Argon. If
+                # it is unavailable, say briefly that it needs Console
+                # credits first.
+                reply = await try_direct_reply(
+                    self, model_text, model=resolve_model("fable"),
+                    strict=True)
+                if reply is None:
+                    self.append_reply_block(where, FABLE_REPLY)
+                    await self._send_text(message.channel, FABLE_REPLY)
+                    return
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action == "unknown":
+                reply = ("I don't know that model — use haiku, argon, fable or auto, "
+                         "e.g. /model haiku tell me a joke.")
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action == "needs-message":
+                reply = (f"What should I ask? Send /model {model_text} followed by a message, "
+                         f"e.g. /model {model_text} tell me a joke.")
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if detect_tell_muse(model_text):
+                await self._send_text(message.channel,
+                                      self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+                return
+            reply = await try_direct_reply(self, model_text,
+                                           model=resolve_model(action))
+            if reply is None:
+                await self._send_text(message.channel,
+                                      self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+                return
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        # Pending fan-out confirmation (one per channel): Ben's next
+        # conversational message confirms ("yes") or declines ("no")
+        # it. Anything else drops the pending plan and the new message
+        # is handled normally. A /voice command is not a conversational
+        # message — it leaves the pending confirmation in place.
+        pending = (self.pending_fanout.get(message.channel.id)
+                   if not force_voice else None)
+        if pending is not None:
+            answer = parse_confirmation(text)
+            if answer in ("yes", "no"):
+                del self.pending_fanout[message.channel.id]
+                msg_id = new_msg_id()
+                append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+                ref_msg = pending.get("message")
+                if pending.get("nested") is not None:
+                    # Nested split: resume the held fan-out.
+                    self.log.info("Nested fan-out %s by Ben — resuming",
+                                  "confirmed" if answer == "yes" else "declined")
+                    result = await resume_fan_out(self, pending,
+                                                  answer == "yes")
+                    if result["text"] is not None:
+                        final = await self._fanout_final_text(result, where)
+                        await self._deliver_text(message, final, ref_msg)
+                        return
+                    self.log.warning("Resumed fan-out produced nothing — "
+                                     "single direct answer")
+                    reply = await try_direct_reply(
+                        self, pending["text"], model=pending["model"])
+                    if reply is not None:
+                        self.append_reply_block(where, reply)
+                        await self._deliver_text(message, reply, ref_msg)
+                    elif is_dm:
+                        await message.channel.send(
+                            self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+                    else:
+                        await message.add_reaction("✅")
+                    return
+                if answer == "yes":
+                    self.log.info("Fan-out confirmed by Ben — running %d parts",
+                                  len(pending["parts"]))
+                    if await self._run_fanout_reply(
+                            message, pending["text"], where,
+                            pending["parts"], sent=ref_msg):
+                        return
+                    self.log.warning("Fan-out parts all failed — single direct answer")
+                else:
+                    self.log.info("Fan-out declined by Ben — single direct answer")
+                reply = await try_direct_reply(self, pending["text"],
+                                               model=pending["model"])
+                if reply is not None:
+                    self.append_reply_block(where, reply)
+                    await self._deliver_text(message, reply, ref_msg)
+                elif is_dm:
+                    try:
+                        await message.channel.send(
+                            self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+                    except discord.DiscordException as exc:
+                        self.log.warning("Could not send DM ack: %s", exc)
+                else:
+                    try:
+                        await message.add_reaction("✅")
+                    except discord.DiscordException as exc:
+                        self.log.warning("Could not add reaction: %s", exc)
+                return
+            del self.pending_fanout[message.channel.id]
+            self.log.info("Pending fan-out dropped — Ben moved on to a new message")
+
+        # Orchestrator: tier-1 classification (Haiku) + tier-2 planning
+        # (strong model) for hard messages. The decided handler runs
+        # first, then the rest in the original order.
+        has_photo = any(
+            (a.content_type or "").startswith("image/")
+            or (a.filename or "").lower().endswith(
+                (".png", ".jpg", ".jpeg", ".gif", ".webp"))
+            for a in message.attachments)
+        context = {"is_reply": await self._is_reply_to_me(message),
+                   "has_voice": False, "has_photo": has_photo,
+                   "command": None}
+        decision = await orchestrate(self, text, context)
+        route = decision["route"]
+        if force_voice and decision["action"] in ("fan_out", "confirm_fan_out"):
+            # /voice means a single spoken answer, not a fan-out.
+            decision = {"action": "answer", "route": route,
+                        "model": decision["model"]}
+        if decision["action"] == "fan_out":
+            msg_id = new_msg_id()
+            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            if await self._run_fanout_reply(message, text, where,
+                                            decision["parts"]):
+                return
+            self.log.warning("Fan-out parts all failed — single direct answer")
+            decision = {"action": "answer", "route": route,
+                        "model": decision["model"]}
+        elif decision["action"] == "confirm_fan_out":
+            msg_id = new_msg_id()
+            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            question = format_fanout_confirmation(
+                self, decision["reason"], decision["parts"],
+                decision.get("confirm_question", ""))
+            self.pending_fanout[message.channel.id] = pending_fanout_entry(text, decision)
+            try:
+                sent = await message.reply(question)
+                self.pending_fanout[message.channel.id]["message"] = sent
+            except discord.DiscordException as exc:
+                self.log.warning("Could not send fan-out question: %s", exc)
+            self.append_reply_block(where, question)
+            return
+        if route == "forward_to_muse":
+            # Triage caught a "tell Muse ..." the regex missed —
+            # relayed here; ack only, no generated reply.
+            msg_id = new_msg_id()
+            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+            self.log.info("Tell-Muse request from Ben (%s) — relayed %s, ack only",
+                          where, msg_id)
+            await self._send_text(message.channel,
+                                  self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            return
+        if route == "voice":
+            # Triage thinks Ben wants a voice reply to this text.
+            force_voice = True
+
         if not force_voice:
-            if self._is_image_request(text):
-                await self._handle_image_generation(message, where, text)
-                return
-
-            if self._is_video_request(text):
-                await self._handle_video_generation(message, where, text)
-                return
-
-            if await self._handle_search(message, where, text):
-                return
-
+            ordered = ["image", "video", "search"]
+            if route in ordered:
+                ordered.remove(route)
+                ordered.insert(0, route)
+            for name in ordered:
+                if name == "image" and self._is_image_request(text):
+                    await self._handle_image_generation(message, where, text)
+                    return
+                if name == "video" and self._is_video_request(text):
+                    await self._handle_video_generation(message, where, text)
+                    return
+                if name == "search" and await self._handle_search(message, where, text):
+                    return
             if await self._handle_server_question(message, where, text):
                 return
 
@@ -989,7 +1300,12 @@ class BridgeBot(discord.Client):
             await self._send_text(message.channel, reply)
             return
 
-        reply = await try_direct_reply(self, inbox_text)
+        # Text replies carry the model tag; voice replies (a /voice
+        # command or a voice note) must not — nothing annotated is
+        # spoken or shown in the /voice output.
+        reply = await try_direct_reply(
+            self, inbox_text, model=decision["model"],
+            annotate=not (force_voice or had_voice))
         if reply is not None:
             self.append_reply_block(where, reply)
             await self._send_text(message.channel, reply)
@@ -1074,6 +1390,11 @@ def run_check(cfg: dict, bot_name: str) -> int:
     print(f"  GEMINI_MODEL: {gemini_model(cfg)}")
     print(f"  OPENCODE_API_KEY: {'set — OpenCode Go is the primary LLM' if opencode_api_key() else 'not set — Gemini is the primary LLM (if its key is set)'}")
     print(f"  OPENCODE_MODEL: {opencode_model(cfg)}")
+    from routing import ARGON_MODEL, CHEAP_MODEL, strong_model
+    print(f"  Model routing: cheap {CHEAP_MODEL}, strong {strong_model()} "
+          f"(OPENCODE_STRONG_MODEL to change the strong tier); Fable "
+          f"falls back to {ARGON_MODEL} via Go when Console credits are "
+          f"absent, then Gemini, then the inbox relay")
     print("  presence intent:  on in code — enable Presence Intent in the portal too")
     print("  members intent:   on in code — enable Server Members Intent in the portal too")
     _status = bcfg.get("status_activity") or {}
