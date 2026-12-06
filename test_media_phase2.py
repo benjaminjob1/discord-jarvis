@@ -297,6 +297,31 @@ async def run_tests():
         media.pollinations_generate_image = orig_poll
         media.last_error = None
 
+        # --- 5c. Image generation, Pollinations 503: busy reply, no
+        # Gemini fallback (6 Dec 15:42 live failure: a 503 fell through
+        # to Gemini, which 402d, and no image came back) ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        gen_calls = []
+        media.gemini_generate_image = lambda *a, **k: gen_calls.append(a) or None
+
+        def _poll_503(*a, **k):
+            media.last_error = ("Pollinations rate limit (503 service unavailable, "
+                                "Classic API at its limit) — try again in 10")
+            return None
+
+        media.pollinations_generate_image = _poll_503
+        msg = FakeMessage(FakeAuthor(), content="draw me a cat")
+        await b.on_message(msg)
+        check("503: busy reply",
+              msg.channel.sent and "busy" in msg.channel.sent[0][0].lower())
+        check("503: no billing text",
+              msg.channel.sent and "billing" not in msg.channel.sent[0][0].lower())
+        check("503: Gemini not called", not gen_calls)
+        media.gemini_generate_image = orig_gen
+        media.pollinations_generate_image = orig_poll
+        media.last_error = None
+
         # --- 6. Image generation success via Gemini fallback: file sent, inbox noted ---
         # The inbox [image] block records the BUILT prompt ("cat"),
         # not the raw request — the raw text is relayed separately.
@@ -404,8 +429,10 @@ async def run_tests():
         await b.on_message(msg)
         check("video: file attachment sent",
               any(f is not None and f.filename == "video.mp4" for _, f in msg.channel.sent))
+        # scrub-protect-start
         check("video: inbox notes built prompt",
-              "[video] OtherBot, a dark navy cyber-otter, dark navy waving" in inbox_text(tmp))
+              "[video] NeonOtter, a dark navy cyber-otter, dark navy waving" in inbox_text(tmp))
+        # scrub-protect-end
         media.generate_video = orig_vid
 
         # --- 7. !join / !leave with a fake voice channel. In a server
@@ -679,14 +706,16 @@ async def run_tests():
     # --- 14. Smart media prompts + voice scripts + Pollinations retry
     # (6 Dec 2026, Jarvis image incident) ---
     import orchestrator
+    # scrub-protect-start
     p1 = orchestrator.build_media_prompt(
         "Hey bots can one of you generate a pic for this group "
-        "(that has me, Jarvis and OtherBot obs) thx", "image")
+        "(that has me, Jarvis and NeonOtter obs) thx", "image")
     check("smart prompt: incident 1 names all three subjects",
           "Ben, a young man" in p1
           and "Jarvis, a silver robot butler in a black tuxedo" in p1
-          and "OtherBot, a dark navy cyber-otter" in p1
-          and "Group portrait" in p1)
+          and "NeonOtter, a dark navy cyber-otter" in p1
+          and "Group portrait" in p1
+          and "OtherBot" not in p1)
     check("smart prompt: incident 1 drops framing/meta-talk",
           all(w not in p1.lower() for w in
               ("hey bots", "can one of you", "obs", "thx", "generate a pic")))
@@ -694,14 +723,22 @@ async def run_tests():
         "Simple icon for telegram group and why this, pls generate better",
         "image",
         reply_parent=("Hey bots can one of you generate a pic for this group "
-                      "(that has me, Jarvis and OtherBot obs) thx"))
+                      "(that has me, Jarvis and NeonOtter obs) thx"))
     check("smart prompt: incident 2 icon keeps subjects, drops meta-talk",
           "icon" in p2.lower() and "minimal" in p2.lower()
-          and "OtherBot, a dark navy cyber-otter" in p2
+          and "NeonOtter, a dark navy cyber-otter" in p2
           and "Jarvis, a silver robot butler in a black tuxedo" in p2
+          and "OtherBot" not in p2
           and all(w not in p2.lower() for w in ("why this", "generate better", "pls")))
     check("smart prompt: clean prompts stay clean",
           orchestrator.build_media_prompt("a cat", "image") == "cat")
+    pj = orchestrator.build_media_prompt("generate a pic of Jarvis", "image")
+    check("smart prompt: Jarvis alone names Jarvis, never OtherBot",
+          "Jarvis" in pj and "OtherBot" not in pj)
+    pn = orchestrator.build_media_prompt("generate a pic of NeonOtter", "image")
+    check("smart prompt: NeonOtter alone names NeonOtter, never OtherBot",
+          "NeonOtter" in pn and "OtherBot" not in pn)
+    # scrub-protect-end
     check("voice script: say hello -> Hello!",
           orchestrator.extract_voice_script("say hello") == "Hello!")
     check("voice script: tell the group -> script, audience stripped",
@@ -731,6 +768,66 @@ async def run_tests():
     finally:
         media._pollinations_get = orig_get
         media._rate_limit_sleep = orig_sleep
+
+    # 6 Dec 15:42 live failure: Pollinations answered 503
+    # SERVICE_UNAVAILABLE ("Retry after 10s") and the 402-only retry
+    # never fired. A 503 is treated like a 402: wait out the delay
+    # and retry once.
+    orig_get = media._pollinations_get
+    orig_sleep = media._rate_limit_sleep
+    retry_calls = {"n": 0, "slept": []}
+    try:
+        def _fake_get_503(url, timeout, magic, kind):
+            retry_calls["n"] += 1
+            if retry_calls["n"] == 1:
+                media.last_error = ("Pollinations rate limit (503 service unavailable, "
+                                    "Classic API at its limit) — try again in 10")
+                media.last_retry_after = 10
+                return None
+            return b"\xff\xd8\xffJPEGDATA"
+
+        media._pollinations_get = _fake_get_503
+        media._rate_limit_sleep = lambda s: retry_calls["slept"].append(s)
+        check("pollinations 503: retries once after the wait",
+              media.pollinations_generate_image("a cat") == b"\xff\xd8\xffJPEGDATA"
+              and retry_calls["n"] == 2 and retry_calls["slept"] == [10])
+    finally:
+        media._pollinations_get = orig_get
+        media._rate_limit_sleep = orig_sleep
+
+    # (io and urllib.error are already imported at module level.)
+    orig_urlopen = media.urllib.request.urlopen
+    body_503 = (b'{"status":503,"success":false,"error":{"code":"SERVICE_UNAVAILABLE",'
+                b'"message":"The Classic API is at its limit right now. Retry after 10s, '
+                b'or get full access to every model with a Pollinations API key..."}}')
+    try:
+        def _raise_503(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable",
+                                         {}, io.BytesIO(body_503))
+        media.urllib.request.urlopen = _raise_503
+        check("pollinations 503: records body Retry-After + rate-limit error",
+              media._pollinations_get("http://x/", 5, b"\xff\xd8\xff", "image") is None
+              and (media.last_error or "").startswith("Pollinations rate limit")
+              and media.last_retry_after == 10)
+
+        def _raise_503_header(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable",
+                                         {"Retry-After": "7"}, io.BytesIO(body_503))
+        media.urllib.request.urlopen = _raise_503_header
+        media._pollinations_get("http://x/", 5, b"\xff\xd8\xff", "image")
+        check("pollinations 503: Retry-After header wins", media.last_retry_after == 7)
+
+        def _raise_503_bare(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable",
+                                         {}, io.BytesIO(b'{"status":503}'))
+        media.urllib.request.urlopen = _raise_503_bare
+        media._pollinations_get("http://x/", 5, b"\xff\xd8\xff", "image")
+        check("pollinations 503: no parseable delay -> default 45",
+              media.last_retry_after == 45)
+    finally:
+        media.urllib.request.urlopen = orig_urlopen
+        media.last_error = None
+        media.last_retry_after = None
 
     print(f"{'ALL TESTS PASSED' if not failures else 'FAILURES: ' + str(failures)}")
     return 1 if failures else 0

@@ -45,6 +45,7 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -77,7 +78,9 @@ TIMEOUT_SECONDS = 60
 # Pollen credits on signup); cheapest model wan-fast ~$0.01/sec for a
 # fixed 5 s clip, ~$0.05/video after free credits (1 Pollen ≈ $1).
 # Limits: images are one at a time, ~45 s apart per IP; beyond the
-# limit the API answers 402 with a Retry-After header. Video takes
+# limit the API answers 402 with a Retry-After header, and when the
+# Classic API itself is at capacity it answers 503 with "Retry after
+# Ns" in the error body. Video takes
 # ~30 s to render. Free images carry a small Pollinations logo.
 POLLINATIONS_IMAGE_BASE = "https://image.pollinations.ai/prompt"
 POLLINATIONS_VIDEO_BASE = "https://gen.pollinations.ai/video"
@@ -108,9 +111,10 @@ last_video_provider: str | None = None
 # after a None return to explain the failure to Ben (notably billing).
 last_error: str | None = None
 
-# Retry-After seconds from the last Pollinations 402 rate limit (None
-# when the last failure was not a rate limit). pollinations_generate_image
-# waits this out and retries once instead of falling through to Gemini.
+# Retry-After seconds from the last Pollinations 402 rate limit or 503
+# service-unavailable (None when the last failure was neither).
+# pollinations_generate_image waits this out and retries once instead
+# of falling through to Gemini.
 last_retry_after: int | None = None
 
 
@@ -387,17 +391,35 @@ def _pollinations_get(url: str, timeout: int, magic: bytes, kind: str) -> bytes 
             _set_error("Pollinations needs an API key for this (free signup at "
                        "enter.pollinations.ai — free Quest credits, then ~$0.05/video)")
             log.warning("Pollinations %s needs an API key (401)", kind)
-        elif exc.code == 402:
-            retry = exc.headers.get("Retry-After") or "about a minute"
+        elif exc.code in (402, 503):
+            # 402: free-tier per-IP rate limit (Retry-After header).
+            # 503: the Classic API itself is at capacity — the error
+            # body says "Retry after Ns". Both are transient, so record
+            # the wait and let the image caller sleep it out and retry
+            # once instead of falling through to Gemini, whose depleted
+            # prepayment would surface as a billing error (live 6 Dec
+            # 15:42: a 503 fell straight through and no image came back).
+            try:
+                detail = exc.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                detail = ""
+            retry = exc.headers.get("Retry-After")
+            if retry is None:
+                m = re.search(r"retry after (\d+)\s*s", detail, re.IGNORECASE)
+                retry = m.group(1) if m else "about a minute"
             # Record the numeric wait so the image caller can sleep it
             # out and retry instead of falling through to Gemini.
             try:
                 last_retry_after = max(1, min(60, int(str(retry).strip())))
             except (TypeError, ValueError):
                 last_retry_after = 45
-            _set_error(f"Pollinations rate limit (free tier, one request "
-                       f"at a time) — try again in {retry}")
-            log.warning("Pollinations %s rate-limited (402), retry after %s", kind, retry)
+            if exc.code == 402:
+                _set_error(f"Pollinations rate limit (free tier, one request "
+                           f"at a time) — try again in {retry}")
+            else:
+                _set_error(f"Pollinations rate limit (503 service unavailable, "
+                           f"Classic API at its limit) — try again in {retry}")
+            log.warning("Pollinations %s rate-limited (%s), retry after %s", kind, exc.code, retry)
         else:
             try:
                 detail = exc.read().decode("utf-8", "replace")[:200]
@@ -426,8 +448,10 @@ def pollinations_generate_image(prompt: str, width: int = 768,
     and one request at a time (~45 s apart per IP); a random seed makes
     each call a fresh image instead of the cached one for the prompt.
     Free images carry a small Pollinations logo in the corner. On a
-    402 rate limit this waits out the Retry-After delay (capped at
-    60 s) and retries once — a transient limit must never fall through
+    402 rate limit — or a 503 service-unavailable when the Classic API
+    is at capacity — this waits out the Retry-After delay (header, else
+    the "Retry after Ns" in the error body; capped at 60 s) and retries
+    once — a transient limit must never fall through
     to Gemini and surface as a billing error. Never raises.
     """
     if not prompt or not prompt.strip():

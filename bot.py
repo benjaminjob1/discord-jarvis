@@ -1239,7 +1239,8 @@ class BridgeBot(discord.Client):
         """Generate one image from `prompt` and send it as a file
         attachment. The outcome is appended to the inbox. Order: the
         free Pollinations tier first — it waits out a 402 rate limit
-        and retries once internally. A rate-limited free tier is a
+        or a 503 service-unavailable and retries once internally. A
+        rate-limited free tier is a
         "busy, try again in a minute" answer — it never falls through
         to Gemini, whose depleted-prepayment 402 used to surface as a
         billing error (6 Dec 2026: Jarvis answered the billing error
