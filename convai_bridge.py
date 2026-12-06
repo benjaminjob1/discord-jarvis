@@ -37,6 +37,21 @@ either — screenshare packets hit the decrypt path, fail, and inflate the
 noisy. The sink below never lets a bad frame kill the reader thread, so
 the worst case is a noisy counter, not a dead session.
 
+Playback, 6 Dec 2026 (13:36 UTC retest): the SDK delivered the full
+greeting, the source drained, is_playing was True — and Ben heard
+nothing. Cause: discord.py 2.7.1 never calls dave_session
+.prepare_transition() / execute_transition(), so the session never
+becomes ready, can_encrypt stays False, and _get_voice_packet sends
+PLAIN Opus into an E2EE call, which receiving DAVE clients drop
+(whitepaper Protocol Frame Check; passthrough is never enabled on a
+fresh E2EE join). The fix lives here, not in discord.py: the bridge
+hooks the voice websocket's DAVE handlers (install_dave_transition_hook)
+and drives the transitions at the points the davey reference flow does,
+plus a catch-up for a handshake that finished before the hook was
+installed. Sent-RTP counters (VoiceSendStats) and a DAVE ready check
+run at session start, in the watchdog, and in the stop() summary, so a
+silent greeting can never again look like a working session.
+
 Costs (spec §1.4 — secondary sources, dashboard is the source of truth):
 Starter includes 75 conversational minutes/month; overage $0.08/min +
 LLM (~$0.083/min total with Gemini Flash). Guardrails (spec §5), all
@@ -69,6 +84,7 @@ import json
 import logging
 import math
 import shutil
+import struct
 import threading
 import time
 from datetime import datetime, timezone
@@ -413,6 +429,395 @@ class DiscordAudioInterface(AsyncAudioInterface):
                     log.warning("SDK input callback failed: %s", exc)
 
 
+                try:
+                    await self._input_callback(chunk)
+                except Exception as exc:  # noqa: BLE001 - WS may be down
+                    log.warning("SDK input callback failed: %s", exc)
+
+
+# ---------------------------------------------------------------- DAVE + sent-RTP stats
+
+# 6 Dec 2026, playback failure (13:36 UTC retest): the SDK delivered the
+# full greeting, the source drained, is_playing was True — and Ben heard
+# nothing. Root cause, proven by local experiments (see /tmp/exp_a/b/c):
+# discord.py 2.7.1 never calls dave_session.prepare_transition() or
+# execute_transition() anywhere, so the DAVE session never becomes ready,
+# VoiceConnectionState.can_encrypt stays False, and _get_voice_packet
+# sends PLAIN Opus into an E2EE call. A receiving DAVE client drops plain
+# frames (whitepaper: Protocol Frame Check — no 0xFAFA marker, no
+# supplemental data — and passthrough is never enabled on a fresh E2EE
+# join), so the audio never reaches the listener's Opus decoder. The
+# helpers below do two things: (1) drive the session to ready by calling
+# the transition methods discord.py omits, at exactly the points the
+# davey reference flow calls them; (2) count the RTP packets that
+# actually leave, so the next live test can tell a send failure from a
+# receive failure instead of guessing from is_playing.
+
+class VoiceSendStats:
+    """Counts RTP packets the voice client actually hands to the socket.
+
+    Two levels: player-level (send_audio_packet calls — what discord.py's
+    AudioPlayer produced) and socket-level (send_packet calls that did
+    not raise — what really left). A gap between them is the OSError
+    silent-drop in VoiceClient.send_audio_packet. Cheap: counters +
+    first/last timestamps only, no per-packet logging."""
+
+    def __init__(self) -> None:
+        self.player_packets = 0
+        self.player_bytes = 0
+        self.socket_packets = 0
+        self.socket_bytes = 0
+        self.socket_errors = 0
+        self.first_send_at: float | None = None
+        self.last_send_at: float | None = None
+        self._last_logged_packets = 0
+        self._last_logged_at: float | None = None
+
+    def summary(self) -> str:
+        span = ""
+        if self.first_send_at is not None and self.last_send_at is not None:
+            span = f", span={self.last_send_at - self.first_send_at:.1f}s"
+        return (f"player={self.player_packets}pk/{self.player_bytes}B "
+                f"socket={self.socket_packets}pk/{self.socket_bytes}B "
+                f"socket_drops={self.socket_errors}{span}")
+
+    def maybe_log_due(self, now: float | None = None) -> bool:
+        """True when a periodic send-stats log is worth emitting: packets
+        have moved since the last one and >= 60 s have passed (the first
+        one fires as soon as packets exist). Records the log point."""
+        if self.socket_packets == self._last_logged_packets:
+            return False
+        now = time.monotonic() if now is None else now
+        if (self._last_logged_at is not None
+                and now - self._last_logged_at < 60.0):
+            return False
+        self._last_logged_packets = self.socket_packets
+        self._last_logged_at = now
+        return True
+
+
+def attach_send_stats(vc):
+    """Wrap vc.send_audio_packet + vc._connection.send_packet with
+    counters (see VoiceSendStats). Idempotent; returns the stats object,
+    or None when the vc has no send path (test fakes). Never raises."""
+    try:
+        existing = getattr(vc, "_convai_send_stats", None)
+        if existing is not None:
+            return existing
+        stats = VoiceSendStats()
+        orig_send = vc.send_audio_packet  # raises on fakes: caught below
+
+        def send_audio_packet(data, *, encode=True):
+            stats.player_packets += 1
+            stats.player_bytes += len(data)
+            return orig_send(data, encode=encode)
+
+        vc.send_audio_packet = send_audio_packet
+        conn = getattr(vc, "_connection", None)
+        if conn is not None and hasattr(conn, "send_packet"):
+            orig_socket = conn.send_packet
+
+            def send_packet(packet):
+                now = time.monotonic()
+                if stats.first_send_at is None:
+                    stats.first_send_at = now
+                stats.last_send_at = now
+                try:
+                    orig_socket(packet)
+                except OSError:
+                    stats.socket_errors += 1
+                    raise
+                stats.socket_packets += 1
+                stats.socket_bytes += len(packet)
+
+            conn.send_packet = send_packet
+        vc._convai_send_stats = stats
+        return stats
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break voice
+        log.debug("ConvAI send-stats attach failed: %s", exc)
+        return None
+
+
+def _dave_session_of(vc):
+    conn = getattr(vc, "_connection", None)
+    return getattr(conn, "dave_session", None) if conn is not None else None
+
+
+def _dave_status_is_active(session) -> bool:
+    """True when the davey session reports an ACTIVE (established-group)
+    status. davey.SessionStatus has no .value; str() is stable in the
+    pinned davey 0.2.0 ("SessionStatus.active")."""
+    status = getattr(session, "status", None)
+    if status is None:
+        return False
+    if str(status) in ("SessionStatus.active", "active"):
+        return True
+    return getattr(status, "name", None) == "active"
+
+
+def _dave_established(session) -> bool:
+    """True when the MLS group is past epoch 0 (a welcome/commit merged).
+    Only then does the session have key ratchets to prepare with."""
+    if session is None:
+        return False
+    epoch = getattr(session, "epoch", None)
+    return epoch not in (None, 0) and _dave_status_is_active(session)
+
+
+def dave_state_summary(vc) -> dict:
+    """Snapshot of the voice client's DAVE/E2EE state for logs and the
+    stop() verdict. Never raises; missing pieces report as None/False."""
+    conn = getattr(vc, "_connection", None)
+    session = getattr(conn, "dave_session", None) if conn is not None else None
+    return {
+        "protocol_version": (getattr(conn, "dave_protocol_version", None)
+                             if conn is not None else None),
+        "session": session is not None,
+        "ready": bool(getattr(session, "ready", False)),
+        "can_encrypt": bool(getattr(conn, "can_encrypt", False))
+                       if conn is not None else False,
+        "status": str(getattr(session, "status", None)),
+        "epoch": getattr(session, "epoch", None),
+        "privacy_code": bool(getattr(session, "voice_privacy_code", None)),
+    }
+
+
+def dave_ready_check(vc) -> tuple[bool, str]:
+    """(ready, detail): can this voice client actually send DAVE-encrypted
+    audio? "Ready" means the session is ready AND can_encrypt is True —
+    anything else and outbound Opus goes out WITHOUT E2EE encryption,
+    which E2EE receivers drop (the 13:36 silent-greeting failure)."""
+    summary = dave_state_summary(vc)
+    detail = (f"protocol v{summary['protocol_version']}, "
+              f"status={summary['status']}, epoch={summary['epoch']}, "
+              f"ready={summary['ready']}, "
+              f"can_encrypt={summary['can_encrypt']}")
+    if not summary["session"]:
+        return False, detail + " (no DAVE session — transport-only call?)"
+    if not summary["protocol_version"]:
+        return False, detail + " (downgraded to transport-only, protocol 0)"
+    if summary["ready"] and summary["can_encrypt"]:
+        return True, detail
+    if summary["ready"]:
+        return False, detail + " (ready but no encrypt key — no ratchet?)"
+    return False, detail + " — outbound Opus is sent WITHOUT DAVE encryption"
+
+
+class DaveHookState:
+    """Counters for the DAVE transition hook (see
+    install_dave_transition_hook)."""
+
+    def __init__(self) -> None:
+        self.installed = False
+        self.prepares = 0
+        self.prepares_ok = 0
+        self.executes = 0
+        self.executes_ok = 0
+        self.catchups = 0
+        self.last_prepared_epoch = None
+        self.last_error: str | None = None
+
+    def summary(self) -> str:
+        return (f"prepares={self.prepares_ok}/{self.prepares} "
+                f"executes={self.executes_ok}/{self.executes} "
+                f"catchups={self.catchups}"
+                + (f" last_error={self.last_error}"
+                   if self.last_error else ""))
+
+
+def _dave_prepare(vc, transition_id: int, protocol_version: int,
+                  hook: DaveHookState | None = None) -> bool:
+    """Call dave_session.prepare_transition — the call discord.py omits.
+    Safe to call for any transition id: id 0 executes immediately in
+    davey, any other id is stored pending until execute_transition.
+    Returns True when the session accepted the prepare."""
+    session = _dave_session_of(vc)
+    if session is None:
+        return False
+    if hook is not None:
+        hook.prepares += 1
+    try:
+        session.prepare_transition(transition_id, protocol_version)
+    except Exception as exc:  # noqa: BLE001 - a failed prepare must not kill voice
+        if hook is not None:
+            hook.last_error = f"prepare({transition_id}): {exc}"
+        log.warning("ConvAI DAVE prepare_transition(%s, %s) failed: %s",
+                    transition_id, protocol_version, exc)
+        return False
+    if hook is not None:
+        hook.prepares_ok += 1
+        hook.last_prepared_epoch = getattr(session, "epoch", None)
+    log.info("ConvAI DAVE transition prepared id=%s v=%s (ready=%s, "
+             "can_encrypt=%s)", transition_id, protocol_version,
+             getattr(session, "ready", None),
+             dave_state_summary(vc)["can_encrypt"])
+    return True
+
+
+def _dave_execute(vc, transition_id: int,
+                  hook: DaveHookState | None = None) -> bool:
+    """Call dave_session.execute_transition — the call discord.py omits.
+    Returns True only when a prepared transition was actually executed
+    (False is normal for id 0, which prepare already executed)."""
+    session = _dave_session_of(vc)
+    if session is None:
+        return False
+    if hook is not None:
+        hook.executes += 1
+    try:
+        done = session.execute_transition(transition_id)
+    except Exception as exc:  # noqa: BLE001 - never break the gateway loop
+        if hook is not None:
+            hook.last_error = f"execute({transition_id}): {exc}"
+        log.warning("ConvAI DAVE execute_transition(%s) failed: %s",
+                    transition_id, exc)
+        return False
+    if done:
+        if hook is not None:
+            hook.executes_ok += 1
+        log.info("ConvAI DAVE transition executed id=%s (ready=%s, "
+                 "can_encrypt=%s)", transition_id,
+                 getattr(session, "ready", None),
+                 dave_state_summary(vc)["can_encrypt"])
+    else:
+        log.debug("ConvAI DAVE execute_transition(%s): nothing prepared "
+                  "(already applied by prepare?)", transition_id)
+    return bool(done)
+
+
+def dave_catchup(vc, hook: DaveHookState | None = None) -> bool:
+    """Safety net for a missed prepare: if the MLS group is established
+    but the session is not ready for the current epoch (e.g. the
+    handshake finished before the hook was installed, or a prepare was
+    missed), drive it to ready with the (re)initialisation transition
+    id 0. prepare(0, v) installs the CURRENT epoch's key ratchet, so it
+    is correct for the initial join and for a missed mid-session
+    transition alike; on a merely-pending group it is a no-op for ready
+    (verified: still False, no exception). Returns True when the session
+    is ready for the current epoch afterwards."""
+    try:
+        conn = getattr(vc, "_connection", None)
+        if conn is None:
+            return False
+        version = getattr(conn, "dave_protocol_version", 0) or 0
+        if version == 0:
+            return False
+        session = getattr(conn, "dave_session", None)
+        if session is None or not _dave_established(session):
+            return False
+        last_epoch = (getattr(hook, "last_prepared_epoch", None)
+                      if hook is not None else None)
+        if (getattr(session, "ready", False)
+                and getattr(session, "epoch", None) == last_epoch):
+            return True
+        if hook is not None:
+            hook.catchups += 1
+        log.info("ConvAI DAVE catch-up: group established (epoch %s) but "
+                 "session not ready for it — preparing transition 0",
+                 getattr(session, "epoch", None))
+        return _dave_prepare(vc, 0, version, hook)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break voice
+        log.debug("ConvAI DAVE catch-up failed: %s", exc)
+        return False
+
+
+def install_dave_transition_hook(vc):
+    """Wrap the voice websocket's DAVE handlers so the davey session is
+    driven through its transitions — the calls discord.py 2.7.1 omits
+    (verified: gateway.py calls process_proposals/process_commit/
+    process_welcome but never dave_session.prepare_transition or
+    execute_transition, so the session can never become ready).
+
+    The wrappers do exactly what the davey reference flow does, at the
+    same points, with the gateway's own transition ids:
+      * after a processed MLS commit/welcome (binary op 29/30) that
+        lands a new epoch -> prepare_transition(transition_id, version)
+      * on DAVE_PREPARE_TRANSITION (op 21) -> prepare_transition(id, v)
+      * on DAVE_EXECUTE_TRANSITION (op 22) -> execute_transition(id)
+    The original handlers run first and their behaviour (including
+    exceptions) is preserved exactly; the davey calls are best-effort
+    and never raise out of the wrapper. Idempotent; returns the
+    DaveHookState, or None when the vc has no websocket (test fakes).
+    Re-install after a voice reconnect: the ws object may be replaced.
+    """
+    try:
+        conn = getattr(vc, "_connection", None)
+        ws = getattr(conn, "ws", None) if conn is not None else None
+        if ws is None or not hasattr(ws, "received_message") \
+                or not hasattr(ws, "received_binary_message"):
+            return None
+        existing = getattr(ws, "_convai_dave_hook", None)
+        if existing is not None:
+            return existing
+        orig_msg = ws.received_message
+        orig_bin = ws.received_binary_message
+        hook = DaveHookState()
+        try:
+            from discord.gateway import DiscordVoiceWebSocket as _WS
+            op_prepare = _WS.DAVE_PREPARE_TRANSITION
+            op_execute = _WS.DAVE_EXECUTE_TRANSITION
+            op_commit = _WS.MLS_ANNOUNCE_COMMIT_TRANSITION
+            op_welcome = _WS.MLS_WELCOME
+        except Exception:  # noqa: BLE001 - pinned 2.7.1 numbers as fallback
+            op_prepare, op_execute, op_commit, op_welcome = 21, 22, 29, 30
+
+        async def received_message(msg):
+            await orig_msg(msg)
+            try:
+                if not isinstance(msg, dict):
+                    return
+                op = msg.get("op")
+                data = msg.get("d") or {}
+                if op == op_prepare:
+                    _dave_prepare(vc, int(data.get("transition_id", 0)),
+                                  int(data.get("protocol_version", 0)), hook)
+                elif op == op_execute:
+                    _dave_execute(vc, int(data.get("transition_id", 0)), hook)
+            except Exception as exc:  # noqa: BLE001 - never break the gateway loop
+                log.warning("ConvAI DAVE hook (op %s) failed: %s", op, exc)
+
+        async def received_binary_message(msg):
+            session = _dave_session_of(vc)
+            before_epoch = getattr(session, "epoch", None)
+            before_status = str(getattr(session, "status", ""))
+            await orig_bin(msg)
+            try:
+                if len(msg) < 5:
+                    return
+                op = msg[2]
+                if op not in (op_commit, op_welcome):
+                    return
+                tid = struct.unpack_from(">H", msg, 3)[0]
+                session = _dave_session_of(vc)
+                if session is None:
+                    return
+                # Only drive the transition if the commit/welcome
+                # actually landed (established group, epoch/status
+                # moved). The original handler recovers from a bad
+                # commit by reiniting, which leaves epoch 0 / pending
+                # — skip then, the next good commit will drive it.
+                if not _dave_established(session):
+                    return
+                if (getattr(session, "epoch", None) == before_epoch
+                        and str(getattr(session, "status", "")) == before_status):
+                    return
+                version = getattr(session, "protocol_version", None)
+                if not version:
+                    version = getattr(conn, "dave_protocol_version", 0) or 0
+                _dave_prepare(vc, tid, int(version), hook)
+            except Exception as exc:  # noqa: BLE001 - never break the gateway loop
+                log.warning("ConvAI DAVE hook (binary op) failed: %s", exc)
+
+        ws.received_message = received_message
+        ws.received_binary_message = received_binary_message
+        ws._convai_dave_hook = hook
+        hook.installed = True
+        return hook
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break voice
+        log.debug("ConvAI DAVE hook install failed: %s", exc)
+        return None
+
+
 def make_bridge_sink(session) -> object:
     """voice-recv sink that feeds the bridge. Ben-only: every other
     speaker (including the other bot and this bot itself) is dropped
@@ -533,6 +938,9 @@ class ConvaiSession:
         self._watchdog_task: asyncio.Task | None = None
         self._warned_55 = False
         self._no_frames_warned = False
+        self._dave_not_ready_warned = False
+        self.send_stats: VoiceSendStats | None = None
+        self.dave_hook: DaveHookState | None = None
         self._ben_gone_since: float | None = None
         self._reconnect_tried = False
         self._ended = False
@@ -617,6 +1025,9 @@ class ConvaiSession:
                 await self.conversation.start_session()
                 # Reconnect swaps the interface (and its source) — restart
                 # playback with the new live source or the agent is silent.
+                # The voice websocket may also have been replaced: refresh
+                # the DAVE hook + send-stats with it.
+                self._refresh_dave_hook()
                 if not self._ensure_playing():
                     log.warning("ConvAI playback did NOT restart after "
                                 "reconnect — Ben will hear nothing in %s",
@@ -650,6 +1061,28 @@ class ConvaiSession:
             callback_disconnect=self._on_disconnect,
         )
 
+    def _refresh_dave_hook(self) -> None:
+        """(Re)install the DAVE transition hook + send-stats on the live
+        voice client, and run the catch-up. Idempotent; fails soft (the
+        vc may be a test fake with no websocket or send path). Called
+        after connect, after a reconnect, and by the watchdog (the ws
+        object can be replaced on a voice reconnect)."""
+        if self.vc is None:
+            return
+        try:
+            hook = install_dave_transition_hook(self.vc)
+            if hook is not None:
+                self.dave_hook = hook
+            dave_catchup(self.vc, self.dave_hook)
+        except Exception as exc:  # noqa: BLE001 - diagnostics never kill voice
+            log.debug("ConvAI DAVE hook refresh failed: %s", exc)
+        try:
+            stats = attach_send_stats(self.vc)
+            if stats is not None:
+                self.send_stats = stats
+        except Exception as exc:  # noqa: BLE001
+            log.debug("ConvAI send-stats attach failed: %s", exc)
+
     def _ensure_playing(self) -> bool:
         """Start Discord playback of the interface's live source.
 
@@ -667,6 +1100,14 @@ class ConvaiSession:
         iface = self.interface
         if vc is None or iface is None:
             return False
+        # Count the RTP that actually leaves (cheap, idempotent) — the
+        # player may be "playing" while nothing reaches the socket.
+        try:
+            stats = attach_send_stats(vc)
+            if stats is not None:
+                self.send_stats = stats
+        except Exception as exc:  # noqa: BLE001
+            log.debug("ConvAI send-stats attach failed: %s", exc)
         source = iface.source
         try:
             playing = vc.is_playing()
@@ -731,6 +1172,17 @@ class ConvaiSession:
                     "permission to connect and speak there.")
         self.bot._voice_client = self.vc
         self.bot.voice_client = self.vc
+        # DAVE (6 Dec 2026, 13:36 failure): discord.py never drives the
+        # davey session to ready, so outbound Opus goes out unencrypted
+        # and E2EE receivers drop it. Install the transition hook now
+        # (catch-up covers a handshake that already finished) and check
+        # the state loudly instead of trusting is_playing.
+        self._refresh_dave_hook()
+        ready, detail = dave_ready_check(self.vc)
+        if not ready:
+            log.warning("ConvAI DAVE not ready at session start: %s", detail)
+        else:
+            log.info("ConvAI DAVE ready at session start: %s", detail)
         try:
             self.conversation = self._create_conversation()
             sink = make_bridge_sink(self)
@@ -809,19 +1261,36 @@ class ConvaiSession:
                               else f"{time.monotonic() - iface.last_frame_at:.1f}s")
             duration = (0.0 if self.start_time is None
                         else time.monotonic() - self.start_time)
+            # Send + DAVE verdict (6 Dec 2026, 13:36 failure): output
+            # calls>0 with is_playing=True still meant Ben heard nothing,
+            # because the DAVE session was never ready and the packets
+            # went out as plain Opus. These two fields are the verdict
+            # now: socket packets prove audio left this process, and
+            # can_encrypt=False proves it left UNENCRYPTED (dropped by
+            # E2EE receivers). Read them before the DAVE verdict, not
+            # instead of it.
+            send_summary = (self.send_stats.summary()
+                            if self.send_stats is not None else "n/a")
+            _ready, dave_detail = (dave_ready_check(self.vc)
+                                   if self.vc is not None
+                                   else (False, "no voice client"))
+            hook_summary = (self.dave_hook.summary()
+                            if self.dave_hook is not None else "n/a")
             log.info(
                 "ConvAI session audio summary: duration=%.0fs, output "
                 "calls=%d, bytes in=%d/out=%d, errors=%d, interrupts=%d, "
                 "source buffered at stop=%.0f ms, input "
                 "frames_received=%d, dropped_not_running=%d, "
                 "last_frame_age=%s, user_transcript=%s, "
-                "agent_responses=%d",
+                "agent_responses=%d, sent %s, dave [%s], "
+                "dave_hook %s",
                 duration, iface.output_calls, iface.output_bytes_in,
                 iface.output_bytes_out, iface.output_errors,
                 iface.interrupt_calls, iface.source.buffered_ms(),
                 iface.frames_received, iface.frames_dropped_not_running,
                 last_frame_age, self._user_transcript_seen,
-                self._agent_response_count)
+                self._agent_response_count, send_summary, dave_detail,
+                hook_summary)
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             try:
@@ -923,6 +1392,27 @@ class ConvaiSession:
                         "No audio frames received after 60 s in %s — "
                         "possible DAVE deafness (see spec §2); the live "
                         "voice test is the gate", self.where)
+                # DAVE health: the transition hook should have driven
+                # the session ready shortly after join. Still not ready
+                # after a minute is the 13:36 silent-greeting failure —
+                # say so loudly (once) instead of trusting is_playing.
+                # The ws object can be replaced on a voice reconnect, so
+                # refresh the hook here too (idempotent).
+                self._refresh_dave_hook()
+                ready, detail = dave_ready_check(self.vc)
+                if not ready and age > 60 and not self._dave_not_ready_warned:
+                    self._dave_not_ready_warned = True
+                    log.warning(
+                        "ConvAI DAVE still not ready after 60 s in %s: "
+                        "%s — Ben will hear nothing (plain Opus is "
+                        "dropped by E2EE receivers)", self.where, detail)
+                # Periodic send-stats line: only when packets moved and
+                # >= 60 s since the last one (cheap counters, no
+                # per-packet logging).
+                if (self.send_stats is not None
+                        and self.send_stats.maybe_log_due()):
+                    log.info("ConvAI send stats in %s: %s",
+                             self.where, self.send_stats.summary())
             except asyncio.CancelledError:
                 return
             except Exception as exc:  # noqa: BLE001 - watchdog must never die

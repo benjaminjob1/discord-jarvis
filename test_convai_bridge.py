@@ -8,6 +8,7 @@ Run: .venv/bin/python test_convai_bridge.py
 import asyncio
 import json
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -16,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import discord
+import discord.opus as _discord_opus
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -692,6 +695,547 @@ class TestAvailability(unittest.TestCase):
                 sys.modules["elevenlabs"] = saved
         self.assertFalse(ok)
         self.assertIn("SDK not installed", reason)
+
+
+# ---------------------------------------------------------------- DAVE + sent-RTP stats
+
+class FakeDaveSession:
+    """Stand-in for davey.DaveSession: records prepare/execute calls and
+    flips ready the way the real session does on prepare (once a group
+    is established)."""
+
+    def __init__(self, ready=False, epoch=0,
+                 status="SessionStatus.pending", protocol_version=1):
+        self.ready = ready
+        self.epoch = epoch
+        self.status = status
+        self.protocol_version = protocol_version
+        self.voice_privacy_code = "12345-67890" if ready else None
+        self.prepares = []
+        self.executes = []
+        self.fail_prepare = False
+
+    def prepare_transition(self, transition_id, protocol_version):
+        self.prepares.append((transition_id, protocol_version))
+        if self.fail_prepare:
+            raise ValueError("fake prepare failure")
+        if self.epoch not in (None, 0):
+            self.ready = True
+            self.voice_privacy_code = "12345-67890"
+
+    def execute_transition(self, transition_id):
+        self.executes.append(transition_id)
+        return bool(self.prepares)
+
+
+class FakeDaveConn:
+    """Stand-in for VoiceConnectionState's DAVE bits + socket."""
+
+    def __init__(self, session, protocol_version=1, ws=None):
+        self.dave_session = session
+        self.dave_protocol_version = protocol_version
+        self.ws = ws
+        self.sent = []
+        self.fail_on = set()
+        self._send_calls = 0
+
+    @property
+    def can_encrypt(self):
+        return (self.dave_protocol_version != 0
+                and self.dave_session is not None
+                and self.dave_session.ready)
+
+    def send_packet(self, packet):
+        self._send_calls += 1
+        if self._send_calls in self.fail_on:
+            raise OSError("simulated socket failure")
+        self.sent.append(packet)
+
+
+class FakeVCWithSend:
+    """Minimal voice client with discord.py's send shape (send_audio_packet
+    swallows the socket OSError exactly like VoiceClient does)."""
+
+    def __init__(self, conn):
+        self._connection = conn
+
+    def send_audio_packet(self, data, *, encode=True):
+        try:
+            self._connection.send_packet(data)
+        except OSError:
+            pass
+
+
+class FakeWS:
+    """Stand-in for DiscordVoiceWebSocket: the 'original' handlers model
+    discord.py 2.7.1 (welcome/commit land the group; prepare/execute
+    only do bookkeeping — the gap the hook closes)."""
+
+    def __init__(self, session, on_binary=None, on_message=None):
+        self._session = session
+        self._on_binary = on_binary
+        self._on_message = on_message
+        self.calls = []
+
+    async def received_message(self, msg):
+        self.calls.append(("msg", msg))
+        if self._on_message is not None:
+            await self._on_message(msg)
+
+    async def received_binary_message(self, msg):
+        self.calls.append(("bin", msg))
+        if self._on_binary is not None:
+            await self._on_binary(msg)
+
+
+def welcome_binary(transition_id=2):
+    """MLS_WELCOME (op 30): seq + op + transition id + payload."""
+    return struct.pack(">H", 1) + bytes([30]) + struct.pack(">H", transition_id) + b"\x00" * 10
+
+
+def commit_binary(transition_id=3):
+    """MLS_ANNOUNCE_COMMIT_TRANSITION (op 29)."""
+    return struct.pack(">H", 1) + bytes([29]) + struct.pack(">H", transition_id) + b"\x00" * 10
+
+
+class TestVoiceSendStats(unittest.TestCase):
+    def test_counts_player_vs_socket_and_drops(self):
+        session = FakeDaveSession()
+        conn = FakeDaveConn(session)
+        conn.fail_on = {3}
+        vc = FakeVCWithSend(conn)
+        stats = cb.attach_send_stats(vc)
+        self.assertIsNotNone(stats)
+        for i in range(5):
+            vc.send_audio_packet(b"\x11" * 100)
+        self.assertEqual(stats.player_packets, 5)
+        self.assertEqual(stats.player_bytes, 500)
+        self.assertEqual(stats.socket_packets, 4)  # one OSError drop
+        self.assertEqual(stats.socket_bytes, 400)
+        self.assertEqual(stats.socket_errors, 1)
+        self.assertIsNotNone(stats.first_send_at)
+        self.assertIsNotNone(stats.last_send_at)
+        self.assertIn("socket=4pk/400B", stats.summary())
+        self.assertIn("socket_drops=1", stats.summary())
+
+    def test_attach_is_idempotent(self):
+        vc = FakeVCWithSend(FakeDaveConn(FakeDaveSession()))
+        first = cb.attach_send_stats(vc)
+        second = cb.attach_send_stats(vc)
+        self.assertIs(first, second)
+        vc.send_audio_packet(b"\x11" * 10)
+        self.assertEqual(first.player_packets, 1)  # counted once, not twice
+
+    def test_attach_fails_soft_without_send_path(self):
+        # The session-test fakes have no send_audio_packet: attach must
+        # return None, not raise.
+        self.assertIsNone(cb.attach_send_stats(FakeVoiceRecvClient(FakeVoiceChannel([]))))
+
+    def test_maybe_log_due(self):
+        stats = cb.VoiceSendStats()
+        self.assertFalse(stats.maybe_log_due(now=100.0))  # no packets yet
+        stats.socket_packets = 5
+        self.assertTrue(stats.maybe_log_due(now=100.0))   # first log fires
+        self.assertFalse(stats.maybe_log_due(now=110.0))  # nothing moved
+        stats.socket_packets = 6
+        self.assertFalse(stats.maybe_log_due(now=150.0))  # < 60 s since last
+        self.assertTrue(stats.maybe_log_due(now=170.0))   # >= 60 s, moved
+
+
+class TestDaveState(unittest.TestCase):
+    def _vc(self, session, version=1):
+        vc = FakeVCWithSend(FakeDaveConn(session, protocol_version=version))
+        return vc
+
+    def test_summary_not_ready(self):
+        vc = self._vc(FakeDaveSession(ready=False, epoch=0))
+        summary = cb.dave_state_summary(vc)
+        self.assertEqual(summary, {
+            "protocol_version": 1, "session": True, "ready": False,
+            "can_encrypt": False, "status": "SessionStatus.pending",
+            "epoch": 0, "privacy_code": False,
+        })
+
+    def test_summary_ready(self):
+        vc = self._vc(FakeDaveSession(ready=True, epoch=1,
+                                      status="SessionStatus.active"))
+        summary = cb.dave_state_summary(vc)
+        self.assertTrue(summary["ready"])
+        self.assertTrue(summary["can_encrypt"])
+        self.assertTrue(summary["privacy_code"])
+
+    def test_summary_no_session(self):
+        vc = self._vc(None)
+        summary = cb.dave_state_summary(vc)
+        self.assertFalse(summary["session"])
+        self.assertFalse(summary["ready"])
+        self.assertFalse(summary["can_encrypt"])
+
+    def test_ready_check_names_plain_opus(self):
+        vc = self._vc(FakeDaveSession(ready=False, epoch=1,
+                                      status="SessionStatus.active"))
+        ready, detail = cb.dave_ready_check(vc)
+        self.assertFalse(ready)
+        self.assertIn("ready=False", detail)
+        self.assertIn("can_encrypt=False", detail)
+        self.assertIn("WITHOUT DAVE encryption", detail)
+
+    def test_ready_check_ok_when_ready(self):
+        vc = self._vc(FakeDaveSession(ready=True, epoch=1,
+                                      status="SessionStatus.active"))
+        ready, detail = cb.dave_ready_check(vc)
+        self.assertTrue(ready)
+        self.assertIn("ready=True", detail)
+        self.assertIn("can_encrypt=True", detail)
+
+    def test_ready_check_protocol_zero_is_downgrade(self):
+        vc = self._vc(FakeDaveSession(), version=0)
+        ready, detail = cb.dave_ready_check(vc)
+        self.assertFalse(ready)
+        self.assertIn("protocol 0", detail)
+
+
+class TestDaveTransitionHook(unittest.IsolatedAsyncioTestCase):
+    def _install(self, session, on_binary=None, on_message=None):
+        conn = FakeDaveConn(session)
+        ws = FakeWS(session, on_binary=on_binary, on_message=on_message)
+        conn.ws = ws
+        vc = FakeVCWithSend(conn)
+        hook = cb.install_dave_transition_hook(vc)
+        self.assertIsNotNone(hook)
+        return vc, ws, hook
+
+    async def test_prepare_called_after_welcome(self):
+        session = FakeDaveSession(epoch=0, status="SessionStatus.pending")
+
+        async def land_welcome(msg):
+            session.epoch = 1
+            session.status = "SessionStatus.active"
+
+        vc, ws, hook = self._install(session, on_binary=land_welcome)
+        await ws.received_binary_message(welcome_binary(transition_id=2))
+        self.assertEqual(session.prepares, [(2, 1)])
+        self.assertEqual(hook.prepares_ok, 1)
+        self.assertTrue(session.ready)
+        self.assertEqual(hook.last_prepared_epoch, 1)
+
+    async def test_prepare_called_after_commit(self):
+        session = FakeDaveSession(epoch=1, status="SessionStatus.active")
+
+        async def land_commit(msg):
+            session.epoch = 2
+
+        vc, ws, hook = self._install(session, on_binary=land_commit)
+        await ws.received_binary_message(commit_binary(transition_id=3))
+        self.assertEqual(session.prepares, [(3, 1)])
+
+    async def test_no_prepare_when_welcome_fails_to_land(self):
+        # Original handler raises (bad commit -> reinit path): the hook
+        # must propagate the error and NOT call prepare.
+        session = FakeDaveSession(epoch=0, status="SessionStatus.pending")
+
+        async def failing(msg):
+            raise RuntimeError("fake gateway failure")
+
+        vc, ws, hook = self._install(session, on_binary=failing)
+        with self.assertRaises(RuntimeError):
+            await ws.received_binary_message(welcome_binary(2))
+        self.assertEqual(session.prepares, [])
+
+    async def test_no_prepare_when_group_still_pending(self):
+        session = FakeDaveSession(epoch=0, status="SessionStatus.pending")
+
+        async def noop(msg):
+            pass  # original runs but lands nothing
+
+        vc, ws, hook = self._install(session, on_binary=noop)
+        await ws.received_binary_message(welcome_binary(2))
+        self.assertEqual(session.prepares, [])
+
+    async def test_execute_called_on_execute_transition(self):
+        session = FakeDaveSession(epoch=1, status="SessionStatus.active")
+        session.prepares.append((5, 1))  # prepared earlier
+        vc, ws, hook = self._install(session)
+        await ws.received_message({"op": 22, "d": {"transition_id": 5}})
+        self.assertEqual(session.executes, [5])
+        self.assertEqual(hook.executes_ok, 1)
+
+    async def test_prepare_called_on_prepare_transition_message(self):
+        session = FakeDaveSession(epoch=1, status="SessionStatus.active")
+        vc, ws, hook = self._install(session)
+        await ws.received_message(
+            {"op": 21, "d": {"transition_id": 3, "protocol_version": 1}})
+        self.assertEqual(session.prepares, [(3, 1)])
+
+    async def test_prepare_failure_never_breaks_gateway_loop(self):
+        session = FakeDaveSession(epoch=1, status="SessionStatus.active")
+        session.fail_prepare = True
+        vc, ws, hook = self._install(session)
+        with self.assertLogs("convai", level="WARNING") as logs:
+            await ws.received_message(
+                {"op": 21, "d": {"transition_id": 3, "protocol_version": 1}})
+        self.assertEqual(hook.prepares_ok, 0)
+        self.assertIsNotNone(hook.last_error)
+        self.assertTrue(any("prepare_transition" in line
+                            for line in logs.output))
+
+    async def test_hook_is_idempotent(self):
+        session = FakeDaveSession(epoch=0, status="SessionStatus.pending")
+
+        async def land_welcome(msg):
+            session.epoch = 1
+            session.status = "SessionStatus.active"
+
+        vc, ws, hook = self._install(session, on_binary=land_welcome)
+        again = cb.install_dave_transition_hook(vc)
+        self.assertIs(again, hook)
+        await ws.received_binary_message(welcome_binary(2))
+        self.assertEqual(session.prepares, [(2, 1)])  # once, not twice
+
+    async def test_install_fails_soft_without_websocket(self):
+        vc = FakeVCWithSend(FakeDaveConn(FakeDaveSession(), ws=None))
+        self.assertIsNone(cb.install_dave_transition_hook(vc))
+        self.assertIsNone(cb.install_dave_transition_hook(object()))
+
+    def test_catchup_drives_established_not_ready_session(self):
+        session = FakeDaveSession(ready=False, epoch=1,
+                                  status="SessionStatus.active")
+        vc = FakeVCWithSend(FakeDaveConn(session))
+        hook = cb.DaveHookState()
+        self.assertTrue(cb.dave_catchup(vc, hook))
+        self.assertEqual(session.prepares, [(0, 1)])
+        self.assertTrue(session.ready)
+        self.assertEqual(hook.catchups, 1)
+        # Second call: already ready for this epoch — no repeat prepare.
+        self.assertTrue(cb.dave_catchup(vc, hook))
+        self.assertEqual(session.prepares, [(0, 1)])
+
+    def test_catchup_refreshes_ratchet_when_epoch_advanced(self):
+        # Ready, but the last prepare was for epoch 1 and the group is
+        # now at epoch 2 (a missed mid-session prepare): the encryptor
+        # still holds the epoch-1 ratchet, so catch-up must refresh it.
+        session = FakeDaveSession(ready=True, epoch=2,
+                                  status="SessionStatus.active")
+        vc = FakeVCWithSend(FakeDaveConn(session))
+        hook = cb.DaveHookState()
+        hook.last_prepared_epoch = 1
+        self.assertTrue(cb.dave_catchup(vc, hook))
+        self.assertEqual(session.prepares, [(0, 1)])
+        self.assertEqual(hook.last_prepared_epoch, 2)
+
+    def test_catchup_skips_pending_group_and_downgrade(self):
+        pending = FakeDaveSession(ready=False, epoch=0)
+        vc = FakeVCWithSend(FakeDaveConn(pending))
+        self.assertFalse(cb.dave_catchup(vc, cb.DaveHookState()))
+        self.assertEqual(pending.prepares, [])
+        downgraded = FakeDaveSession(ready=False, epoch=1,
+                                     status="SessionStatus.active")
+        vc2 = FakeVCWithSend(FakeDaveConn(downgraded, protocol_version=0))
+        self.assertFalse(cb.dave_catchup(vc2, cb.DaveHookState()))
+        self.assertEqual(downgraded.prepares, [])
+
+
+class TestThirteenThirtySixRegression(unittest.IsolatedAsyncioTestCase):
+    """The 13:36 UTC 6 Dec 2026 shape: SDK delivers the full greeting
+    (10 output calls, 3.84 s), the source drains, is_playing is True —
+    and Ben hears nothing because the DAVE session is not ready. The
+    session must now surface that verdict instead of silently 'playing'."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    async def test_greeting_delivered_but_dave_not_ready_is_surfaced(self):
+        try:
+            import davey  # noqa: F401
+        except ImportError:
+            self.skipTest("davey not installed")
+        bot = FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        session = cb.ConvaiSession(bot, channel, FakeTextChannel(), self.state)
+        # Give the fake voice client a REAL not-ready DAVE session, as
+        # the live bot has after discord.py's (prepare-less) handshake.
+        real_session = davey.DaveSession(1, bot.ben_id, 808501366619504670)
+        vc = FakeVoiceRecvClient(channel)
+        vc._connection = FakeDaveConn(real_session)
+        channel.connect = _async_return(vc)
+        with self.assertLogs("convai", level="INFO") as logs:
+            status, _ = await session.start()
+        self.assertEqual(status, "live")
+        # The start warning must name the DAVE gap, not just "joined".
+        self.assertTrue(any("DAVE not ready at session start" in line
+                            for line in logs.output),
+                        "start must warn that DAVE is not ready")
+        # 13:36 shape: 10 greeting output calls, 3.84 s of agent audio
+        # (the fake SDK already fed 1 silence call at start).
+        for _ in range(10):
+            await session.interface.output(
+                sine_16k_mono(seconds=0.384, freq=220.0))
+        self.assertEqual(session.interface.output_calls, 11)
+        self.assertGreater(session.interface.source.buffered_ms(), 3000)
+        # Drain the source the way Discord's player thread would: 192
+        # greeting frames + the fake SDK's 0.15 s of start silence (7.5
+        # frames) + one silence-padded tail frame = 200 reads.
+        session.interface.source.finish()
+        frames = 0
+        while True:
+            frame = session.interface.source.read()
+            if not frame:
+                break
+            frames += 1
+        self.assertEqual(frames, 200)
+        self.assertEqual(session.interface.source.buffered_ms(), 0)
+        # is_playing is True — the misleading signal from 13:36.
+        self.assertTrue(session.vc.is_playing())
+        # ...but the DAVE verdict says the audio could not be heard.
+        ready, detail = cb.dave_ready_check(session.vc)
+        self.assertFalse(ready)
+        self.assertIn("WITHOUT DAVE encryption", detail)
+        with self.assertLogs("convai", level="INFO") as stop_logs:
+            await session.stop()
+        summary = [line for line in stop_logs.output
+                   if "ConvAI session audio summary" in line]
+        self.assertEqual(len(summary), 1)
+        line = summary[0]
+        self.assertIn("output calls=11", line)
+        self.assertIn("ready=False", line)
+        self.assertIn("can_encrypt=False", line)
+        self.assertIn("WITHOUT DAVE encryption", line)
+
+
+def _async_return(value):
+    async def _connect(cls=None):
+        return value
+    return _connect
+
+
+def _load_opus_for_test():
+    """Best-effort libopus load for the real-player test; None if absent."""
+    if _discord_opus.is_loaded():
+        return True
+    for candidate in ("/usr/lib/x86_64-linux-gnu/libopus.so.0",
+                      "/usr/lib/libopus.so.0"):
+        try:
+            _discord_opus.load_opus(candidate)
+            return True
+        except Exception:  # noqa: BLE001 - try the next candidate
+            continue
+    return False
+
+
+class TestRealPlayerSendStats(unittest.IsolatedAsyncioTestCase):
+    """Drive the REAL discord.py AudioPlayer + VoiceClient.send_audio_packet
+    with a mock socket and the bridge's PcmAudioSource (0.5 s of agent
+    audio): packets must reach the socket, carry valid plain Opus while
+    the DAVE session is not ready, and set speaking state."""
+
+    async def test_real_player_counts_and_sends_plain_opus(self):
+        try:
+            import davey  # noqa: F401
+            import nacl.secret  # noqa: F401
+        except ImportError:
+            self.skipTest("davey/PyNaCl not installed")
+        if not _load_opus_for_test():
+            self.skipTest("libopus not available")
+        loop = asyncio.get_running_loop()
+        real_session = davey.DaveSession(1, 491638742327623689,
+                                         808501366619504670)
+        secret = list(bytes(range(32)))
+        conn = _RealPlayerConn(real_session, secret)
+        vc = object.__new__(discord.VoiceClient)
+        vc.client = types.SimpleNamespace(loop=loop)
+        vc.channel = None
+        vc._connection = conn
+        vc.sequence = 0
+        vc.timestamp = 0
+        vc._player = None
+        vc.encoder = discord.utils.MISSING
+        vc._incr_nonce = 0
+        stats = cb.attach_send_stats(vc)
+        self.assertIsNotNone(stats)
+        # 0.5 s of realistic agent audio through the bridge resampler.
+        resampler = cb.StreamingResampler()
+        source = cb.PcmAudioSource()
+        source.feed(resampler.upsample(sine_16k_mono(seconds=0.5, freq=220.0)))
+        source.finish()
+        vc.play(source)
+        t0 = time.monotonic()
+        while vc.is_playing() and time.monotonic() - t0 < 8:
+            await asyncio.sleep(0.05)
+        self.assertFalse(vc.is_playing(), "player did not finish in 8 s")
+        # 25 audio frames + 5 trailing silence frames, none dropped.
+        self.assertEqual(stats.player_packets, 30)
+        self.assertEqual(stats.socket_packets, 30)
+        self.assertEqual(stats.socket_errors, 0)
+        self.assertEqual(len(conn.sent), 30)
+        # Speaking state was set (voice at start, none at stop).
+        states = [s for _, s in conn.ws.speaking_calls]
+        self.assertIn("voice", states)
+        self.assertEqual(states[-1], "none")
+        # Every payload transport-decrypts to valid plain Opus (no DAVE
+        # marker): the not-ready session sends unencrypted, as in 13:36.
+        box = nacl.secret.Aead(bytes(secret))
+        decoded_audio = 0
+        for packet in conn.sent:
+            packet = bytes(packet)
+            header, ct, nonce4 = packet[:12], packet[12:-4], packet[-4:]
+            payload = box.decrypt(ct, header, nonce4 + b"\x00" * 20)
+            if payload == b"\xf8\xff\xfe":
+                continue
+            self.assertFalse(payload[:2] == b"\xfa\xfa",
+                             "not-ready session must not DAVE-tag payloads")
+            pcm = _discord_opus.Decoder().decode(payload, fec=False)
+            self.assertEqual(len(pcm), 3840)
+            decoded_audio += 1
+        self.assertEqual(decoded_audio, 25)
+
+
+class _RealPlayerConn:
+    """Fake VoiceConnectionState for the real-player test (mirrors the
+    /tmp/exp_b_send_harness.py mock)."""
+
+    def __init__(self, dave_session, secret_key):
+        self.dave_session = dave_session
+        self.dave_protocol_version = 1
+        self.ssrc = 123456789
+        self.mode = "aead_xchacha20_poly1305_rtpsize"
+        self.secret_key = secret_key
+        self.ws = _FakePlayerWS()
+        self.sent = []
+
+    @property
+    def can_encrypt(self):
+        return (self.dave_protocol_version != 0
+                and self.dave_session is not None
+                and self.dave_session.ready)
+
+    def send_packet(self, packet):
+        self.sent.append(packet)
+
+    def is_connected(self):
+        return True
+
+    def wait(self, timeout=None):
+        return True
+
+
+class _FakePlayerWS:
+    def __init__(self):
+        self.speaking_calls = []
+
+    async def speak(self, state):
+        self.speaking_calls.append((time.monotonic(), str(state)))
 
 
 if __name__ == "__main__":

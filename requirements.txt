@@ -1,3 +1,32 @@
-discord.py>=2.7
-discord-ext-voice-recv==0.5.2a179
+discord.py==2.7.1
+# DAVE-patched voice receive. Discord enforced E2EE voice (DAVE) on
+# 2 Mar 2026; stock discord-ext-voice-recv 0.5.2a179 intercepts packets
+# BEFORE decryption, so it is deaf on the current stack. Base is the
+# reviewed PR #54 head, commit e0cc062 (rdphillips7 main, version
+# 0.5.4a). Pinned to our fork benjaminjob1/discord-ext-voice-recv at
+# 24e5f7b4 (6 Dec 2026): e0cc062 plus the DAVE receive fix — drop
+# undecryptable E2EE packets instead of Opus-decoding them into noise
+# (dave-receive-fix.patch; the bridge's DAVE transition hook drives the
+# session to ready, so packets now decrypt). Revert to the PyPI release
+# once upstream merges PR #54 and tags it.
+discord-ext-voice-recv @ git+https://github.com/benjaminjob1/discord-ext-voice-recv.git@24e5f7b419299bf7f3ffa931fc4dfffd6abd72b2
+davey==0.2.0
 PyNaCl==1.5.0
+# Realtime voice (ElevenLabs Conversational AI bridge, convai_bridge.py).
+elevenlabs==2.81.0
+# Resampling for the bridge (48 kHz stereo <-> 16 kHz mono, scipy FIR).
+scipy==1.18.1
+numpy==2.5.5
+# NOTE (6 Dec 2026, verified against both trees): the jstewart fork
+# (jstewart0788/discord-ext-voice-recv-dave, 0.5.3a) is OLDER than the
+# pin above — e0cc062 (0.5.4a) already has the stale-key resync
+# (upstream #59) and the dave_session-None guard that jstewart lacks.
+# The one jstewart improvement NOT in e0cc062 is the tightened
+# opus-decode except (opus.py:184, bare `except:` -> `except
+# Exception`); the member-None early return is diagnostics-only
+# (e0cc062 degrades the same case to a counted dave_failure). No
+# payload-120 screenshare guard exists in either fork (verified by
+# grep of both trees) — the bridge sink drops anything that is not
+# Ben's decoded audio PCM, so a stray video packet costs at most an
+# empty frame. Phase B: apply the one-line except tightening after
+# install, or accept it (reader-thread only, FEC-fallback path).
