@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Shared voice-channel state for the two Discord bots (convai_bridge.py).
+
+Two independent ElevenLabs ConvAI sessions share one voice channel, so
+they need shared state that text messaging already has and voice did
+not (6 Dec 2026): which bot Ben is talking to, whose turn it is to
+speak, and a guard against the two agents talking to each other
+forever. This module is the single place that state lives — one JSON
+file per bridge directory, read-modify-write under an exclusive flock,
+in the same style as botchat.py's state file.
+
+State file (voice-state.json), keyed by voice channel id:
+    {"channels": { "<channel_id>": {
+        "sessions": {"otherbot": {"started_at": ts, "heartbeat": ts}, ...},
+        "floor": {"holder": "jarvis" | None, "since": ts},
+        "active_partner": "otherbot" | "jarvis" | "both" | None,
+        "peer_exchanges": 0,
+    }}}
+
+- sessions: live ConvAI sessions in the channel, with heartbeats.
+  A session is live when its heartbeat is fresh (30 s). This is how
+  a bot knows the peer is in the channel at all — and therefore
+  whether single-bot behaviour (feed live, no gating) or two-bot
+  behaviour (addressing + floor) applies.
+- floor: the voice floor. Only the holder's agent audio reaches the
+  channel. A bot claims it when it starts speaking and releases it
+  when its output drains; a claim on a stale holder (dead session or
+  a claim older than 30 s) succeeds, so a crashed peer can never
+  wedge the channel silent.
+- active_partner: conversation continuity — which bot Ben is talking
+  to (one bot's name, "both", or None when no turn has decided it
+  yet). A turn that names neither bot keeps the current partner; a
+  turn naming the other bot (or inviting it in) switches it.
+- peer_exchanges: consecutive responses triggered by the PEER's voice
+  (bot-to-bot turns). Reset whenever Ben speaks. The loop guard caps
+  it (MAX_PEER_EXCHANGES) — after that many peer-only turns the bots
+  go quiet until Ben speaks again. The 60-minute session cap in
+  convai_bridge.py is the backstop behind it.
+
+decide_voice_turn() is the voice mirror of the text addressing rules
+(addressing.py): name one bot -> only it answers; name both ("you
+two", "both of you", both names) -> both answer, priority bot first;
+"one of you" -> the priority bot only; name neither -> continuity
+(the active partner keeps answering, or the priority bot when there
+is none yet). Pure function, no I/O — unit-tested in
+test_voice_state.py.
+
+No bot is named as a literal here except as a dict key / in
+docstrings, so the per-bot scrub renames consistently (the same
+"jarvis" -> "otherbot" rename as botchat.py's PRIORITY_DEFAULT).
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import time
+from pathlib import Path
+
+from addressing import (contains_both_phrase, contains_bot_name,
+                        contains_one_of_you_phrase, is_addressed_to_both)
+
+# --- tunables (6 Dec 2026, bot-to-bot voice) ----------------------------
+
+# A live session's heartbeat goes stale after this: a crashed peer
+# stops being "live" and the survivor falls back to single-bot mode.
+PEER_SESSION_STALE_SECONDS = 30.0
+# How often a live session refreshes its heartbeat (the floor task).
+PEER_HEARTBEAT_SECONDS = 10.0
+# A floor claim older than this with a dead holder is stale and can
+# be taken over. A live holder keeps its claim by speaking (its
+# output refreshes the claim's age through the release watcher).
+FLOOR_STALE_SECONDS = 30.0
+# In a both-addressed turn the non-priority bot waits this long after
+# its turn decision before claiming the floor, so the priority bot
+# (Jarvis by default) speaks first. If the priority bot never claims
+# (its agent stayed silent), the other bot speaks after the delay.
+BOTH_ORDER_DELAY_SECONDS = 2.5
+# Consecutive peer-triggered responses before the loop guard stops
+# the exchange (Ben speaking resets the count to 0).
+MAX_PEER_EXCHANGES = 4
+# How long a response may sit in the gated buffer waiting for the
+# floor before it is dropped as stale (a new turn supersedes it
+# sooner — see ConvaiSession._on_user_transcript).
+# Largest gated (buffered, unplayed) response the bridge will hold:
+# ~120 s of 16 kHz mono PCM. A response held while the peer holds
+# the floor is dropped whole once it exceeds this (a response that
+# long means the floor is stuck, and a half-response played
+# mid-sentence is worse than none).
+GATED_BUFFER_MAX_BYTES = 3840000
+
+# scrub-protect-start
+# Identity keys ("neonotter"/"jarvis") are shared across both bots
+# through voice-state.json on the VM — both bots read and write the
+# same file, so these keys must stay real in both per-bot repos. The
+# scrub normally renames the other bot; renaming here would make the
+# stored active-partner value ambiguous (each bot maps the other to
+# "otherbot", so a partner written by one bot could not be read back
+# by the other). Voice-only address aliases: Ben says "Neon" aloud,
+# which is not in ADDRESS_NAMES (bot.py). Whole-word matching
+# (addressing.py) means "neon" never matches "neonotter", so this
+# cannot false-positive.
+VOICE_NAME_ALIASES = {"neonotter": ("neon",), "jarvis": ()}
+
+
+def other_bot_name(bot_name: str) -> str:
+    """The other bot's key, given this bot's ("neonotter" <-> "jarvis").
+    Unknown names map to "" (no peer)."""
+    if bot_name == "neonotter":
+        return "jarvis"
+    if bot_name == "jarvis":
+        return "neonotter"
+    return ""
+
+
+def voice_names(my_bot: str, base_names) -> tuple:
+    """My address names for voice, including the voice-only aliases.
+    The aliases are looked up by the bot key; when the key is unknown
+    (a per-bot repo copy renames the peer to "otherbot", so the key
+    is ""), they are resolved from the base names instead — the base
+    names always include the bot's canonical name, so the alias still
+    applies. Without this, "Neon" would not address the other bot in
+    a renamed copy."""
+    names = tuple(base_names)
+    aliases = VOICE_NAME_ALIASES.get(my_bot, ())
+    if not aliases:
+        for name in names:
+            aliases = VOICE_NAME_ALIASES.get(name, ())
+            if aliases:
+                break
+    return names + tuple(aliases)
+# scrub-protect-end
+
+
+# --- state file ----------------------------------------------------------
+
+def voice_state_path(base_dir: Path) -> Path:
+    return Path(base_dir) / "voice-state.json"
+
+
+def _voice_lock_path(base_dir: Path) -> Path:
+    return Path(base_dir) / "voice-state.lock"
+
+
+def _default_channel_state() -> dict:
+    return {"sessions": {}, "floor": {"holder": None, "since": 0.0},
+            "active_partner": None, "peer_exchanges": 0}
+
+
+def _load_voice_state(base_dir: Path) -> dict:
+    path = voice_state_path(base_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"channels": {}}
+    except (OSError, json.JSONDecodeError):
+        return {"channels": {}}
+    if not isinstance(data.get("channels"), dict):
+        data["channels"] = {}
+    return data
+
+
+def _save_voice_state(base_dir: Path, state: dict) -> None:
+    path = voice_state_path(base_dir)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _voice_lock(base_dir: Path):
+    """Exclusive flock on the voice lock file for one read-modify-
+    write. Yields the loaded state dict; the caller saves it."""
+    lock = _voice_lock_path(base_dir)
+    with lock.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield _load_voice_state(base_dir)
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _update_voice_state(base_dir: Path, fn):
+    """Run fn(state) under the voice lock and save. Returns fn's
+    return value."""
+    with _voice_lock(base_dir) as state:
+        result = fn(state)
+        _save_voice_state(base_dir, state)
+        return result
+
+
+def _channel_state(state: dict, channel_id) -> dict:
+    key = str(channel_id)
+    channel = state["channels"].get(key)
+    if not isinstance(channel, dict):
+        channel = _default_channel_state()
+        state["channels"][key] = channel
+    for field, default in _default_channel_state().items():
+        channel.setdefault(field, default)
+    if not isinstance(channel.get("sessions"), dict):
+        channel["sessions"] = {}
+    if not isinstance(channel.get("floor"), dict):
+        channel["floor"] = {"holder": None, "since": 0.0}
+    return channel
+
+
+# --- session registry ----------------------------------------------------
+
+def register_voice_session(base_dir: Path, channel_id,
+                           bot_name: str) -> None:
+    """Mark this bot's ConvAI session live in the channel (with a
+    fresh heartbeat). Idempotent."""
+    now = time.time()
+
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        channel["sessions"][bot_name] = {"started_at": now,
+                                         "heartbeat": now}
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+def unregister_voice_session(base_dir: Path, channel_id,
+                             bot_name: str) -> None:
+    """Remove this bot's session from the channel (on stop). Also
+    releases the floor if this bot held it. No-op when absent."""
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        channel["sessions"].pop(bot_name, None)
+        floor = channel["floor"]
+        if floor.get("holder") == bot_name:
+            floor["holder"] = None
+            floor["since"] = 0.0
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+def heartbeat_voice_session(base_dir: Path, channel_id,
+                            bot_name: str) -> None:
+    """Refresh this bot's session heartbeat (no-op when not
+    registered — a stop that raced the heartbeat must not resurrect
+    the entry)."""
+    now = time.time()
+
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        entry = channel["sessions"].get(bot_name)
+        if isinstance(entry, dict):
+            entry["heartbeat"] = now
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+def live_voice_sessions(base_dir: Path, channel_id,
+                        now: float | None = None) -> list:
+    """Bot names with a live session in the channel (heartbeat fresh).
+    Plain read, no lock — a stale read only delays a mode flip by a
+    heartbeat."""
+    now = time.time() if now is None else now
+    state = _load_voice_state(base_dir)
+    channel = state["channels"].get(str(channel_id))
+    if not isinstance(channel, dict):
+        return []
+    sessions = channel.get("sessions") or {}
+    return [name for name, entry in sessions.items()
+            if isinstance(entry, dict)
+            and now - float(entry.get("heartbeat", 0) or 0)
+            <= PEER_SESSION_STALE_SECONDS]
+
+
+def peer_voice_live(base_dir: Path, channel_id, my_bot: str,
+                    now: float | None = None) -> bool:
+    """True when a session OTHER than mine is live in the channel."""
+    return any(name != my_bot
+               for name in live_voice_sessions(base_dir, channel_id, now))
+
+
+# --- floor ---------------------------------------------------------------
+
+def claim_voice_floor(base_dir: Path, channel_id, bot_name: str) -> bool:
+    """Claim the voice floor for this bot. Succeeds when the floor is
+    free, when I already hold it, or when the holder's claim is stale
+    (holder's session dead, or the claim older than
+    FLOOR_STALE_SECONDS). Atomic under the voice lock."""
+    now = time.time()
+
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        floor = channel["floor"]
+        holder = floor.get("holder")
+        if holder is None or holder == bot_name:
+            floor["holder"] = bot_name
+            floor["since"] = now
+            return True
+        live = [name for name, entry
+                in (channel["sessions"] or {}).items()
+                if isinstance(entry, dict)
+                and now - float(entry.get("heartbeat", 0) or 0)
+                <= PEER_SESSION_STALE_SECONDS]
+        if holder not in live:
+            floor["holder"] = bot_name
+            floor["since"] = now
+            return True
+        if now - float(floor.get("since", 0) or 0) > FLOOR_STALE_SECONDS:
+            floor["holder"] = bot_name
+            floor["since"] = now
+            return True
+        return False
+    return bool(_update_voice_state(base_dir, _fn))
+
+
+def release_voice_floor(base_dir: Path, channel_id, bot_name: str) -> None:
+    """Release the floor, but only when I hold it (a peer's claim is
+    never released by me)."""
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        if channel["floor"].get("holder") == bot_name:
+            channel["floor"]["holder"] = None
+            channel["floor"]["since"] = 0.0
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+def voice_floor_holder(base_dir: Path, channel_id) -> str | None:
+    """The floor holder's bot name, or None when the floor is free
+    (a stale holder counts as free). Plain read, no lock."""
+    state = _load_voice_state(base_dir)
+    channel = state["channels"].get(str(channel_id))
+    if not isinstance(channel, dict):
+        return None
+    floor = channel.get("floor") or {}
+    holder = floor.get("holder")
+    if holder is None:
+        return None
+    if (time.time() - float(floor.get("since", 0) or 0)
+            > FLOOR_STALE_SECONDS):
+        return None
+    return holder
+
+
+# --- active partner (continuity) -----------------------------------------
+
+def get_active_partner(base_dir: Path, channel_id):
+    """Which bot Ben is talking to in this channel: a bot name,
+    "both", or None (no turn has decided it yet). Plain read."""
+    state = _load_voice_state(base_dir)
+    channel = state["channels"].get(str(channel_id))
+    if not isinstance(channel, dict):
+        return None
+    return channel.get("active_partner")
+
+
+def set_active_partner(base_dir: Path, channel_id, partner) -> None:
+    """Store the active partner (a bot name, "both", or None)."""
+    def _fn(state):
+        _channel_state(state, channel_id)["active_partner"] = partner
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+# --- loop guard ----------------------------------------------------------
+
+def peer_exchange_count(base_dir: Path, channel_id) -> int:
+    """Consecutive peer-triggered responses in this channel."""
+    state = _load_voice_state(base_dir)
+    channel = state["channels"].get(str(channel_id))
+    if not isinstance(channel, dict):
+        return 0
+    try:
+        return int(channel.get("peer_exchanges", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def try_peer_exchange(base_dir: Path, channel_id) -> bool:
+    """Atomically check the loop guard and count one peer-triggered
+    response: True when the exchange may continue (count was below
+    MAX_PEER_EXCHANGES, now incremented), False when the cap is
+    reached and the bots must go quiet until Ben speaks."""
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        try:
+            count = int(channel.get("peer_exchanges", 0) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count >= MAX_PEER_EXCHANGES:
+            return False
+        channel["peer_exchanges"] = count + 1
+        return True
+    return bool(_update_voice_state(base_dir, _fn))
+
+
+def reset_peer_exchanges(base_dir: Path, channel_id) -> None:
+    """Ben spoke: the peer-exchange count resets to 0."""
+    def _fn(state):
+        _channel_state(state, channel_id)["peer_exchanges"] = 0
+        return None
+    _update_voice_state(base_dir, _fn)
+
+
+# --- addressing decision (pure) ------------------------------------------
+
+def decide_voice_turn(text: str, my_names, other_names, active_partner,
+                      priority: str, my_bot: str, other_bot: str):
+    """Decide whether THIS bot answers one voice turn, mirroring the
+    text addressing rules (addressing.py).
+
+    Returns (disposition, new_partner):
+    - disposition: "answer" (only I answer), "silent" (I stay
+      silent), "answer_both" (both bots answer; the floor orders
+      them, priority bot first).
+    - new_partner: the active partner to store, or None to leave it
+      unchanged.
+    - my_names / other_names: the address names (my_names already
+      includes the voice aliases — see voice_names()).
+    - priority: the chat's priority setting ("jarvis" default,
+      "otherbot", or "both") — the same setting as text.
+    """
+    if not text or not text.strip():
+        return "silent", None
+    # "one of you" / "either of you": a single actor — the priority
+    # bot only, even when both names appear (text rule).
+    if contains_one_of_you_phrase(text):
+        if priority == "both":
+            return "answer_both", "both"
+        if priority == my_bot:
+            return "answer", my_bot
+        return "silent", priority
+    # Both bots named, or a both-phrase ("you two", "both of you").
+    if is_addressed_to_both(text, my_names, other_names):
+        return "answer_both", "both"
+    # Only me named.
+    if contains_bot_name(text, my_names):
+        return "answer", my_bot
+    # Only the other bot named.
+    if contains_bot_name(text, other_names):
+        return "silent", other_bot
+    # Neither named: continuity — the active partner keeps the
+    # conversation, or the priority bot when there is none yet.
+    if active_partner == my_bot:
+        return "answer", None
+    if active_partner == other_bot:
+        return "silent", None
+    if active_partner == "both":
+        return "answer_both", None
+    if priority == "both":
+        return "answer_both", "both"
+    if priority == my_bot:
+        return "answer", my_bot
+    return "silent", priority

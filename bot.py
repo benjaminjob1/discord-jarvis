@@ -702,6 +702,12 @@ class BridgeBot(discord.Client):
                               or "the other bot")
         self.other_address_names = tuple(
             self.bot_cfg.get("other_address_names") or ())
+        # This bot's own address names (6 Dec 2026, bot-to-bot voice):
+        # the names Ben may say in a voice channel to address this bot
+        # ("otherbot", "neon otter" / "jarvis"). Same source as the
+        # text handler's ADDRESS_NAMES, so voice and text agree.
+        self.address_names = tuple(
+            ADDRESS_NAMES.get(bot_name, (bot_name,)))
         self.botchat_confirm = BOTCHAT_CONFIRM.get(bot_name, {})
         self.voicereply_confirm = VOICEREPLY_CONFIRM.get(bot_name, {})
         self.greetings_confirm = GREETINGS_CONFIRM.get(bot_name, {})
@@ -763,10 +769,19 @@ class BridgeBot(discord.Client):
         # Voice-channel connection (phase 2 speak); None when not joined.
         self._voice_client: discord.VoiceClient | None = None
 
-    def append_voice_transcript(self, where: str, text: str) -> str:
-        """Append a transcribed voice-call utterance to the inbox."""
+    def append_voice_transcript(self, where: str, text: str,
+                                speaker: str | None = None,
+                                speaker_id: str | None = None) -> str:
+        """Append a transcribed voice-call utterance to the inbox.
+        Defaults to Ben; `speaker`/`speaker_id` override it for the
+        other bot's voice turns (6 Dec 2026, bot-to-bot voice)."""
         msg_id = new_msg_id()
-        append_inbox(format_inbox_block(msg_id, "Ben (voice call)", self.ben_id,
+        if speaker is None:
+            author, author_id = "Ben (voice call)", self.ben_id
+        else:
+            author = f"{speaker} (voice call)"
+            author_id = speaker_id or "bot"
+        append_inbox(format_inbox_block(msg_id, author, author_id,
                                         where, f"[voice call] {text}"))
         return msg_id
 

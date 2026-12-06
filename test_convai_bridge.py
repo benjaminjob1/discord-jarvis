@@ -24,6 +24,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import convai_bridge as cb  # noqa: E402
+import voice_state  # noqa: E402
 
 
 # ---------------------------------------------------------------- fakes
@@ -109,6 +110,7 @@ class FakeData:
 
 class FakeVoiceChannel:
     def __init__(self, members):
+        self.id = 808501366619504670  # BXR voice channel
         self.name = "general-voice"
         self.members = members
         self.guild = types.SimpleNamespace(name="Test Server")
@@ -186,9 +188,19 @@ class FakeBot:
         self.bot_cfg = {"name": displays.get(bot_name, bot_name)}
         self.other_display = ("Jarvis" if bot_name == "otherbot"
                               else "OtherBot")
+        # The peer's Discord user id (OTHER_BOT_IDS in bot.py) and the
+        # names Ben uses for each bot (ADDRESS_NAMES in bot.py).
+        peer_ids = {"otherbot": 1578782262445609020,
+                    "jarvis": 1578790788773449888}
+        self.other_bot_id = peer_ids.get(bot_name)
+        self.other_address_names = (("jarvis",) if bot_name == "otherbot"
+                                    else ("otherbot", "neon otter"))
+        self.address_names = (("otherbot", "neon otter")
+                              if bot_name == "otherbot" else ("jarvis",))
 
-    def append_voice_transcript(self, where, text):
-        self.transcripts.append((where, text))
+    def append_voice_transcript(self, where, text, speaker=None,
+                                speaker_id=None):
+        self.transcripts.append((where, text, speaker))
 
     def append_voice_reply(self, where, text):
         self.replies.append((where, text))
@@ -434,10 +446,14 @@ class TestBridgeSink(unittest.IsolatedAsyncioTestCase):
         ben_pcm = b"\x01" * 3840
         sink.write(FakeUser(bot.ben_id), FakeData(ben_pcm))
         self.assertEqual(iface.frames_received, 1)
+        # The peer bot's audio reaches the session too (6 Dec 2026,
+        # bot-to-bot voice) — matched by Discord user id, never a name.
+        sink.write(FakeUser(bot.other_bot_id), FakeData(ben_pcm))
+        self.assertEqual(iface.frames_received, 2)
         sink.write(FakeUser(12345), FakeData(ben_pcm))  # someone else
         sink.write(None, FakeData(ben_pcm))             # no user
         sink.write(FakeUser(bot.ben_id), FakeData(b""))  # empty
-        self.assertEqual(iface.frames_received, 1)  # nothing else got through
+        self.assertEqual(iface.frames_received, 2)  # nothing else got through
         await iface.stop()
 
     async def test_sink_follows_reconnected_interface(self):
@@ -549,10 +565,15 @@ class TestConvaiSession(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "live", message)
         self.assertIs(bot.convai_session, session)
         self.assertTrue(session.live)
-        # Drive the callbacks the SDK would fire.
+        # Drive the callbacks the SDK would fire. The agent response
+        # is recorded only once its audio is actually played (deferred
+        # recording, 6 Dec 2026) — so drive output() after the
+        # response before asserting the inbox entry.
         await session._on_user_transcript("hello bot")
         await session._on_agent_response("hello Ben")
-        self.assertEqual(bot.transcripts, [(session.where, "hello bot")])
+        self.assertEqual(bot.replies, [])
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(bot.transcripts, [(session.where, "hello bot", None)])
         self.assertEqual(bot.replies, [(session.where, "hello Ben")])
         result = await session.stop()
         self.assertEqual(result, "Left the voice channel.")
@@ -1290,6 +1311,14 @@ class TestVoiceTextSharing(unittest.IsolatedAsyncioTestCase):
         session, bot = self._session()
         await session._on_user_transcript("say hello in the channel")
         await session._on_agent_response("Hello Ben, will do")
+        # The agent response is recorded only once its audio is
+        # actually played (deferred recording, 6 Dec 2026): attach an
+        # interface and drive output() to simulate the playback.
+        self.assertEqual(
+            self._context_file().read_text().count("\n"), 1)
+        session.interface = cb.DiscordAudioInterface(
+            asyncio.get_running_loop(), session=session)
+        await session.interface.output(sine_16k_mono(seconds=0.5))
         entries = [json.loads(line)
                    for line in self._context_file().read_text().splitlines()]
         self.assertEqual(len(entries), 2)
@@ -1373,6 +1402,208 @@ class TestVoiceTextSharing(unittest.IsolatedAsyncioTestCase):
         session._maybe_send_session_context()
         await asyncio.wait_for(session._context_task, timeout=5)
         self.assertEqual(session.conversation.context_updates, [])
+
+
+# ---------------------------------------------------------------- two-bot voice (6 Dec 2026)
+
+class TestTwoBotVoice(unittest.IsolatedAsyncioTestCase):
+    """Two-bot voice: peer hearing, addressing parity, the shared
+    floor, and the loop guard — two ConvaiSessions sharing one
+    tmpdir, the way the two live bots share voice-state.json on the
+    VM. The sessions are built directly (no start()) and registered
+    by hand, the way start() leaves them live."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name)
+        self.channel_id = 808501366619504670
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _make_session(self, bot_name):
+        bot = FakeBot(bot_name)
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        state = str(self.base / f"state-{bot_name}.json")
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(), state), bot
+
+    async def _live_pair(self):
+        """Two sessions with interfaces started, live, and registered
+        (the way start() leaves them). Returns
+        (neon, nbot, jarvis, jbot)."""
+        neon, nbot = self._make_session("otherbot")
+        jarvis, jbot = self._make_session("jarvis")
+        for session in (neon, jarvis):
+            session.interface = cb.DiscordAudioInterface(
+                asyncio.get_running_loop(), session=session)
+            await session.interface.start(lambda audio: None)
+            session.live = True
+            voice_state.register_voice_session(
+                self.base, self.channel_id, session.bot.bot_name)
+        return neon, nbot, jarvis, jbot
+
+    async def _stop_pair(self, *sessions):
+        for session in sessions:
+            await session.stop()
+
+    async def test_single_bot_plays_directly(self):
+        # Single-bot regression: with no peer live the output gate is
+        # skipped entirely — a response plays and is recorded exactly
+        # as before, even when the (two-bot) disposition would be
+        # "silent" (the only bot in the channel answers Ben).
+        session, bot = self._make_session("otherbot")
+        session.interface = cb.DiscordAudioInterface(
+            asyncio.get_running_loop(), session=session)
+        await session.interface.start(lambda audio: None)
+        session.live = True
+        self.assertFalse(session.voice_peer_live())
+        await session._on_user_transcript("hello bot")
+        await session._on_agent_response("hello Ben")
+        self.assertEqual(bot.replies, [])  # deferred: not yet played
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(bot.replies, [(session.where, "hello Ben")])
+        self.assertGreater(session.interface.source.buffered_ms(), 0)
+        self.assertEqual(session.interface.gated_dropped_chunks, 0)
+        await session.stop()
+
+    async def test_peer_turn_attributed_and_recorded(self):
+        # The peer bot's voice reaches this session's agent: feed
+        # peer frames, then its transcript — attributed "peer" and
+        # recorded under the peer's display name, never as Ben.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        for _ in range(10):
+            neon.interface.feed_pcm(b"\x01" * 3840, "peer")
+        await neon._on_user_transcript("hello from Jarvis")
+        self.assertEqual(neon._turn_speaker, "peer")
+        self.assertEqual(nbot.transcripts,
+                         [(neon.where, "hello from Jarvis", "Jarvis")])
+        entries = [json.loads(line) for line in
+                   (self.base / "group-context-820169450070343720.jsonl")
+                   .read_text().splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["speaker"], "Jarvis")
+        self.assertEqual(entries[0]["source"], "voice")
+        await self._stop_pair(neon, jarvis)
+
+    async def test_name_one_only_silences_the_other(self):
+        # Ben names Jarvis: only Jarvis answers. OtherBot's response
+        # is dropped by the gate and never recorded anywhere.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        await neon._on_user_transcript("Jarvis, tell me a joke")
+        await jarvis._on_user_transcript("Jarvis, tell me a joke")
+        self.assertEqual(neon._turn_disposition, "silent")
+        self.assertEqual(jarvis._turn_disposition, "answer")
+        # The active partner is the bot Ben named (the answering
+        # bot's own name — real in the shared tree, "otherbot" in a
+        # per-bot repo copy, so assert it by attribute, not literal).
+        self.assertEqual(
+            voice_state.get_active_partner(self.base, self.channel_id),
+            jarvis.bot.bot_name)
+        await jarvis._on_agent_response("Why did the chicken cross?")
+        await neon._on_agent_response("Why did the chicken cross?")
+        await jarvis.interface.output(sine_16k_mono(seconds=0.5))
+        await neon.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(len(jbot.replies), 1)
+        self.assertEqual(nbot.replies, [])
+        self.assertEqual(neon.interface.gated_dropped_chunks, 1)
+        self.assertGreater(jarvis.interface.source.buffered_ms(), 0)
+        self.assertEqual(neon.interface.source.buffered_ms(), 0)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_both_addressed_priority_first(self):
+        # Ben addresses both: both answer, taking turns — the priority
+        # bot (Jarvis) speaks first, OtherBot's response is held
+        # until the floor frees, then plays.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        await neon._on_user_transcript("you two, say hello")
+        await jarvis._on_user_transcript("you two, say hello")
+        self.assertEqual(neon._turn_disposition, "answer_both")
+        self.assertEqual(jarvis._turn_disposition, "answer_both")
+        await jarvis._on_agent_response("Hello Ben, Jarvis here.")
+        await neon._on_agent_response("Hello Ben, OtherBot here.")
+        await jarvis.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertGreater(jarvis.interface.source.buffered_ms(), 0)
+        self.assertEqual(
+            voice_state.voice_floor_holder(self.base, self.channel_id),
+            "jarvis")
+        # OtherBot (non-priority) buffers while the order delay runs.
+        await neon.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertGreater(neon.interface.gated_bytes, 0)
+        self.assertEqual(neon.interface.source.buffered_ms(), 0)
+        # Jarvis finishes: the floor frees, the delay elapses, and
+        # OtherBot's held response flushes and plays.
+        jarvis._release_floor()
+        neon._turn_decided_at = time.monotonic() - 3.0
+        await neon._maybe_flush_gated()
+        self.assertEqual(neon.interface.gated_bytes, 0)
+        self.assertGreater(neon.interface.source.buffered_ms(), 0)
+        # Both responses were recorded — both were heard.
+        self.assertEqual(len(jbot.replies), 1)
+        self.assertEqual(len(nbot.replies), 1)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_continuity_and_invite_in(self):
+        # Ben talks to Jarvis, keeps talking with no name (Jarvis
+        # keeps answering, OtherBot stays silent), then invites
+        # OtherBot in by name: it answers now. (The "Neon" alias is
+        # covered at the pure-function level in test_voice_state.py —
+        # the alias is keyed to the real name, so a renamed per-bot
+        # copy cannot resolve it for its own bot; the full name
+        # resolves in all three trees.)
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        await neon._on_user_transcript("Jarvis, tell me about VR")
+        await jarvis._on_user_transcript("Jarvis, tell me about VR")
+        await neon._on_user_transcript("what else is new?")
+        await jarvis._on_user_transcript("what else is new?")
+        self.assertEqual(neon._turn_disposition, "silent")
+        self.assertEqual(jarvis._turn_disposition, "answer")
+        await neon._on_user_transcript("OtherBot, can you join in?")
+        await jarvis._on_user_transcript("OtherBot, can you join in?")
+        self.assertEqual(neon._turn_disposition, "answer")
+        self.assertEqual(jarvis._turn_disposition, "silent")
+        await self._stop_pair(neon, jarvis)
+
+    async def test_loop_guard_stops_peer_exchange(self):
+        # Both addressed, then the peer keeps talking: the priority
+        # bot answers peer turns up to the cap, then stays silent
+        # until Ben speaks again.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        await jarvis._on_user_transcript("you two, chat amongst yourselves")
+        await neon._on_user_transcript("you two, chat amongst yourselves")
+        for i in range(voice_state.MAX_PEER_EXCHANGES):
+            for _ in range(10):
+                jarvis.interface.feed_pcm(b"\x01" * 3840, "peer")
+            await jarvis._on_user_transcript(f"peer turn {i}")
+            self.assertEqual(jarvis._turn_speaker, "peer")
+            await jarvis._on_agent_response(f"reply {i}")
+            await jarvis.interface.output(sine_16k_mono(seconds=0.2))
+            self.assertEqual(jarvis.interface.gated_dropped_chunks, 0,
+                             f"exchange {i} must play")
+        # One more peer turn: the cap is hit, the response is dropped.
+        for _ in range(10):
+            jarvis.interface.feed_pcm(b"\x01" * 3840, "peer")
+        await jarvis._on_user_transcript("peer turn too many")
+        await jarvis._on_agent_response("one too many")
+        await jarvis.interface.output(sine_16k_mono(seconds=0.2))
+        self.assertEqual(jarvis.interface.gated_dropped_chunks, 1)
+        self.assertEqual(len(jbot.replies),
+                         voice_state.MAX_PEER_EXCHANGES)
+        # Ben speaks: the count resets and the bot answers again.
+        await jarvis._on_user_transcript("Jarvis, I am back")
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel_id), 0)
+        await jarvis._on_agent_response("Welcome back, sir.")
+        await jarvis.interface.output(sine_16k_mono(seconds=0.2))
+        self.assertEqual(jarvis.interface.gated_dropped_chunks, 1)
+        await self._stop_pair(neon, jarvis)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Tests for the two-bot voice state file (voice_state.py): the
+session registry, the shared voice floor, the peer-exchange loop
+guard, and decide_voice_turn — the voice parity of the text
+addressing rules (named addressing, both-address, continuity).
+
+Stdlib unittest only (same convention as the other suites).
+Run: .venv/bin/python test_voice_state.py
+"""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import voice_state as vs
+
+
+class TestIdentityKeys(unittest.TestCase):
+    # scrub-protect-start
+    # These assertions use the real identity keys ("neonotter" /
+    # "jarvis"): they are shared through voice-state.json by both
+    # bots on the VM, so the scrub must not rename them here (see
+    # voice_state.py). The "Neon" alias is a voice-only alias for
+    # NeonOtter — Ben says "Neon" aloud, and whole-word matching
+    # means it never matches "neonotter".
+    def test_other_bot_name(self):
+        self.assertEqual(vs.other_bot_name("neonotter"), "jarvis")
+        self.assertEqual(vs.other_bot_name("jarvis"), "neonotter")
+        self.assertEqual(vs.other_bot_name("someone-else"), "")
+
+    def test_voice_names_neon_alias(self):
+        self.assertEqual(
+            vs.voice_names("neonotter", ("neonotter", "neon otter")),
+            ("neonotter", "neon otter", "neon"))
+        self.assertEqual(vs.voice_names("jarvis", ("jarvis",)), ("jarvis",))
+
+    def test_voice_names_fallback_from_base_names(self):
+        # A renamed per-bot copy passes an unknown key ("") with the
+        # real name in the base names: the alias still resolves.
+        self.assertEqual(
+            vs.voice_names("", ("neonotter", "neon otter")),
+            ("neonotter", "neon otter", "neon"))
+        self.assertEqual(vs.voice_names("", ("jarvis",)), ("jarvis",))
+    # scrub-protect-end
+
+
+class TestDecideVoiceTurn(unittest.TestCase):
+    """decide_voice_turn: the voice parity of the text addressing
+    rules. The bot names here are just parameters — the function
+    echoes them back as the partner, so the scrub's rename of the
+    other bot keeps these tests green in both per-bot repos."""
+
+    def setUp(self):
+        self.my = ("otherbot", "neon otter", "neon")
+        self.other = ("jarvis",)
+        self.priority = "jarvis"
+
+    def _decide(self, text, partner=None):
+        return vs.decide_voice_turn(
+            text, self.my, self.other, partner,
+            self.priority, "otherbot", "jarvis")
+
+    def test_name_one_only(self):
+        # Ben names the other bot: only it answers, this one is silent.
+        self.assertEqual(
+            self._decide("Jarvis, tell me a joke"), ("silent", "jarvis"))
+        # Ben names this bot: this one answers, the other is silent.
+        self.assertEqual(
+            self._decide("Neon, tell me a joke"), ("answer", "otherbot"))
+        # The "Neon" alias addresses this bot (not "otherbot" alone).
+        self.assertEqual(
+            self._decide("Neon, are you there?"), ("answer", "otherbot"))
+
+    def test_both_addressed(self):
+        for text in ("you two, what do you think?",
+                     "both of you, say hello",
+                     "Neon and Jarvis, what is this?",
+                     "Jarvis and Neon, what is this?"):
+            self.assertEqual(self._decide(text), ("answer_both", "both"),
+                             text)
+
+    def test_one_of_you_goes_to_priority(self):
+        # "one of you" is answered by the priority bot only — and this
+        # bot (otherbot) is not the priority bot, so it stays silent.
+        self.assertEqual(
+            self._decide("one of you, answer me"), ("silent", "jarvis"))
+        # The priority bot itself answers a "one of you".
+        disp, partner = vs.decide_voice_turn(
+            "one of you, answer me", ("jarvis",), self.my, None,
+            "jarvis", "jarvis", "otherbot")
+        self.assertEqual((disp, partner), ("answer", "jarvis"))
+
+    def test_continuity(self):
+        # No name, no active partner: the priority bot answers, so
+        # this bot (otherbot, not the priority bot) stays silent.
+        self.assertEqual(
+            self._decide("what is the weather?"), ("silent", "jarvis"))
+        # No name, active partner is this bot: it keeps answering
+        # (partner unchanged, so new_partner is None).
+        self.assertEqual(
+            self._decide("and what about tomorrow?", partner="otherbot"),
+            ("answer", None))
+        # No name, active partner is the other bot: this one stays silent.
+        self.assertEqual(
+            self._decide("and what about tomorrow?", partner="jarvis"),
+            ("silent", None))
+        # No name, both addressed earlier: both keep answering.
+        self.assertEqual(
+            self._decide("tell me more", partner="both"),
+            ("answer_both", None))
+
+    def test_invite_in(self):
+        # Ben is talking to the other bot, then invites this one in.
+        self.assertEqual(
+            self._decide("Neon, can you join in?", partner="jarvis"),
+            ("answer", "otherbot"))
+        self.assertEqual(
+            self._decide("Neon, what do you think?", partner="jarvis"),
+            ("answer", "otherbot"))
+        # The invite only works when it names THIS bot — naming the
+        # other bot means this bot stays silent (the other answers).
+        self.assertEqual(
+            self._decide("Jarvis, can you join in?", partner="otherbot"),
+            ("silent", "jarvis"))
+
+    def test_naming_switches_partner(self):
+        # A name always wins over continuity, even mid-conversation.
+        self.assertEqual(
+            self._decide("Jarvis, your turn", partner="otherbot"),
+            ("silent", "jarvis"))
+        self.assertEqual(
+            self._decide("Neon, your turn", partner="jarvis"),
+            ("answer", "otherbot"))
+
+
+class TestRegistryAndFloor(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_register_and_peer_live(self):
+        self.assertFalse(vs.peer_voice_live(self.base, self.channel,
+                                            "otherbot"))
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        self.assertFalse(vs.peer_voice_live(self.base, self.channel,
+                                            "otherbot"))
+        vs.register_voice_session(self.base, self.channel, "jarvis")
+        self.assertTrue(vs.peer_voice_live(self.base, self.channel,
+                                           "otherbot"))
+        self.assertTrue(vs.peer_voice_live(self.base, self.channel,
+                                           "jarvis"))
+        vs.unregister_voice_session(self.base, self.channel, "jarvis")
+        self.assertFalse(vs.peer_voice_live(self.base, self.channel,
+                                            "otherbot"))
+
+    def test_heartbeat_keeps_session_live(self):
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        vs.register_voice_session(self.base, self.channel, "jarvis")
+        # Age the peer's heartbeat past the stale window by hand, then
+        # confirm it is no longer live — and that a fresh heartbeat
+        # brings it back.
+        state = vs._load_voice_state(self.base)
+        channel = state["channels"][str(self.channel)]
+        channel["sessions"]["jarvis"]["heartbeat"] -= 60.0
+        vs._save_voice_state(self.base, state)
+        self.assertFalse(vs.peer_voice_live(self.base, self.channel,
+                                            "otherbot"))
+        vs.heartbeat_voice_session(self.base, self.channel, "jarvis")
+        self.assertTrue(vs.peer_voice_live(self.base, self.channel,
+                                           "otherbot"))
+
+    def test_floor_claim_prevents_overlap(self):
+        # Both sessions live, so the holder is live and its claim
+        # stands (a claim by a dead holder is stale and can be taken).
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        vs.register_voice_session(self.base, self.channel, "jarvis")
+        self.assertTrue(vs.claim_voice_floor(self.base, self.channel,
+                                             "otherbot"))
+        # The peer cannot claim while this bot holds the floor.
+        self.assertFalse(vs.claim_voice_floor(self.base, self.channel,
+                                              "jarvis"))
+        self.assertEqual(vs.voice_floor_holder(self.base, self.channel),
+                         "otherbot")
+        # Re-claiming by the holder is a no-op success.
+        self.assertTrue(vs.claim_voice_floor(self.base, self.channel,
+                                             "otherbot"))
+        vs.release_voice_floor(self.base, self.channel, "otherbot")
+        self.assertIsNone(vs.voice_floor_holder(self.base, self.channel))
+        self.assertTrue(vs.claim_voice_floor(self.base, self.channel,
+                                             "jarvis"))
+
+    def test_floor_stale_takeover(self):
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        vs.register_voice_session(self.base, self.channel, "jarvis")
+        vs.claim_voice_floor(self.base, self.channel, "otherbot")
+        state = vs._load_voice_state(self.base)
+        channel = state["channels"][str(self.channel)]
+        channel["floor"]["since"] -= 60.0
+        vs._save_voice_state(self.base, state)
+        self.assertTrue(vs.claim_voice_floor(self.base, self.channel,
+                                             "jarvis"))
+        self.assertEqual(vs.voice_floor_holder(self.base, self.channel),
+                         "jarvis")
+
+    def test_active_partner_round_trip(self):
+        self.assertIsNone(vs.get_active_partner(self.base, self.channel))
+        vs.set_active_partner(self.base, self.channel, "jarvis")
+        self.assertEqual(vs.get_active_partner(self.base, self.channel),
+                         "jarvis")
+        vs.set_active_partner(self.base, self.channel, "both")
+        self.assertEqual(vs.get_active_partner(self.base, self.channel),
+                         "both")
+
+    def test_peer_exchange_cap_and_reset(self):
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
+        for _ in range(vs.MAX_PEER_EXCHANGES):
+            self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel),
+                         vs.MAX_PEER_EXCHANGES)
+        # One more peer-triggered response is refused — the loop guard.
+        self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
+        # Ben speaking resets the count.
+        vs.reset_peer_exchanges(self.base, self.channel)
+        self.assertEqual(vs.peer_exchange_count(self.base, self.channel), 0)
+        self.assertTrue(vs.try_peer_exchange(self.base, self.channel))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

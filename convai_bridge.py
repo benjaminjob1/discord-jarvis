@@ -12,7 +12,7 @@ cannot start, and as the only path when this module is unavailable.
 Architecture (see spec §3.2):
   Discord voice (Opus 48 kHz stereo, DAVE-encrypted on the wire)
     -> VoiceRecvClient (DAVE-patched receive lib, see requirements.txt)
-    -> BridgeSink (Ben-only: every other speaker's audio is dropped)
+    -> BridgeSink (Ben + the peer bot; every other speaker's audio is dropped)
     -> DiscordAudioInterface: resample 48 kHz stereo -> 16 kHz mono,
        feed the SDK's input callback in 4000-sample (250 ms) chunks
     -> ElevenLabs AsyncConversation (official Python SDK)
@@ -62,13 +62,20 @@ enforced here with local counters in the bot's state file:
     asks Ben to confirm before starting ("yes" starts it anyway).
   * Auto-leave: Ben leaves the channel (60 s grace), or nobody speaks
     for 10 minutes.
-  * One live bot per channel (the bot Ben !joins is the live one).
-  * Ben-only hearing: only Ben's audio is forwarded to ElevenLabs.
+  * One live bot per channel when only one bot is joined; when BOTH
+    bots are joined, both sessions run and the voice-state file
+    (voice_state.py) coordinates them: peer hearing, named addressing,
+    the priority bot first on a both-address, continuity, a shared
+    voice floor, and a cap on consecutive peer-only exchanges.
+  * Hearing: Ben's audio plus the peer bot's audio is forwarded to
+    ElevenLabs; everyone else is dropped.
 
 The voice agent is a second brain (spec §4): it runs on ElevenLabs, not
-the OpenCode orchestrator — no /model, no fan-out, no bot-to-bot
-awareness, no inbox/outbox relay of its own. Transcripts flow back to
-the inbox so Muse sees the conversation afterwards. Voice<->text
+the OpenCode orchestrator — no /model, no fan-out, no inbox/outbox relay
+of its own. It does hear the other bot when both are live in a channel
+(voice_state.py), and the floor gate keeps the two from overlapping.
+Transcripts flow back to the inbox so Muse sees the conversation
+afterwards. Voice<->text
 sharing (6 Dec 2026): each turn is also written to the shared
 group-context file for the session's text channel (marked
 source="voice"), so the text bot can answer about the voice session;
@@ -99,6 +106,7 @@ from pathlib import Path
 import discord
 
 import botchat
+import voice_state
 
 log = logging.getLogger("convai")
 
@@ -132,6 +140,13 @@ WATCHDOG_INTERVAL_SECONDS = 30
 # so the retry is on the public method only — no private attributes.
 CONTEXT_RETRY_SECONDS = 0.5
 CONTEXT_TIMEOUT_SECONDS = 15.0
+# Two-bot voice (6 Dec 2026): the floor holder releases the floor
+# once its output has drained and it has been quiet this long; the
+# floor task ticks this often; the peer-live check is cached this
+# long (the voice state file is tiny, but output() runs per chunk).
+FLOOR_RELEASE_QUIET_SECONDS = 0.7
+FLOOR_TASK_INTERVAL_SECONDS = 0.2
+VOICE_PEER_CHECK_TTL_SECONDS = 2.0
 
 try:
     from elevenlabs.conversational_ai.conversation import AsyncAudioInterface
@@ -310,20 +325,32 @@ class DiscordAudioInterface(AsyncAudioInterface):
     agent's audio back into the channel.
 
     Input: the voice-recv sink calls feed_pcm() from the reader thread
-    (Ben-only — the sink drops everyone else first). A feeder task on the
-    event loop resamples to 16 kHz mono and calls the SDK's input
-    callback in 4000-sample chunks. Output: the SDK calls output() with
-    agent PCM (16 kHz mono); it is resampled to 48 kHz stereo and queued
-    into the PcmAudioSource. interrupt() flushes the queue so the agent
-    never talks over Ben with stale audio — it does NOT stop Discord
-    playback: the source pads silence while starved, so the stream
-    stays live and the next agent audio flows immediately. (Stopping
-    playback on interrupt was the 6 Dec silent-audio bug: nothing ever
-    restarted it, so queued agent audio was never heard.)
+    (Ben + the peer bot — the sink drops everyone else first). A feeder
+    task on the event loop resamples to 16 kHz mono and calls the SDK's
+    input callback in 4000-sample chunks. Output: the SDK calls
+    output() with agent PCM (16 kHz mono); it is resampled to 48 kHz
+    stereo and queued into the PcmAudioSource. interrupt() flushes the
+    queue so the agent never talks over Ben with stale audio — it does
+    NOT stop Discord playback: the source pads silence while starved,
+    so the stream stays live and the next agent audio flows
+    immediately. (Stopping playback on interrupt was the 6 Dec
+    silent-audio bug: nothing ever restarted it, so queued agent
+    audio was never heard.)
+
+    Two-bot voice (6 Dec 2026): when a peer session is live in the
+    same channel, output() is gated by the session (voice_output_action)
+    — "play" (feed the source), "buffer" (hold the response until the
+    floor frees), or "drop" (this bot was not addressed). The gate is
+    the only thing stopping two agents from speaking over each other:
+    the SDK has no listen-only mode, so the bridge enforces it at the
+    last mile. In single-bot mode the gate is skipped entirely and
+    output() behaves exactly as before.
     """
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop,
+                 session=None) -> None:
         self._loop = loop
+        self.session = session
         self._resampler = StreamingResampler()
         self._in_queue: asyncio.Queue = asyncio.Queue()
         self._in_buf = bytearray()
@@ -344,18 +371,58 @@ class DiscordAudioInterface(AsyncAudioInterface):
         self.output_errors = 0
         self.interrupt_calls = 0
         self._first_output_logged = False
+        # Turn speaker attribution (6 Dec 2026, bot-to-bot voice):
+        # frames fed per speaker since the last user transcript, so
+        # the session can tell a Ben turn from a peer turn.
+        self._turn_frames = {"ben": 0, "peer": 0}
+        # Gated output (6 Dec 2026, two-bot voice): agent audio held
+        # back by the floor gate, in raw 16 kHz mono (resampled on
+        # flush, same as _play).
+        self._gated_buf = bytearray()
+        self.gated_dropped_chunks = 0
+        self.gated_buffered_chunks = 0
+        self.gated_flushed_chunks = 0
 
     @property
     def source(self) -> PcmAudioSource:
         return self._source
 
-    def feed_pcm(self, pcm: bytes) -> None:
-        """Hand one 20 ms Discord frame to the feeder (reader thread)."""
+    @property
+    def gated_bytes(self) -> int:
+        return len(self._gated_buf)
+
+    def take_gated(self) -> bytes:
+        """Take the buffered gated audio (and clear the buffer)."""
+        out = bytes(self._gated_buf)
+        self._gated_buf.clear()
+        return out
+
+    def drop_gated(self) -> int:
+        """Discard the buffered gated audio (superseded by a new
+        turn). Returns the bytes dropped."""
+        dropped = len(self._gated_buf)
+        self._gated_buf.clear()
+        return dropped
+
+    def attribute_turn(self) -> str:
+        """The speaker of the turn that just ended, by frame majority
+        since the last transcript: "ben" or "peer". Resets the counts.
+        Ties go to Ben (a mixed turn is usually Ben interrupting)."""
+        ben = self._turn_frames.get("ben", 0)
+        peer = self._turn_frames.get("peer", 0)
+        self._turn_frames = {"ben": 0, "peer": 0}
+        return "peer" if peer > ben else "ben"
+
+    def feed_pcm(self, pcm: bytes, speaker: str = "ben") -> None:
+        """Hand one 20 ms Discord frame to the feeder (reader thread).
+        `speaker` is "ben" or "peer" (the sink tags it)."""
         if not self._running:
             self.frames_dropped_not_running += 1
             return
         self.frames_received += 1
         self.last_frame_at = time.monotonic()
+        if speaker in self._turn_frames:
+            self._turn_frames[speaker] += 1
         self._loop.call_soon_threadsafe(self._in_queue.put_nowait, pcm)
 
     async def start(self, input_callback) -> None:
@@ -372,6 +439,7 @@ class DiscordAudioInterface(AsyncAudioInterface):
 
     async def stop(self) -> None:
         self._running = False
+        self._gated_buf.clear()
         if self._feeder_task is not None:
             self._feeder_task.cancel()
             try:
@@ -384,6 +452,12 @@ class DiscordAudioInterface(AsyncAudioInterface):
     async def output(self, audio: bytes) -> None:
         """Agent audio (16 kHz mono) -> 48 kHz stereo -> playback queue.
 
+        In two-bot mode the session gates every chunk (voice_output_action):
+        "play" feeds the source, "buffer" holds it for the floor, "drop"
+        discards it (this bot was not addressed). In single-bot mode —
+        or with no session attached (tests, legacy callers) — the audio
+        plays immediately, exactly as before.
+
         Counts every call: the first call of a session is logged (bytes
         in/out + source buffered) so a live test proves the SDK actually
         delivered agent audio — is_playing=True alone proves nothing,
@@ -391,6 +465,40 @@ class DiscordAudioInterface(AsyncAudioInterface):
         """
         self.output_calls += 1
         self.output_bytes_in += len(audio)
+        session = self.session
+        if session is not None:
+            try:
+                peer_live = session.voice_peer_live()
+            except Exception:  # noqa: BLE001 - a failed check is single-bot
+                peer_live = False
+            if peer_live:
+                try:
+                    action = await session.voice_output_action(audio)
+                except Exception as exc:  # noqa: BLE001 - never break the SDK loop
+                    log.warning("Voice output gate failed: %s", exc)
+                    action = "play"
+                if action == "play":
+                    await self._play(audio)
+                elif action == "buffer":
+                    self._gated_buf.extend(audio)
+                    self.gated_buffered_chunks += 1
+                    if len(self._gated_buf) > voice_state.GATED_BUFFER_MAX_BYTES:
+                        log.warning("ConvAI gated buffer over cap (%d bytes) — "
+                                    "dropping the held response",
+                                    len(self._gated_buf))
+                        self._gated_buf.clear()
+                        self.gated_dropped_chunks += 1
+                else:  # "drop"
+                    self.gated_dropped_chunks += 1
+                return
+        await self._play(audio)
+
+    async def _play(self, audio: bytes) -> None:
+        """Resample agent audio (16 kHz mono) to 48 kHz stereo and feed
+        the playback source. The first call of a session is logged, so
+        a live test proves the SDK delivered agent audio. Also tells
+        the session the audio reached the channel, so it can record
+        the pending response (a response is only recorded once heard)."""
         try:
             upsampled = self._resampler.upsample(audio)
         except Exception as exc:  # noqa: BLE001 - never break the SDK loop
@@ -405,6 +513,12 @@ class DiscordAudioInterface(AsyncAudioInterface):
                      "source buffered=%.0f ms (calls=%d)",
                      len(audio), len(upsampled),
                      self._source.buffered_ms(), self.output_calls)
+        session = self.session
+        if session is not None:
+            try:
+                session.note_audio_played()
+            except Exception:  # noqa: BLE001 - recording must never break audio
+                pass
 
     async def interrupt(self) -> None:
         """Server interruption: drop queued agent audio.
@@ -834,12 +948,17 @@ def install_dave_transition_hook(vc):
 
 
 def make_bridge_sink(session) -> object:
-    """voice-recv sink that feeds the bridge. Ben-only: every other
-    speaker (including the other bot and this bot itself) is dropped
-    before any audio reaches ElevenLabs. The sink holds the SESSION, not
+    """voice-recv sink that feeds the bridge. Two speakers are
+    forwarded (6 Dec 2026, bot-to-bot voice): Ben and the other bot
+    (matched by `bot.other_bot_id` — never a name search). Everyone
+    else is dropped before any audio reaches ElevenLabs. A bot never
+    receives its own audio back from Discord, so no self-echo
+    handling is needed. Each frame is tagged with its speaker so the
+    session can attribute a turn (Ben turn vs peer turn) for
+    addressing and the loop guard. The sink holds the SESSION, not
     the audio interface: on a reconnect the session swaps in a fresh
-    interface and the sink follows it automatically. Import is lazy so
-    this module loads when voice-recv is absent; callers check
+    interface and the sink follows it automatically. Import is lazy
+    so this module loads when voice-recv is absent; callers check
     convai_available()."""
     from discord.ext import voice_recv
 
@@ -851,11 +970,17 @@ def make_bridge_sink(session) -> object:
             try:
                 if user is None or not getattr(data, "pcm", None):
                     return
-                if str(getattr(user, "id", "")) != str(session.bot.ben_id):
+                uid = str(getattr(user, "id", ""))
+                if uid == str(session.bot.ben_id):
+                    speaker = "ben"
+                elif uid == str(getattr(
+                        session.bot, "other_bot_id", "") or ""):
+                    speaker = "peer"
+                else:
                     return
                 iface = session.interface
                 if iface is not None:
-                    iface.feed_pcm(data.pcm)
+                    iface.feed_pcm(data.pcm, speaker)
             except Exception as exc:  # noqa: BLE001 - never kill the reader
                 log.warning("Bridge sink write failed: %s", exc)
 
@@ -967,6 +1092,303 @@ class ConvaiSession:
         # at all — read at stop() for the one-line audio summary.
         self._user_transcript_seen = False
         self._agent_response_count = 0
+        # Two-bot voice (6 Dec 2026): the turn the session is currently
+        # answering, and whether it should answer it. _turn_speaker is
+        # "ben", "peer" or None (greeting — no transcript yet);
+        # _turn_disposition is "answer", "answer_both", "silent" or
+        # "undecided". _turn_decided_at timestamps the decision (the
+        # both-order delay is measured from it).
+        self._turn_speaker: str | None = None
+        self._turn_disposition = "undecided"
+        self._turn_decided_at = 0.0
+        # The voice floor (voice_state.py): True while this session
+        # holds it. Released by the floor task when output drains +
+        # the session has been quiet; also released on stop().
+        self._floor_held = False
+        # Last time agent audio reached the channel (fed to the
+        # source): the floor task's quiet measurement.
+        self._last_output_at = 0.0
+        # Deferred agent-response recording (6 Dec 2026): a response
+        # is recorded in the inbox / group context only once its audio
+        # is actually played — a response the gate drops (not
+        # addressed to this bot) must never appear as if Ben heard it.
+        self._pending_spoken: str | None = None
+        self._pending_spoken_recorded = False
+        # Loop-guard bookkeeping: whether the current response already
+        # counted toward the peer-exchange cap, and whether a
+        # correction was already sent for it (one correction per
+        # response, never one per audio chunk).
+        self._peer_exchange_counted_for_response = False
+        self._correction_sent_for_response = False
+        # Floor task (6 Dec 2026): heartbeat, floor release, gated
+        # flush, peer-appearance context. None when not running.
+        self._floor_task: asyncio.Task | None = None
+        # Peer-live cache (voice_peer_live): (timestamp, value). The
+        # voice state file is read at most once per TTL.
+        self._peer_live_cache: tuple[float, bool] = (0.0, False)
+        # Peer-awareness context: which peer's name the agent was
+        # already told about (None until told), so it is sent once
+        # per peer, not on every floor-task tick.
+        self._peer_context_sent_for: str | None = None
+        self._last_peer_check_at = 0.0
+
+    # -- two-bot voice helpers (6 Dec 2026) -----------------------------
+
+    def voice_peer_live(self) -> bool:
+        """True when the other bot has a live voice session in this
+        channel (cached VOICE_PEER_CHECK_TTL_SECONDS). The output gate
+        calls this per chunk; the cache keeps the voice state file
+        read at most once per TTL."""
+        now = time.monotonic()
+        cached_at, value = self._peer_live_cache
+        if now - cached_at < VOICE_PEER_CHECK_TTL_SECONDS:
+            return value
+        try:
+            value = voice_state.peer_voice_live(
+                self._bridge_dir(), self.channel.id,
+                getattr(self.bot, "bot_name", ""))
+        except Exception:  # noqa: BLE001 - a failed check is single-bot
+            value = False
+        self._peer_live_cache = (now, value)
+        return value
+
+    def _is_priority_bot(self) -> bool:
+        """True when this bot is the channel's priority bot for a
+        both-addressed turn (priority "both" counts for everyone)."""
+        try:
+            priority = botchat.priority_setting(
+                self._bridge_dir(), self.text_channel.id)
+        except Exception:  # noqa: BLE001 - fall back to the default
+            priority = botchat.PRIORITY_DEFAULT
+        return priority in ("both", getattr(self.bot, "bot_name", ""))
+
+    def _peer_context_line(self) -> str:
+        """The peer-awareness line for a contextual update, or "" when
+        no peer session is live. Sent once per peer (at session start
+        and again when a peer appears mid-session)."""
+        try:
+            peers = voice_state.live_voice_sessions(
+                self._bridge_dir(), self.channel.id)
+        except Exception:  # noqa: BLE001 - no peer line without a read
+            return ""
+        mine = getattr(self.bot, "bot_name", "")
+        others = [p for p in peers if p != mine]
+        if not others:
+            return ""
+        other = getattr(self.bot, "other_display", "the other bot")
+        return (
+            f"You are in a Discord voice channel with Ben and {other}. "
+            f"{other} is the other bot here — when you hear a second voice, "
+            f"that is {other}, not Ben. Ben may address one of you by name; "
+            f"when he names the other bot, stay silent and let the other "
+            f"bot answer. When Ben addresses you both, take turns — the "
+            f"priority bot speaks first — and never talk over each other."
+        )
+
+    async def _send_voice_correction(self, reason: str) -> None:
+        """Tell the agent a response it generated was never heard
+        (dropped by the gate, superseded by a new turn, or cut off by
+        the loop guard), so its next reply is grounded in what Ben
+        actually heard. Best effort — a failed send is ignored."""
+        if self.conversation is None or not self.live:
+            return
+        text = (
+            "A note about the voice call: a response you just generated "
+            f"was not played out loud ({reason}), so Ben did not hear it. "
+            "Do not refer to it, and do not repeat it — carry on from "
+            "what Ben actually heard."
+        )
+        try:
+            await self.conversation.send_contextual_update(text)
+        except Exception as exc:  # noqa: BLE001 - correction is best effort
+            log.debug("ConvAI voice correction failed: %s", exc)
+
+    def _release_floor(self) -> None:
+        """Give the voice floor back (idempotent)."""
+        if not self._floor_held:
+            return
+        self._floor_held = False
+        try:
+            voice_state.release_voice_floor(
+                self._bridge_dir(), self.channel.id,
+                getattr(self.bot, "bot_name", ""))
+        except Exception:  # noqa: BLE001 - floor state is best effort
+            pass
+
+    def _record_pending_spoken(self) -> None:
+        """Record the pending agent response in the inbox and the
+        group context — the moment its audio is first played. A
+        response is recorded at most once; nothing is recorded when
+        nothing is pending."""
+        text = self._pending_spoken
+        if not text or self._pending_spoken_recorded:
+            return
+        self._pending_spoken_recorded = True
+        try:
+            self.bot.append_voice_reply(self.where, text)
+        except Exception as exc:  # noqa: BLE001 - inbox is best effort
+            log.warning("Inbox append (agent response) failed: %s", exc)
+        self._record_voice_turn(self._display_name(), text)
+
+    def note_audio_played(self) -> None:
+        """Agent audio reached the channel: update the floor quiet
+        clock and record the pending response (once per response).
+        Called by the audio interface on every played chunk."""
+        self._last_output_at = time.monotonic()
+        self._record_pending_spoken()
+
+    async def voice_output_action(self, audio: bytes) -> str:
+        """Gate one agent-audio chunk in two-bot mode: "play" (feed the
+        source), "buffer" (hold it until the floor frees) or "drop"
+        (this bot was not addressed). Called by the audio interface
+        only when a peer session is live; single-bot mode never reaches
+        here. The gate is the enforcement point for addressing,
+        continuity and turn-taking: the SDK has no listen-only mode,
+        so the bridge drops or buffers at the last mile instead."""
+        # Loop guard: a response triggered by the peer's voice counts
+        # toward the peer-exchange cap (once per response, not per
+        # chunk). When the cap is hit, both agents stay silent until
+        # Ben speaks again — the cap is the backstop against an
+        # endless bot-to-bot exchange.
+        if self._turn_speaker == "peer" \
+                and not self._peer_exchange_counted_for_response:
+            self._peer_exchange_counted_for_response = True
+            if not voice_state.try_peer_exchange(
+                    self._bridge_dir(), self.channel.id):
+                log.info("ConvAI voice loop guard: peer-exchange cap "
+                         "(%d) reached — staying silent",
+                         voice_state.MAX_PEER_EXCHANGES)
+                if not self._correction_sent_for_response:
+                    self._correction_sent_for_response = True
+                    await self._send_voice_correction(
+                        "the bot-to-bot exchange cap was reached")
+                return "drop"
+        disposition = self._turn_disposition
+        if disposition == "silent":
+            if not self._correction_sent_for_response:
+                self._correction_sent_for_response = True
+                await self._send_voice_correction(
+                    "Ben was addressing the other bot")
+            return "drop"
+        if disposition == "answer_both" and not self._is_priority_bot():
+            # Both addressed: the non-priority bot waits out the order
+            # delay so the priority bot speaks first.
+            if time.monotonic() - self._turn_decided_at \
+                    < voice_state.BOTH_ORDER_DELAY_SECONDS:
+                return "buffer"
+        if self._floor_held:
+            return "play"
+        if voice_state.claim_voice_floor(
+                self._bridge_dir(), self.channel.id,
+                getattr(self.bot, "bot_name", "")):
+            self._floor_held = True
+            return "play"
+        if disposition == "undecided":
+            # The greeting, and the peer already holds the floor (both
+            # bots joined at once): drop it rather than buffer it —
+            # Ben already heard the other bot's greeting.
+            if not self._correction_sent_for_response:
+                self._correction_sent_for_response = True
+                await self._send_voice_correction(
+                    "your greeting was not played because the other "
+                    "bot greeted first")
+            return "drop"
+        return "buffer"
+
+    async def _maybe_flush_gated(self) -> None:
+        """Play buffered gated audio once the floor is free (and, for
+        the non-priority bot on a both-address, once the order delay
+        has elapsed). Called from the floor task."""
+        iface = self.interface
+        if iface is None or iface.gated_bytes <= 0:
+            return
+        holder = voice_state.voice_floor_holder(
+            self._bridge_dir(), self.channel.id)
+        mine = getattr(self.bot, "bot_name", "")
+        if holder is not None and holder != mine:
+            return
+        if self._turn_disposition == "answer_both" \
+                and not self._is_priority_bot() \
+                and time.monotonic() - self._turn_decided_at \
+                < voice_state.BOTH_ORDER_DELAY_SECONDS:
+            return
+        if not self._floor_held:
+            if not voice_state.claim_voice_floor(
+                    self._bridge_dir(), self.channel.id, mine):
+                return
+            self._floor_held = True
+        audio = iface.take_gated()
+        if audio:
+            self.interface.gated_flushed_chunks += 1
+            await iface._play(audio)
+
+    async def _maybe_send_peer_context(self) -> None:
+        """Tell the agent about the peer bot when one appears
+        mid-session (checked at most every 5 s, sent once per peer).
+        The session-start context already covers a peer that was live
+        at start."""
+        if self.conversation is None or not self.live:
+            return
+        now = time.monotonic()
+        if now - self._last_peer_check_at < 5.0:
+            return
+        self._last_peer_check_at = now
+        try:
+            peers = voice_state.live_voice_sessions(
+                self._bridge_dir(), self.channel.id)
+        except Exception:  # noqa: BLE001 - peer check is best effort
+            return
+        mine = getattr(self.bot, "bot_name", "")
+        others = [p for p in peers if p != mine]
+        if not others:
+            return
+        peer = others[0]
+        if self._peer_context_sent_for == peer:
+            return
+        self._peer_context_sent_for = peer
+        line = self._peer_context_line()
+        if not line:
+            return
+        try:
+            await self.conversation.send_contextual_update(line)
+            log.info("ConvAI peer-awareness context sent (%s)",
+                     getattr(self.bot, "other_display", "the other bot"))
+        except Exception as exc:  # noqa: BLE001 - context is best effort
+            log.debug("ConvAI peer context failed: %s", exc)
+
+    async def _floor_loop(self) -> None:
+        """Two-bot voice housekeeping, every FLOOR_TASK_INTERVAL_SECONDS
+        while live: heartbeat the session registry (so the peer sees
+        this session), release the floor once output has drained and
+        the session has been quiet, flush gated audio, and tell the
+        agent about a peer that appeared mid-session. Stops when the
+        session ends (cancelled by stop())."""
+        last_heartbeat = 0.0
+        while self.live:
+            try:
+                await asyncio.sleep(FLOOR_TASK_INTERVAL_SECONDS)
+                if not self.live:
+                    return
+                now = time.monotonic()
+                if now - last_heartbeat >= voice_state.PEER_HEARTBEAT_SECONDS:
+                    last_heartbeat = now
+                    try:
+                        voice_state.heartbeat_voice_session(
+                            self._bridge_dir(), self.channel.id,
+                            getattr(self.bot, "bot_name", ""))
+                    except Exception:  # noqa: BLE001 - heartbeat is best effort
+                        pass
+                if self._floor_held and self.interface is not None:
+                    if self.interface.source.buffered_ms() <= 0 \
+                            and now - self._last_output_at \
+                            >= FLOOR_RELEASE_QUIET_SECONDS:
+                        self._release_floor()
+                await self._maybe_flush_gated()
+                await self._maybe_send_peer_context()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001 - the loop must keep ticking
+                log.warning("ConvAI floor task error: %s", exc)
 
     @property
     def where(self) -> str:
@@ -1009,32 +1431,116 @@ class ConvaiSession:
             log.warning("Voice-turn record failed: %s", exc)
 
     async def _on_user_transcript(self, text: str) -> None:
+        """A speaker's turn was transcribed. Attribute it (Ben or the
+        peer bot, by frame majority since the last transcript) and
+        decide whether this bot should answer it — the voice parity
+        of the text addressing rules (voice_state.decide_voice_turn):
+        named addressing, both-address, and continuity with the
+        active partner. Ben turns reset the peer-exchange cap; peer
+        turns are answered only when the active partner is "both"
+        (a peer turn is never a fresh address). A new turn supersedes
+        any gated (buffered, unplayed) response to the previous turn:
+        it is dropped and the agent is corrected, so it never refers
+        to a response Ben did not hear."""
         if not text or not text.strip():
             return
+        text = text.strip()
         self._user_transcript_seen = True
         self.last_user_at = time.monotonic()
-        try:
-            from addressing import detect_tell_muse
-            if detect_tell_muse(text):
-                log.info("Tell-Muse request via voice call — relayed in inbox")
-        except Exception:  # noqa: BLE001 - addressing import is best-effort
-            pass
-        try:
-            self.bot.append_voice_transcript(self.where, text.strip())
-        except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
-            log.warning("Inbox append (user transcript) failed: %s", exc)
-        self._record_voice_turn("Ben", text.strip())
+        speaker = "ben"
+        if self.interface is not None:
+            try:
+                speaker = self.interface.attribute_turn()
+            except Exception:  # noqa: BLE001 - a failed read is a Ben turn
+                speaker = "ben"
+        self._turn_speaker = speaker
+        # A new turn supersedes a gated response to the previous turn.
+        if self.interface is not None and self.interface.gated_bytes > 0:
+            dropped = self.interface.drop_gated()
+            if dropped > 0:
+                log.info("ConvAI gated response superseded by a new "
+                         "turn — dropping %d bytes", dropped)
+                self._pending_spoken = None
+                self._pending_spoken_recorded = False
+                self._correction_sent_for_response = False
+                await self._send_voice_correction(
+                    "a new turn arrived before your previous response "
+                    "was played")
+        if speaker == "ben":
+            voice_state.reset_peer_exchanges(
+                self._bridge_dir(), self.channel.id)
+            try:
+                priority = botchat.priority_setting(
+                    self._bridge_dir(), self.text_channel.id)
+            except Exception:  # noqa: BLE001 - fall back to the default
+                priority = botchat.PRIORITY_DEFAULT
+            my_bot = getattr(self.bot, "bot_name", "")
+            other_bot = voice_state.other_bot_name(my_bot)
+            # Both sides get the voice aliases (voice_state.py): the
+            # other bot's names need them too — when Ben says "Neon",
+            # this bot must recognise it as the OTHER bot, or
+            # continuity would make it answer as well.
+            my_names = voice_state.voice_names(
+                my_bot, getattr(self.bot, "address_names", ()))
+            other_names = voice_state.voice_names(
+                other_bot, getattr(self.bot, "other_address_names", ()))
+            disposition, new_partner = voice_state.decide_voice_turn(
+                text, my_names, other_names,
+                voice_state.get_active_partner(
+                    self._bridge_dir(), self.channel.id),
+                priority, my_bot, other_bot)
+            self._turn_disposition = disposition
+            self._turn_decided_at = time.monotonic()
+            if new_partner:
+                voice_state.set_active_partner(
+                    self._bridge_dir(), self.channel.id, new_partner)
+            try:
+                from addressing import detect_tell_muse
+                if detect_tell_muse(text):
+                    log.info("Tell-Muse request via voice call — relayed in inbox")
+            except Exception:  # noqa: BLE001 - addressing import is best-effort
+                pass
+            try:
+                self.bot.append_voice_transcript(self.where, text)
+            except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+                log.warning("Inbox append (user transcript) failed: %s", exc)
+            self._record_voice_turn("Ben", text)
+        else:
+            # A peer turn: answered only when the active partner is
+            # "both" (both bots addressed). Anything else, this bot
+            # stays silent — the peer is talking to the other bot, or
+            # to Ben while this bot is not the active partner.
+            partner = voice_state.get_active_partner(
+                self._bridge_dir(), self.channel.id)
+            self._turn_disposition = (
+                "answer_both" if partner == "both" else "silent")
+            self._turn_decided_at = time.monotonic()
+            other = getattr(self.bot, "other_display", "the other bot")
+            try:
+                self.bot.append_voice_transcript(
+                    self.where, text, speaker=other,
+                    speaker_id=str(getattr(
+                        self.bot, "other_bot_id", "") or ""))
+            except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
+                log.warning("Inbox append (peer transcript) failed: %s", exc)
+            self._record_voice_turn(other, text)
 
     async def _on_agent_response(self, text: str) -> None:
+        """The agent generated a response. It is NOT recorded yet:
+        recording is deferred until its audio is actually played
+        (note_audio_played, via the audio interface). A response the
+        output gate drops — this bot was not addressed — must never
+        appear in the inbox or the group context as if Ben heard it.
+        Single-bot mode plays every response, so nothing changes
+        there: the recording still happens, at play time."""
         if not text or not text.strip():
             return
         self._agent_response_count += 1
         self.last_agent_at = time.monotonic()
-        try:
-            self.bot.append_voice_reply(self.where, text.strip())
-        except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
-            log.warning("Inbox append (agent response) failed: %s", exc)
-        self._record_voice_turn(self._display_name(), text.strip())
+        self._pending_spoken = text.strip()
+        self._pending_spoken_recorded = False
+        self._peer_exchange_counted_for_response = False
+        self._correction_sent_for_response = False
 
     async def _on_agent_response_correction(self, original: str,
                                             corrected: str) -> None:
@@ -1100,7 +1606,7 @@ class ConvaiSession:
         from elevenlabs.conversational_ai.conversation import AsyncConversation
         client = ElevenLabs(api_key=elevenlabs_api_key())
         loop = asyncio.get_running_loop()
-        self.interface = DiscordAudioInterface(loop)
+        self.interface = DiscordAudioInterface(loop, session=self)
         return AsyncConversation(
             client=client,
             agent_id=self.agent_id,
@@ -1154,6 +1660,14 @@ class ConvaiSession:
                     self.bot, "other_display", other_keys[0])
             block = botchat.thread_context_text(
                 self._bridge_dir(), chat_id, display_names=names)
+            # Two-bot voice (6 Dec 2026): when a peer session is
+            # already live, the agent is told about it up front, so it
+            # knows the second voice is the other bot, not Ben.
+            peer_line = self._peer_context_line()
+            if peer_line:
+                self._peer_context_sent_for = voice_state.other_bot_name(
+                    getattr(self.bot, "bot_name", ""))
+                block = (block + "\n\n" + peer_line) if block else peer_line
             if not block:
                 return
             deadline = time.monotonic() + CONTEXT_TIMEOUT_SECONDS
@@ -1328,6 +1842,16 @@ class ConvaiSession:
         self.last_user_at = self.start_time
         self.bot.convai_session = self
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        # Two-bot voice (6 Dec 2026): register this session so the
+        # peer bot can see it, and start the floor task (heartbeat,
+        # floor release, gated flush, peer context).
+        try:
+            voice_state.register_voice_session(
+                self._bridge_dir(), self.channel.id,
+                getattr(self.bot, "bot_name", ""))
+        except Exception:  # noqa: BLE001 - registry is best effort
+            pass
+        self._floor_task = asyncio.create_task(self._floor_loop())
         # Hand the agent the recent text thread (non-blocking).
         self._maybe_send_session_context()
         log.info("ConvAI session live in %s (agent %s)", self.where, self.agent_id)
@@ -1341,6 +1865,16 @@ class ConvaiSession:
 
     async def _disconnect_only(self) -> None:
         """Tear down the voice client without touching counters/inbox."""
+        # Two-bot voice (6 Dec 2026): unregister the session and give
+        # the floor back (idempotent — a start failure calls this
+        # before the session was ever registered).
+        self._release_floor()
+        try:
+            voice_state.unregister_voice_session(
+                self._bridge_dir(), self.channel.id,
+                getattr(self.bot, "bot_name", ""))
+        except Exception:  # noqa: BLE001 - registry is best effort
+            pass
         vc, self.vc = self.vc, None
         if vc is not None:
             try:
@@ -1400,15 +1934,26 @@ class ConvaiSession:
                 "source buffered at stop=%.0f ms, input "
                 "frames_received=%d, dropped_not_running=%d, "
                 "last_frame_age=%s, user_transcript=%s, "
-                "agent_responses=%d, sent %s, dave [%s], "
+                "agent_responses=%d, gated dropped=%d, "
+                "gated buffered=%d chunks, gated flushed=%d chunks, "
+                "floor_held=%s, sent %s, dave [%s], "
                 "dave_hook %s",
                 duration, iface.output_calls, iface.output_bytes_in,
                 iface.output_bytes_out, iface.output_errors,
                 iface.interrupt_calls, iface.source.buffered_ms(),
                 iface.frames_received, iface.frames_dropped_not_running,
                 last_frame_age, self._user_transcript_seen,
-                self._agent_response_count, send_summary, dave_detail,
+                self._agent_response_count, iface.gated_dropped_chunks,
+                iface.gated_buffered_chunks, iface.gated_flushed_chunks,
+                self._floor_held, send_summary, dave_detail,
                 hook_summary)
+        if self._floor_task is not None:
+            self._floor_task.cancel()
+            try:
+                await self._floor_task
+            except asyncio.CancelledError:
+                pass
+            self._floor_task = None
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             try:
