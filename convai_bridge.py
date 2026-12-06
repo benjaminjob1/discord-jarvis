@@ -303,6 +303,16 @@ class DiscordAudioInterface(AsyncAudioInterface):
         self.frames_received = 0
         self.frames_dropped_not_running = 0
         self.last_frame_at: float | None = None
+        # Output-side counters (6 Dec 2026): is_playing=True proves
+        # nothing — the source pads silence when starved — so the only
+        # proof agent audio flowed is these counters + the first-output
+        # log. Read at session stop for the one-line audio summary.
+        self.output_calls = 0
+        self.output_bytes_in = 0
+        self.output_bytes_out = 0
+        self.output_errors = 0
+        self.interrupt_calls = 0
+        self._first_output_logged = False
 
     @property
     def source(self) -> PcmAudioSource:
@@ -341,11 +351,29 @@ class DiscordAudioInterface(AsyncAudioInterface):
         self._source.finish()
 
     async def output(self, audio: bytes) -> None:
-        """Agent audio (16 kHz mono) -> 48 kHz stereo -> playback queue."""
+        """Agent audio (16 kHz mono) -> 48 kHz stereo -> playback queue.
+
+        Counts every call: the first call of a session is logged (bytes
+        in/out + source buffered) so a live test proves the SDK actually
+        delivered agent audio — is_playing=True alone proves nothing,
+        the source pads silence when starved.
+        """
+        self.output_calls += 1
+        self.output_bytes_in += len(audio)
         try:
-            self._source.feed(self._resampler.upsample(audio))
+            upsampled = self._resampler.upsample(audio)
         except Exception as exc:  # noqa: BLE001 - never break the SDK loop
+            self.output_errors += 1
             log.warning("Agent audio resample failed: %s", exc)
+            return
+        self.output_bytes_out += len(upsampled)
+        self._source.feed(upsampled)
+        if not self._first_output_logged:
+            self._first_output_logged = True
+            log.info("ConvAI first agent audio: in=%d bytes, out=%d bytes, "
+                     "source buffered=%.0f ms (calls=%d)",
+                     len(audio), len(upsampled),
+                     self._source.buffered_ms(), self.output_calls)
 
     async def interrupt(self) -> None:
         """Server interruption: drop queued agent audio.
@@ -354,7 +382,14 @@ class DiscordAudioInterface(AsyncAudioInterface):
         while starved, so the stream stays live and the agent's next
         audio flows straight through. Stopping playback here used to
         leave the session silently deaf (nothing restarted it).
+        An interrupt clears the queue, so it is logged with how much
+        audio it dropped — an interrupt landing on the greeting is a
+        prime suspect when Ben hears nothing.
         """
+        self.interrupt_calls += 1
+        log.info("ConvAI interrupt: clearing %.0f ms of queued agent "
+                 "audio (output calls=%d)",
+                 self._source.buffered_ms(), self.output_calls)
         self._source.clear()
 
     async def _feeder_loop(self) -> None:
@@ -501,6 +536,10 @@ class ConvaiSession:
         self._ben_gone_since: float | None = None
         self._reconnect_tried = False
         self._ended = False
+        # Audio verdict (6 Dec 2026): whether the agent/user were heard
+        # at all — read at stop() for the one-line audio summary.
+        self._user_transcript_seen = False
+        self._agent_response_count = 0
 
     @property
     def where(self) -> str:
@@ -519,6 +558,7 @@ class ConvaiSession:
     async def _on_user_transcript(self, text: str) -> None:
         if not text or not text.strip():
             return
+        self._user_transcript_seen = True
         self.last_user_at = time.monotonic()
         try:
             from addressing import detect_tell_muse
@@ -534,6 +574,7 @@ class ConvaiSession:
     async def _on_agent_response(self, text: str) -> None:
         if not text or not text.strip():
             return
+        self._agent_response_count += 1
         self.last_agent_at = time.monotonic()
         try:
             self.bot.append_voice_reply(self.where, text.strip())
@@ -751,6 +792,36 @@ class ConvaiSession:
             return "Left the voice channel."
         self._ended = True
         self.live = False
+        # Audio verdict (6 Dec 2026): one line that settles the next
+        # live test. Captured before teardown — interface.stop() and
+        # end_session() would destroy the counters. How to read it:
+        # output calls=0 despite greeting text in the inbox -> the SDK
+        # never delivered agent audio (server sent none, or the
+        # interrupt guard dropped it); output calls>0 with bytes out
+        # but Ben heard nothing -> the fault is downstream of the
+        # source (VoiceRecvClient send path / Discord / Ben's client);
+        # interrupts>0 -> an interruption cleared the queued greeting;
+        # frames_received=0 despite Ben speaking -> the receive path
+        # never got packets (DAVE, see spec §2).
+        iface = self.interface
+        if iface is not None:
+            last_frame_age = ("none" if iface.last_frame_at is None
+                              else f"{time.monotonic() - iface.last_frame_at:.1f}s")
+            duration = (0.0 if self.start_time is None
+                        else time.monotonic() - self.start_time)
+            log.info(
+                "ConvAI session audio summary: duration=%.0fs, output "
+                "calls=%d, bytes in=%d/out=%d, errors=%d, interrupts=%d, "
+                "source buffered at stop=%.0f ms, input "
+                "frames_received=%d, dropped_not_running=%d, "
+                "last_frame_age=%s, user_transcript=%s, "
+                "agent_responses=%d",
+                duration, iface.output_calls, iface.output_bytes_in,
+                iface.output_bytes_out, iface.output_errors,
+                iface.interrupt_calls, iface.source.buffered_ms(),
+                iface.frames_received, iface.frames_dropped_not_running,
+                last_frame_age, self._user_transcript_seen,
+                self._agent_response_count)
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             try:

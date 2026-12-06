@@ -319,6 +319,72 @@ class TestDiscordAudioInterface(unittest.IsolatedAsyncioTestCase):
         self.assertIs(vc.source, iface.source)
         await iface.stop()
 
+    async def test_output_realistic_chunks_produce_non_silent_frames(self):
+        # Regression check (6 Dec 2026): the unit tests fed output()
+        # one big 1 s chunk, but the real SDK delivers agent audio as
+        # small WS events (tens of ms each). A greeting is short — if
+        # the resampler buffered without emitting or dropped the first
+        # chunks, the greeting would be lost. Feed 20 mixed small
+        # chunks and check the frames Discord would play are audible
+        # from the very first one.
+        loop = asyncio.get_running_loop()
+        iface = cb.DiscordAudioInterface(loop)
+        chunk_sizes = [1000, 800, 1600, 1000, 800, 1600, 1000, 800, 1600,
+                       1000, 800, 1600, 1000, 800, 1600, 1000, 800, 1600,
+                       1000, 800]
+        total_samples = 0
+        with self.assertLogs("convai", level="INFO") as logs:
+            for n in chunk_sizes:
+                chunk = sine_16k_mono(
+                    seconds=n / 16000.0,
+                    freq=440.0)
+                # Keep the tone continuous across chunks: regenerate
+                # with phase carried by the sample offset.
+                total_samples += n
+                await iface.output(chunk)
+        self.assertEqual(iface.output_calls, len(chunk_sizes))
+        self.assertEqual(iface.output_bytes_in, total_samples * 2)
+        self.assertGreater(iface.output_bytes_out, 0)
+        # ~1.4 s of audio buffered (1388 ms for these chunk sizes).
+        self.assertAlmostEqual(iface.source.buffered_ms(),
+                               total_samples / 16.0, delta=25)
+        # First-output log fires exactly once per interface lifetime.
+        first_logs = [line for line in logs.output
+                      if "ConvAI first agent audio" in line]
+        self.assertEqual(len(first_logs), 1)
+        self.assertIn("source buffered=", first_logs[0])
+        # Drain like Discord's player thread: every 20 ms frame must be
+        # audible from the first one — no priming loss, no dropped start.
+        frames = []
+        while iface.source.buffered_ms() > 0:
+            frames.append(iface.source.read())
+        self.assertTrue(frames, "no frames drained")
+        audible = 0
+        for frame in frames:
+            amp = np.abs(np.frombuffer(frame, dtype="<i2").astype(float)).max()
+            if amp > 1000:
+                audible += 1
+        first_amp = np.abs(
+            np.frombuffer(frames[0], dtype="<i2").astype(float)).max()
+        self.assertGreater(first_amp, 1000,
+                           "first frame must be audible, not FIR silence")
+        self.assertGreaterEqual(audible, len(frames) - 1,
+                                "nearly every frame must be audible")
+        await iface.stop()
+
+    async def test_interrupt_counted_and_logged(self):
+        loop = asyncio.get_running_loop()
+        iface = cb.DiscordAudioInterface(loop)
+        await iface.output(sine_16k_mono(seconds=1.0))
+        self.assertEqual(iface.interrupt_calls, 0)
+        with self.assertLogs("convai", level="INFO") as logs:
+            await iface.interrupt()
+        self.assertEqual(iface.interrupt_calls, 1)
+        self.assertEqual(iface.source.buffered_ms(), 0)
+        self.assertTrue(any("ConvAI interrupt: clearing" in line
+                            for line in logs.output))
+        await iface.stop()
+
     async def test_feeder_delivers_4000_sample_chunks(self):
         loop = asyncio.get_running_loop()
         iface = cb.DiscordAudioInterface(loop)
@@ -418,6 +484,45 @@ class TestConvaiSession(unittest.IsolatedAsyncioTestCase):
         bot = bot or FakeBot()
         channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
         return cb.ConvaiSession(bot, channel, FakeTextChannel(), self.state), bot
+
+    async def test_stop_summary_contains_counters(self):
+        # The stop summary is the verdict for the next live test: it
+        # must report output flow, input frames, and whether anyone
+        # was heard, in one line.
+        session, bot = self._session()
+        with self.assertLogs("convai", level="INFO") as logs:
+            status, _ = await session.start()
+            self.assertEqual(status, "live")
+            # Fake SDK already fed 0.15 s of silence (1 output call);
+            # add a real tone chunk, then drive both callbacks.
+            await session.interface.output(sine_16k_mono(seconds=0.5))
+            await session._on_user_transcript("hello bot")
+            await session._on_agent_response("hello Ben")
+            await session.stop()
+        summary = [line for line in logs.output
+                   if "ConvAI session audio summary" in line]
+        self.assertEqual(len(summary), 1)
+        line = summary[0]
+        self.assertIn("output calls=2", line)
+        self.assertIn("user_transcript=True", line)
+        self.assertIn("agent_responses=1", line)
+        self.assertIn("frames_received=0", line)
+        self.assertIn("interrupts=0", line)
+        self.assertIn("errors=0", line)
+
+    async def test_stop_summary_with_zero_output(self):
+        # A session that never got agent audio must still log the
+        # summary — output calls=0 is itself the diagnosis.
+        session, bot = self._session()
+        session._create_conversation()  # interface exists, never started
+        with self.assertLogs("convai", level="INFO") as logs:
+            await session.stop()
+        summary = [line for line in logs.output
+                   if "ConvAI session audio summary" in line]
+        self.assertEqual(len(summary), 1)
+        self.assertIn("output calls=0", summary[0])
+        self.assertIn("user_transcript=False", summary[0])
+        self.assertIn("agent_responses=0", summary[0])
 
     async def test_start_live_and_stop_records_minutes(self):
         session, bot = self._session()
@@ -569,10 +674,24 @@ class TestConvaiSession(unittest.IsolatedAsyncioTestCase):
 
 class TestAvailability(unittest.TestCase):
     def test_convai_available_reports_sdk_missing(self):
+        # Hermetic (6 Dec 2026): merely removing the fake is not
+        # enough — the VM has the real elevenlabs installed, so the
+        # import would succeed and report a missing API key instead.
+        # Block the import outright so the SDK-missing path is what
+        # is actually exercised.
         remove_fake_elevenlabs()
-        ok, reason = cb.convai_available()
+        marker = object()
+        saved = sys.modules.get("elevenlabs", marker)
+        sys.modules["elevenlabs"] = None  # None entry -> ImportError
+        try:
+            ok, reason = cb.convai_available()
+        finally:
+            if saved is marker:
+                sys.modules.pop("elevenlabs", None)
+            else:
+                sys.modules["elevenlabs"] = saved
         self.assertFalse(ok)
-        self.assertTrue("SDK not installed" in reason or "receive" in reason)
+        self.assertIn("SDK not installed", reason)
 
 
 if __name__ == "__main__":
