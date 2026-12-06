@@ -253,7 +253,10 @@ async def run_tests():
               msg.channel.sent and "couldn't transcribe" in msg.channel.sent[0][0])
         media.stt_text = orig_stt
 
-        # --- 5. Image generation, billing error: plain billing message ---
+        # --- 5. Image generation failure: NEVER a billing message ---
+        # 6 Dec 2026: a billing error is never surfaced for image
+        # generation — the free Pollinations path exists, so a failure
+        # is a generic "try again" answer.
         b = make_bot(tmp)
         b.gemini_key = "fake-key"
         orig_gen = media.gemini_generate_image
@@ -263,14 +266,40 @@ async def run_tests():
         media.last_error = "billing: needs billing enabled"
         msg = FakeMessage(FakeAuthor(), content="/image a dark navy cyber-otter")
         await b.on_message(msg)
-        check("billing error: plain billing message",
-              msg.channel.sent and "billing" in msg.channel.sent[0][0].lower())
-        check("billing error: request in inbox", "/image a dark navy cyber-otter" in inbox_text(tmp))
+        check("image failure: no billing message",
+              msg.channel.sent and "billing" not in msg.channel.sent[0][0].lower())
+        check("image failure: request in inbox", "/image a dark navy cyber-otter" in inbox_text(tmp))
+        media.gemini_generate_image = orig_gen
+        media.pollinations_generate_image = orig_poll
+        media.last_error = None
+
+        # --- 5b. Image generation, Pollinations rate limit: busy reply,
+        # no Gemini fallback ---
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        gen_calls = []
+        media.gemini_generate_image = lambda *a, **k: gen_calls.append(a) or None
+
+        def _poll_limited(*a, **k):
+            media.last_error = ("Pollinations rate limit (free tier, one request "
+                                "at a time) — try again in 45")
+            return None
+
+        media.pollinations_generate_image = _poll_limited
+        msg = FakeMessage(FakeAuthor(), content="draw me a cat")
+        await b.on_message(msg)
+        check("rate limit: busy reply",
+              msg.channel.sent and "busy" in msg.channel.sent[0][0].lower())
+        check("rate limit: no billing text",
+              msg.channel.sent and "billing" not in msg.channel.sent[0][0].lower())
+        check("rate limit: Gemini not called", not gen_calls)
         media.gemini_generate_image = orig_gen
         media.pollinations_generate_image = orig_poll
         media.last_error = None
 
         # --- 6. Image generation success via Gemini fallback: file sent, inbox noted ---
+        # The inbox [image] block records the BUILT prompt ("cat"),
+        # not the raw request — the raw text is relayed separately.
         b = make_bot(tmp)
         b.gemini_key = "fake-key"
         media.pollinations_generate_image = lambda *a, **k: None
@@ -280,7 +309,7 @@ async def run_tests():
         check("image success: file attachment sent",
               msg.channel.sent and msg.channel.sent[0][1] is not None
               and msg.channel.sent[0][1].filename == "image.jpg")
-        check("image success: inbox notes it", "[image] draw me a cat" in inbox_text(tmp))
+        check("image success: inbox notes built prompt", "[image] cat" in inbox_text(tmp))
         media.gemini_generate_image = orig_gen
         media.pollinations_generate_image = orig_poll
 
@@ -318,13 +347,13 @@ async def run_tests():
         check("pic trigger: file sent",
               msg.channel.sent and msg.channel.sent[0][1] is not None
               and msg.channel.sent[0][1].filename == "image.jpg")
-        check("pic trigger: inbox notes it", "[image] generate a pic of a cat" in inbox_text(tmp))
+        check("pic trigger: inbox notes built prompt", "[image] cat" in inbox_text(tmp))
         msg = FakeMessage(FakeAuthor(), content="generate a picture of a dog")
         await b.on_message(msg)
         check("picture trigger: file sent",
               msg.channel.sent and msg.channel.sent[0][1] is not None
               and msg.channel.sent[0][1].filename == "image.jpg")
-        check("picture trigger: inbox notes it", "[image] generate a picture of a dog" in inbox_text(tmp))
+        check("picture trigger: inbox notes built prompt", "[image] dog" in inbox_text(tmp))
         media.pollinations_generate_image = orig_poll
 
         # --- 6b. Image generation with no key: free Pollinations tier ---
@@ -375,7 +404,8 @@ async def run_tests():
         await b.on_message(msg)
         check("video: file attachment sent",
               any(f is not None and f.filename == "video.mp4" for _, f in msg.channel.sent))
-        check("video: inbox notes it", "[video] a dark navy cyber-otter waving" in inbox_text(tmp))
+        check("video: inbox notes built prompt",
+              "[video] OtherBot, a dark navy cyber-otter, dark navy waving" in inbox_text(tmp))
         media.generate_video = orig_vid
 
         # --- 7. !join / !leave with a fake voice channel. In a server
@@ -645,6 +675,62 @@ async def run_tests():
         media.add_surrogate_to_request = saved_add
         if saved_key is not None:
             os.environ["ELEVENLABS_API_KEY"] = saved_key
+
+    # --- 14. Smart media prompts + voice scripts + Pollinations retry
+    # (6 Dec 2026, Jarvis image incident) ---
+    import orchestrator
+    p1 = orchestrator.build_media_prompt(
+        "Hey bots can one of you generate a pic for this group "
+        "(that has me, Jarvis and OtherBot obs) thx", "image")
+    check("smart prompt: incident 1 names all three subjects",
+          "Ben, a young man" in p1
+          and "Jarvis, a silver robot butler in a black tuxedo" in p1
+          and "OtherBot, a dark navy cyber-otter" in p1
+          and "Group portrait" in p1)
+    check("smart prompt: incident 1 drops framing/meta-talk",
+          all(w not in p1.lower() for w in
+              ("hey bots", "can one of you", "obs", "thx", "generate a pic")))
+    p2 = orchestrator.build_media_prompt(
+        "Simple icon for telegram group and why this, pls generate better",
+        "image",
+        reply_parent=("Hey bots can one of you generate a pic for this group "
+                      "(that has me, Jarvis and OtherBot obs) thx"))
+    check("smart prompt: incident 2 icon keeps subjects, drops meta-talk",
+          "icon" in p2.lower() and "minimal" in p2.lower()
+          and "OtherBot, a dark navy cyber-otter" in p2
+          and "Jarvis, a silver robot butler in a black tuxedo" in p2
+          and all(w not in p2.lower() for w in ("why this", "generate better", "pls")))
+    check("smart prompt: clean prompts stay clean",
+          orchestrator.build_media_prompt("a cat", "image") == "cat")
+    check("voice script: say hello -> Hello!",
+          orchestrator.extract_voice_script("say hello") == "Hello!")
+    check("voice script: tell the group -> script, audience stripped",
+          orchestrator.extract_voice_script(
+              "tell the group we're meeting at 10") == "We're meeting at 10!")
+    check("voice script: opinion asks and jokes are not scripts",
+          orchestrator.extract_voice_script("say what you think about X") is None
+          and orchestrator.extract_voice_script("tell me a joke") is None)
+    orig_get = media._pollinations_get
+    orig_sleep = media._rate_limit_sleep
+    retry_calls = {"n": 0, "slept": []}
+    try:
+        def _fake_get(url, timeout, magic, kind):
+            retry_calls["n"] += 1
+            if retry_calls["n"] == 1:
+                media.last_error = ("Pollinations rate limit (free tier, one request "
+                                    "at a time) — try again in 45")
+                media.last_retry_after = 45
+                return None
+            return b"\xff\xd8\xffJPEGDATA"
+
+        media._pollinations_get = _fake_get
+        media._rate_limit_sleep = lambda s: retry_calls["slept"].append(s)
+        check("pollinations: retries once after the rate-limit wait",
+              media.pollinations_generate_image("a cat") == b"\xff\xd8\xffJPEGDATA"
+              and retry_calls["n"] == 2 and retry_calls["slept"] == [45])
+    finally:
+        media._pollinations_get = orig_get
+        media._rate_limit_sleep = orig_sleep
 
     print(f"{'ALL TESTS PASSED' if not failures else 'FAILURES: ' + str(failures)}")
     return 1 if failures else 0

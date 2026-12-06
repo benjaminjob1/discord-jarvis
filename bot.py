@@ -157,7 +157,8 @@ try:
 except ImportError:  # live voice unavailable; !join stays turn-based
     convai_bridge = None
 from addressing import (addresses_only_other, contains_bot_name,
-                        contains_both_phrase, detect_tell_muse,
+                        contains_both_phrase, contains_one_of_you_phrase,
+                        detect_tell_muse, is_addressed_to_both,
                         strip_leading_name)
 from botchat import (detect_ask_other, detect_botchat_off,
                      detect_botchat_on, parse_botchat_command,
@@ -169,7 +170,8 @@ from opencode import (
     try_direct_reply,
 )
 from orchestrator import (INTERIM_SUFFIX, MAX_FANOUT_DEPTH,
-                          MAX_FANOUT_PARTS, detect_media_intent,
+                          MAX_FANOUT_PARTS, build_media_prompt,
+                          detect_media_intent, extract_voice_script,
                           format_fanout_confirmation, format_fanout_tree,
                           invent_media_prompt, is_cancel_prompt,
                           is_capability_question, is_open_prompt,
@@ -1236,29 +1238,32 @@ class BridgeBot(discord.Client):
                                     where: str, prompt: str) -> None:
         """Generate one image from `prompt` and send it as a file
         attachment. The outcome is appended to the inbox. Order: the
-        free Pollinations tier first — Gemini's image model has no
-        free tier, so without billing it just fails; if Pollinations
-        fails, fall back to Gemini when a key is set."""
-        image = None
-        via = ""
-        gemini_err = ""
+        free Pollinations tier first — it waits out a 402 rate limit
+        and retries once internally. A rate-limited free tier is a
+        "busy, try again in a minute" answer — it never falls through
+        to Gemini, whose depleted-prepayment 402 used to surface as a
+        billing error (6 Dec 2026: Jarvis answered the billing error
+        on Telegram while OtherBot's Pollinations call, seconds
+        later, worked). Gemini is the fallback only when Pollinations
+        fails for another reason, and a Gemini failure is reported
+        generically — a billing error is never surfaced for image
+        generation, because the free path exists."""
         image = await asyncio.to_thread(
             media.pollinations_generate_image, prompt)
         via = "Pollinations (free tier)"
+        if image is None and "rate limit" in (media.last_error or "").lower():
+            reply = ("The free image service is busy right now (one image at "
+                     "a time) — try again in a minute?")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
         if image is None and self.gemini_key:
             image = await asyncio.to_thread(
                 media.gemini_generate_image, self.gemini_key, prompt)
             via = "Gemini"
-            gemini_err = (media.last_error or "").lower()
         if image is None:
-            if self.gemini_key and ("billing" in gemini_err or "permission" in gemini_err
-                                    or "403" in gemini_err):
-                reply = ("I can't generate images yet — image generation needs billing "
-                         "switched on for the Google Cloud project behind the Gemini key "
-                         "(about $0.034 per image). Once billing is on, try again.")
-            else:
-                reply = ("Image generation failed just now — the free image service "
-                         "failed too. Try again in a bit?")
+            reply = ("I couldn't generate that image just now — the image "
+                     "service failed. Try again in a bit?")
             self.append_reply_block(where, reply)
             await self._send_text(message.channel, reply)
             return
@@ -1341,9 +1346,16 @@ class BridgeBot(discord.Client):
             if intent is not None and intent["random"]:
                 prompt = invent_media_prompt()
             elif intent is not None:
-                prompt = intent["prompt"]
+                # The raw request text is NOT a generation prompt
+                # (framing, meta-talk, names the generator cannot
+                # picture): build a proper one. A reply's parent
+                # resolves who "this" is about.
+                _, parent_text = await self._reply_parent(message)
+                prompt = build_media_prompt(intent["prompt"], kind,
+                                            parent_text)
             else:
-                prompt = text
+                _, parent_text = await self._reply_parent(message)
+                prompt = build_media_prompt(text, kind, parent_text)
         self.log.info("Media request (%s) from Ben (%s): %.80s",
                       kind, where, prompt)
         if kind == "both":
@@ -1950,6 +1962,24 @@ class BridgeBot(discord.Client):
                                   "ignoring", verdict)
                     return
 
+        # "One of you" (6 Dec 2026): Ben asked for a SINGLE actor —
+        # even when both names appear in the text, only the
+        # first-priority bot answers. Priority "both" keeps both
+        # answering; a message naming only one bot is that bot's alone.
+        # DMs are exempt: only this bot is in a DM, so silencing it
+        # would leave nobody to answer.
+        if (not is_dm and addressed
+                and contains_one_of_you_phrase(raw_text)
+                and is_addressed_to_both(
+                    raw_text, ADDRESS_NAMES[self.bot_name],
+                    self.other_address_names)):
+            priority = botchat.priority_setting(
+                bridge_dir(), message.channel.id)
+            if priority != "both" and priority != self.bot_name:
+                self.log.info("One-of-you request in server — %s is priority, ignoring",
+                              priority)
+                return
+
         # Remember where Ben last spoke — fallback destination for
         # presence greetings (phase 3) if his DMs are closed.
         self._last_channel = message.channel
@@ -2504,7 +2534,7 @@ class BridgeBot(discord.Client):
             botchat.clear_pending_media(bridge_dir(), message.channel.id)
             if not is_cancel_prompt(text):
                 prompt = (invent_media_prompt() if is_open_prompt(text)
-                          else text)
+                          else None)
                 if await self._handle_media_request(
                         message, where, text,
                         kind=pending_media["kind"], prompt=prompt):
@@ -2589,9 +2619,10 @@ class BridgeBot(discord.Client):
                 and not is_capability_question(text):
             # Triage or the strong-model media judgment routed this to
             # generation (a phrasing the deterministic check missed).
+            # The prompt is built from the text, not passed raw.
             kind = decision.get("media_kind") or route
             if await self._handle_media_request(message, where, text,
-                                                kind=kind, prompt=text):
+                                                kind=kind, prompt=None):
                 return
 
         if not force_voice and not smart_voice:
@@ -2665,6 +2696,17 @@ class BridgeBot(discord.Client):
                                  had_voice=had_voice,
                                  force_voice=force_voice,
                                  smart_voice=smart_voice)
+        # An explicit "say ..." asks the bot to SPEAK the content,
+        # not to chat about it: speak the script itself (6 Dec 2026).
+        # Only on the smart-voice / /voice paths — a voice note still
+        # gets the generated reply.
+        if (smart_voice or force_voice) and not had_voice:
+            script = extract_voice_script(text)
+            if script is not None:
+                self.append_reply_block(where, script)
+                await self._send_voice_and_text(message, script,
+                                                message.channel.id)
+                return
         reply = await try_direct_reply(
             self, inbox_text, model=decision["model"],
             annotate=not (force_voice or smart_voice or had_voice),

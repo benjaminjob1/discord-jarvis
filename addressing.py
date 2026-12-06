@@ -11,8 +11,10 @@ only when the message is addressed to IT specifically — by name, by
 the other bot, or neither bot, gets silence. Exception: a message
 addressed to BOTH bots ("both of you", "you two", "you guys", "you
 all", "you both", or naming both bots) is addressed to both, so both
-answer. DMs are unchanged: the bot always replies there. Only Ben is
-ever answered (the caller's allowlist still applies first).
+answer. Exception to the exception: a message asking for ONE actor
+("one of you", "either of you") goes to the first-priority bot only,
+even when both names appear. DMs are unchanged: the bot always replies
+there. Only Ben is ever answered (the caller's allowlist still applies first).
 
 "tell Muse" rule (6 Dec 2026): when Ben says "tell Muse ...", "ask
 Muse ...", "pass this on to Muse ..." (or the same with "main" / "the
@@ -48,6 +50,12 @@ _NOT_A_FORWARD_RES = (
 # Phrases that address both bots at once (see contains_both_phrase).
 BOTH_PHRASES = ("both of you", "you two", "you guys", "you all", "you both")
 
+# Phrases that ask for a SINGLE actor (see contains_one_of_you_phrase):
+# "can one of you generate a pic" means one bot answers — the
+# first-priority bot — even when both names appear in the text
+# (6 Dec 2026: Ben asked for one bot, both answered).
+ONE_OF_YOU_PHRASES = ("one of you", "either of you", "any one of you")
+
 
 def contains_both_phrase(text: str) -> bool:
     """True if `text` addresses BOTH bots at once — "both of you", "you
@@ -75,6 +83,30 @@ def contains_bot_name(text: str, names) -> bool:
                      text, re.IGNORECASE):
             return True
     return False
+
+
+def contains_one_of_you_phrase(text: str) -> bool:
+    """True if `text` asks for a single actor — "one of you", "either
+    of you", "any one of you" (whole phrase, case-insensitive). "one of
+    your ..." does NOT match."""
+    if not text:
+        return False
+    for phrase in ONE_OF_YOU_PHRASES:
+        if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)",
+                     text, re.IGNORECASE):
+            return True
+    return False
+
+
+def is_addressed_to_both(text: str, my_names, other_names) -> bool:
+    """True when `text` addresses BOTH bots — a both-phrase ("both of
+    you", "you two") or both bots' names in the text."""
+    if not text:
+        return False
+    if contains_both_phrase(text):
+        return True
+    return (contains_bot_name(text, my_names)
+            and contains_bot_name(text, other_names))
 
 
 def addresses_only_other(text: str, my_names, other_names) -> bool:

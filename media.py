@@ -108,6 +108,17 @@ last_video_provider: str | None = None
 # after a None return to explain the failure to Ben (notably billing).
 last_error: str | None = None
 
+# Retry-After seconds from the last Pollinations 402 rate limit (None
+# when the last failure was not a rate limit). pollinations_generate_image
+# waits this out and retries once instead of falling through to Gemini.
+last_retry_after: int | None = None
+
+
+def _rate_limit_sleep(seconds: int) -> None:
+    """Wait out a Pollinations rate limit. A module function (not a
+    bare time.sleep call) so tests can stub it out."""
+    time.sleep(seconds)
+
 # --- ElevenLabs key --------------------------------------------------------
 # Two sources, in order (6 Dec 2026 — the Discord media.py used to have
 # only the surrogate, which does not exist on the GCP VM, so every
@@ -330,8 +341,10 @@ def gemini_generate_image(api_key: str, prompt: str,
 
     Image generation has NO free tier — it needs billing enabled on the
     Google Cloud project. On a billing error this returns None and sets
-    ``last_error`` to a 'billing: ...' message; the caller must tell Ben
-    plainly that billing needs switching on.
+    ``last_error`` to a 'billing: ...' message. The caller must NOT
+    surface that as a billing problem: Pollinations is the free path
+    and is tried first, so an image failure is reported as the service
+    being busy.
     """
     if not api_key or not prompt.strip():
         return None
@@ -355,6 +368,11 @@ def gemini_generate_image(api_key: str, prompt: str,
 def _pollinations_get(url: str, timeout: int, magic: bytes, kind: str) -> bytes | None:
     """One Pollinations GET; validates the response magic bytes so a
     rate-limit card or error page is never mistaken for media."""
+    global last_retry_after
+    # Fresh call, fresh error: a stale last_error from an earlier
+    # request must never decide this one's branch.
+    _set_error(None)
+    last_retry_after = None
     req = urllib.request.Request(url, method="GET",
                                  headers={"User-Agent": "OtherBot-bot/1.0"})
     try:
@@ -371,6 +389,12 @@ def _pollinations_get(url: str, timeout: int, magic: bytes, kind: str) -> bytes 
             log.warning("Pollinations %s needs an API key (401)", kind)
         elif exc.code == 402:
             retry = exc.headers.get("Retry-After") or "about a minute"
+            # Record the numeric wait so the image caller can sleep it
+            # out and retry instead of falling through to Gemini.
+            try:
+                last_retry_after = max(1, min(60, int(str(retry).strip())))
+            except (TypeError, ValueError):
+                last_retry_after = 45
             _set_error(f"Pollinations rate limit (free tier, one request "
                        f"at a time) — try again in {retry}")
             log.warning("Pollinations %s rate-limited (402), retry after %s", kind, retry)
@@ -401,7 +425,10 @@ def pollinations_generate_image(prompt: str, width: int = 768,
     Returns JPEG bytes or None. The Classic API caps images at 768x768
     and one request at a time (~45 s apart per IP); a random seed makes
     each call a fresh image instead of the cached one for the prompt.
-    Free images carry a small Pollinations logo in the corner. Never raises.
+    Free images carry a small Pollinations logo in the corner. On a
+    402 rate limit this waits out the Retry-After delay (capped at
+    60 s) and retries once — a transient limit must never fall through
+    to Gemini and surface as a billing error. Never raises.
     """
     if not prompt or not prompt.strip():
         return None
@@ -410,7 +437,13 @@ def pollinations_generate_image(prompt: str, width: int = 768,
         {"width": width, "height": height, "seed": seed, "nologo": "true"})
     url = (f"{POLLINATIONS_IMAGE_BASE}/"
            f"{urllib.parse.quote(prompt.strip(), safe='')}?{query}")
-    return _pollinations_get(url, TIMEOUT_SECONDS, b"\xff\xd8\xff", "image")
+    data = _pollinations_get(url, TIMEOUT_SECONDS, b"\xff\xd8\xff", "image")
+    if data is None and (last_error or "").lower().startswith("pollinations rate limit"):
+        wait = last_retry_after or 45
+        log.info("Pollinations image rate-limited — waiting %ss and retrying once", wait)
+        _rate_limit_sleep(wait)
+        data = _pollinations_get(url, TIMEOUT_SECONDS, b"\xff\xd8\xff", "image")
+    return data
 
 
 def pollinations_generate_video(prompt: str, api_key: str | None = None) -> bytes | None:

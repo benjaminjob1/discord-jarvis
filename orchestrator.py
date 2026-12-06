@@ -617,6 +617,173 @@ def invent_media_prompt() -> str:
     return random.choice(INVENTED_MEDIA_PROMPTS)
 
 
+# --- Smart media prompts (6 Dec 2026) ----------------------------------
+# detect_media_intent hands the WHOLE message to the generator as the
+# prompt ("Hey bots can one of you generate a pic for this group (that
+# has me, Jarvis and OtherBot obs) thx") — and Pollinations does its
+# best with the request framing, the meta-talk ("why this, pls generate
+# better") and names it cannot picture. Ben's 6 Dec incident: three
+# anime girls for a group pic, then a white cat for a group icon.
+# build_media_prompt turns the request into a proper generation prompt:
+# known subjects are described in words a generator can depict,
+# request framing and meta-talk are stripped, and the style (icon,
+# group portrait) is spelled out. Deterministic, no model call.
+
+_MEDIA_SUBJECT_DESCRIPTIONS = {
+    "ben": "Ben, a young man",
+    "jarvis": "Jarvis, a silver robot butler in a black tuxedo",
+    "otherbot": "OtherBot, a dark navy cyber-otter",
+}
+
+# Meta-talk and request framing that must never reach the generator.
+_MEDIA_META_RE = re.compile(
+    r"\b(why this|why that|generate better|make it better|do it better|"
+    r"try again|again|thx|thanks|thank you|hey bots|hey|hi|"
+    r"can one of you|one of you|either of you|can you|could you|"
+    r"would you|for this group|for the group|for our group|that has|"
+    r"obs|obvs|obviously|pls|please)\b",
+    re.IGNORECASE)
+
+# Words left in the residue that carry no scene (fillers, style words
+# the composer handles itself, subject words already described).
+_MEDIA_SCENE_FILLERS = {
+    "this", "that", "has", "with", "in", "on", "at", "group", "icon",
+    "simple", "telegram", "jarvis", "otherbot", "neon", "otter", "ben",
+    "me", "cyber", "us", "together", "better",
+}
+
+
+def _media_mentioned_subjects(text: str, reply_parent: str | None) -> list[str]:
+    """Known subjects named in the request (or its replied-to parent):
+    "ben", "jarvis", "otherbot", in Ben-first order. "me" counts as
+    Ben only in a group context (another subject named, or "group" /
+    "us" / "together" in the text) — "draw me a cat" is a request, not
+    a portrait of Ben."""
+    hay = f"{text or ''}\n{reply_parent or ''}"
+    low = hay.lower()
+    found: list[str] = []
+    if re.search(r"\bben\b", low):
+        found.append("ben")
+    if re.search(r"\bjarvis\b", low):
+        found.append("jarvis")
+    if re.search(r"\bneon\s*otter\b|\botherbot\b|\botter\b", low):
+        found.append("otherbot")
+    if "ben" not in found and re.search(r"\bme\b", low):
+        groupish = ("group" in low or "together" in low
+                    or re.search(r"\bus\b", low) is not None
+                    or len(found) > 0)
+        if groupish:
+            found.insert(0, "ben")
+    order = ["ben", "jarvis", "otherbot"]
+    return sorted(found, key=order.index)
+
+
+def _media_scene(text: str) -> str:
+    """The scene left after the request framing, the meta-talk, the
+    subject words and the style words are stripped."""
+    residue = _media_residue(text)
+    residue = _MEDIA_META_RE.sub(" ", residue)
+    # Split hyphenated words too ("cyber-otter" -> "cyber", "otter"),
+    # so subject words are recognised inside them.
+    residue = residue.replace("-", " ")
+    words = [w for w in re.split(r"\s+", residue.strip().lower()) if w]
+    words = [w for w in words if w not in _MEDIA_SCENE_FILLERS]
+    return " ".join(words)
+
+
+def _join_subjects(descriptions: list[str]) -> str:
+    if len(descriptions) == 1:
+        return descriptions[0]
+    if len(descriptions) == 2:
+        return f"{descriptions[0]} and {descriptions[1]}"
+    return ", ".join(descriptions[:-1]) + f", and {descriptions[-1]}"
+
+
+def build_media_prompt(text: str, kind: str,
+                       reply_parent: str | None = None) -> str:
+    """Build a proper generation prompt from a media request.
+
+    `kind` is "image", "video" or "both" (same prompt for both).
+    `reply_parent` is the replied-to message's text when the request
+    is a reply (e.g. "generate better" after a bad image) — it
+    resolves who "this" is about. Returns a prompt; never empty
+    (falls back to the stripped original text)."""
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+    low = raw.lower()
+    subjects = _media_mentioned_subjects(raw, reply_parent)
+    scene = _media_scene(raw)
+    described = [_MEDIA_SUBJECT_DESCRIPTIONS[s] for s in subjects]
+    is_icon = "icon" in low
+    is_group = "group" in low or len(subjects) > 1
+    photo = "photo" in low or "realistic" in low
+    if is_icon:
+        prompt = ("Simple flat vector icon, minimal, bold shapes, plain "
+                  "background: " + _join_subjects(described))
+        if len(described) > 1:
+            prompt += ", together in one icon"
+        if scene:
+            prompt += f", {scene}"
+        return prompt
+    if described:
+        prompt = _join_subjects(described)
+        if is_group:
+            prompt = f"Group portrait, {len(described)} friends together: " + prompt
+        if scene:
+            prompt += f", {scene}"
+        if photo:
+            prompt += ", photorealistic style"
+        else:
+            prompt += ", digital art"
+        return prompt
+    if scene:
+        prompt = scene
+        if photo:
+            prompt += ", photorealistic style"
+        return prompt
+    return raw
+
+
+# --- Voice scripts (6 Dec 2026) ---------------------------------------
+# Same idea as build_media_prompt, for "say ...": the bot should speak
+# the CONTENT Ben asked for, not a chat reply about it. "say hello to
+# the group" -> "Hello!" — not "Sure, I'll say hello". Opinion asks
+# ("say what you think about X", "tell me a joke") are NOT scripts:
+# they need a generated answer, so this returns None for them.
+
+_VOICE_SCRIPT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:say|speak|tell (?:us|me|everyone|the group|them|ben))"
+    r"\b[\s,:]+(.+)$",
+    re.IGNORECASE | re.DOTALL)
+_VOICE_SCRIPT_NOT = re.compile(
+    r"^(what you think|what you feel|something about|about|up|louder|"
+    r"(a|an|the|me|us)\s+(joke|story|something|anything)\b)",
+    re.IGNORECASE)
+_VOICE_SCRIPT_TAIL_RE = re.compile(
+    r"\s+to (the group|everyone|us|them|ben)\s*$", re.IGNORECASE)
+
+
+def extract_voice_script(text: str) -> str | None:
+    """Extract the speakable script from an explicit "say ..." /
+    "speak ..." / "tell the group ..." request, or None when the
+    message is not a script request (opinion asks, jokes, chat)."""
+    if not text or not text.strip():
+        return None
+    match = _VOICE_SCRIPT_RE.match(text.strip())
+    if match is None:
+        return None
+    script = match.group(1).strip()
+    script = _VOICE_SCRIPT_TAIL_RE.sub("", script).strip()
+    script = re.sub(r"[.!\s]+$", "", script)
+    if not script or _VOICE_SCRIPT_NOT.match(script):
+        return None
+    script = script[0].upper() + script[1:]
+    if not script.endswith(("!", "?", ".")):
+        script += "!"
+    return script
+
+
 MEDIA_JUDGE_SYSTEM_PROMPT = (
     "You decide whether Ben's message mainly asks the AI assistant to "
     "GENERATE an image or a video. Reply with ONLY a JSON object (no "

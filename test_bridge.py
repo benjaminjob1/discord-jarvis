@@ -753,15 +753,17 @@ def main() -> int:
             assert judge_calls == [], judge_calls
             print("ok: smart addressing — named-one skips the judgment")
 
-            # 10j. Smart voice trigger: "say hello" voice+text,
-            # opinion stays text-only, explicit text suppresses.
+            # 10j. Smart voice trigger: "say hello" speaks the script
+            # itself ("Hello!") as voice+text (6 Dec 2026: an explicit
+            # "say ..." asks the bot to SPEAK the content, not to chat
+            # about it), opinion stays text-only, explicit text suppresses.
             decision.update(route="voice", model="claude-haiku-5-5",
                             action="answer")
             msg, sent = msg10("OtherBot, say hello")
             asyncio.run(neo.on_message(msg))
-            assert ("text", "direct answer") in sent, sent
+            assert ("text", "Hello!") in sent, sent
             assert ("file", "voice.mp3") in sent, sent
-            print("ok: smart voice trigger — 'say hello' voice+text")
+            print("ok: smart voice trigger — 'say hello' speaks the script")
             decision.update(route="chat_simple")
             msg, sent = msg10("OtherBot, say what you think about VR")
             asyncio.run(neo.on_message(msg))
@@ -776,7 +778,7 @@ def main() -> int:
             decision.update(route="voice")
             msg, sent = msg10("OtherBot, say hello")
             asyncio.run(neo.on_message(msg))
-            assert sent == [("text", "direct answer")], sent
+            assert sent == [("text", "Hello!")], sent
             assert ("file", "voice.mp3") not in sent, sent
             msg, sent = msg10("OtherBot, /voicereply default")
             asyncio.run(neo.on_message(msg))
@@ -856,6 +858,33 @@ def main() -> int:
             finally:
                 bot.orchestrate = _fake_orch10
                 bot.try_direct_reply = _fake_direct10
+            # 10l2. "One of you" (6 Dec 2026): a message asking for a
+            # SINGLE actor goes to the priority bot only, even when
+            # both names appear; priority "both" keeps both answering.
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
+            msg, sent = msg10("Hey bots can one of you generate a pic "
+                              "for this group (that has me, Jarvis and "
+                              "OtherBot obs) thx")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            msg, sent = msg10("Hey bots can one of you generate a pic "
+                              "for this group (that has me, Jarvis and "
+                              "OtherBot obs) thx")
+            asyncio.run(jar.on_message(msg))
+            assert ("file", "image.jpg") in sent, sent
+            print("ok: one-of-you — non-priority silent, priority answers")
+            botchat.set_priority(bot.bridge_dir(), 123, "both")
+            msg, sent = msg10("Hey bots can one of you generate a pic "
+                              "for this group (that has me, Jarvis and "
+                              "OtherBot obs) thx")
+            asyncio.run(neo.on_message(msg))
+            assert ("file", "image.jpg") in sent, sent
+            msg, sent = msg10("Hey bots can one of you generate a pic "
+                              "for this group (that has me, Jarvis and "
+                              "OtherBot obs) thx")
+            asyncio.run(jar.on_message(msg))
+            assert ("file", "image.jpg") in sent, sent
+            print("ok: one-of-you — priority 'both' keeps both answering")
             # 10m. /priority (6 Dec 2026): general messages are
             # answered by the first-priority bot only; a stale claim
             # with no reply lets the other bot answer; a stale claim
