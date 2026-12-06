@@ -99,6 +99,17 @@ def main() -> int:
         ("list the server members", ("list_members", None)),
         ("hello bot", None),
         ("what's the weather?", None),
+        # 6 Dec 2026 gaps: "i am online", "what game ... on", and the
+        # combined question Ben actually asked.
+        ("am I online?", ("is_online", "am i")),
+        ("do you know if I am online?", ("is_online", "am i")),
+        ("what game am I on?", ("what_playing", "am i")),
+        ("what game is Gareth on?", ("what_playing", "gareth")),
+        ("Do you know if I am online and what game I am on if any",
+         ("is_online", "am i")),
+        ("list everyone on the server", ("list_members", None)),
+        ("show all", ("list_members", None)),
+        ("list all members", ("list_members", None)),
     ]
     for text, expected in cases:
         got = presence.detect_server_question(text)
@@ -109,8 +120,43 @@ def main() -> int:
         members, "TestServer", "how many people are on the server?")
         == "There are 5 people on TestServer — 4 humans and 1 bot. 3 online right now.")
     who = presence.answer_server_question(members, "TestServer", "who's online?")
-    check("answer: who's online", who is not None and "Ben (playing Green Hell VR)" in who
-          and "Gareth" in who and "Offline: Ashley." in who, repr(who))
+    check("answer: who's online (short summary, no dump)", who is not None
+          and "3 online on TestServer" in who
+          and "Ben (playing Green Hell VR)" in who
+          and "Gareth" in who and "Harry" in who
+          and "Ashley" not in who  # offline is never listed
+          and "HelperBot" not in who  # bots are a count, not names
+          and "1 bot online" in who
+          and "list everyone" in who, repr(who))
+    check("answer: list everyone (full list)", presence.answer_server_question(
+        members, "TestServer", "list everyone on the server")
+        == "Members of TestServer (5): Ben (playing Green Hell VR), Gareth, "
+           "HelperBot, Harry, Ashley.")
+    check("answer: combined question (online + game)", presence.answer_server_question(
+        members, "TestServer",
+        "Do you know if I am online and what game I am on if any")
+        == "Ben is online, playing Green Hell VR.")
+    check("answer: what game am I on", presence.answer_server_question(
+        members, "TestServer", "what game am I on?")
+        == "Ben is playing Green Hell VR.")
+    check("answer: what game is Gareth on", presence.answer_server_question(
+        members, "TestServer", "what game is Gareth on?")
+        == "Gareth isn't playing anything right now.")
+
+    # --- 4b. voice channels in the snapshot + summary ----------------------
+    ben_voice = fake_member(999, "Ben", "online",
+                            [discord.Game(name="Green Hell VR")])
+    ben_voice.voice = SimpleNamespace(
+        channel=SimpleNamespace(name="General"))
+    members_voice = [ben_voice, fake_member(2, "Gareth", "online")]
+    snap_voice = presence.member_snapshot(members_voice, "TestServer")
+    check("snapshot: in voice", snap_voice["in_voice"] == ["Ben (in General)"],
+          repr(snap_voice["in_voice"]))
+    who_voice = presence.answer_server_question(
+        members_voice, "TestServer", "who's online?")
+    check("answer: who's online names the voice channel",
+          who_voice is not None and "In voice: Ben (in General)." in who_voice,
+          repr(who_voice))
     check("answer: is Gareth online", presence.answer_server_question(
         members, "TestServer", "is Gareth online?") == "Gareth is online.")
     check("answer: is Ashley online", presence.answer_server_question(
@@ -157,8 +203,10 @@ def main() -> int:
           greeter.check(other_off, other_on, "999", now=2000.0) is None)
     check("greeter: going offline never greets",
           greeter.check(ben_on, ben_off, "999", now=2000.0) is None)
-    check("greeter: OtherBot line calls Ben sir",
-          "sir" in presence.PresenceGreeter.greet_line("otherbot", "game", "playing Green Hell VR"))
+    check("greeter: OtherBot line", "playing Green Hell VR" in
+          presence.PresenceGreeter.greet_line("otherbot", "game", "playing Green Hell VR"))
+    check("greeter: Jarvis line calls Ben sir",
+          "sir" in presence.PresenceGreeter.greet_line("jarvis", "game", "playing Green Hell VR"))
 
     # --- 5b. game_description: only a REAL game counts ------------------
     # (Custom Status is never a game, however it arrives; neither is
@@ -214,20 +262,20 @@ def main() -> int:
           == ("game", "playing Beat Saber"))
     cfg = bot.load_config()
     cfg["ben_discord_id"] = "999"
-    client = bot.BridgeBot(cfg, "jarvis")
+    client = bot.BridgeBot(cfg, "otherbot")
     check("intents: presences on", client.intents.presences is True)
     check("intents: members on", client.intents.members is True)
     check("intents: message_content on", client.intents.message_content is True)
 
     # --- 7. on_message answers a server question (no Gemini). Server
-    # questions need addressing too (6 Dec 2026 rule): "Jarvis, how
+    # questions need addressing too (6 Dec 2026 rule): "OtherBot, how
     # many ..." works, the bare question is ignored.
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("jarvis")
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
-        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
-        client = bot.BridgeBot(cfg, "jarvis")
+        bot.init_paths("otherbot")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-otherbot.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-otherbot.md"
+        bot.PATHS["state"] = Path(tmp) / "state-otherbot.json"
+        client = bot.BridgeBot(cfg, "otherbot")
         client.gemini_key = ""
         client._connection.user = SimpleNamespace(id=12345)
         sent = []
@@ -239,7 +287,7 @@ def main() -> int:
         msg = SimpleNamespace(
             author=SimpleNamespace(bot=False, id=999, voice=None),
             guild=guild, channel=SimpleNamespace(name="general", id=123, send=_send),
-            content="Jarvis, how many people are on the server?",
+            content="OtherBot, how many people are on the server?",
             mentions=[], attachments=[],
             add_reaction=lambda emoji: asyncio.sleep(0),
         )
@@ -344,6 +392,8 @@ def main() -> int:
         return (act is not None and str(act.type) == want_type
                 and act.name == want_name)
 
+    check("status: OtherBot on_ready sets Playing in VR worlds",
+          asyncio.run(_on_ready_case("otherbot", "ActivityType.playing", "in VR worlds")))
     check("status: Jarvis on_ready sets Listening to sir",
           asyncio.run(_on_ready_case("jarvis", "ActivityType.listening", "sir")))
 

@@ -33,6 +33,25 @@ BotFather instead of the Developer Portal).
   both bots ("both of you", "you two", "you guys", "you all", "you
   both", or naming both bots) is answered by both. It reacts ✅ to a message it picked
   up but could not answer directly, so Ben knows it was seen.
+- **One bot answers general messages** — a message naming NEITHER bot
+  is answered by the first-priority bot only (Jarvis first by
+  default), not by both. `/priority jarvis|otherbot|both|status`
+  sets it per channel; if the first bot does not answer within 15
+  seconds the other steps in. A bare command in a server (/help,
+  /image, /voice, …) is the same "neither named" case. Settings
+  commands (/botchat, /voicereply, /greetings, /priority, /subagents)
+  are applied by BOTH bots, but only the first-priority bot sends the
+  confirmation.
+- **Subagents** — the orchestrator can split a hard question across
+  subagents. `/subagents on|off|status` enables/disables fan-out per
+  channel (off = always a single direct answer); `/subagents max <n>`
+  (1–9, default 3) and `/subagents depth <n>` (0–2, default 2) cap it.
+- **Voice notes** — a voice note gets a voice reply + text by default.
+  A voice note WITH a caption naming one bot is addressed to that bot
+  only; a voice note naming the other bot aloud (no caption) gets
+  silence from this bot instead of a deferral. A reply that will be
+  spoken is composed as if already speaking — it never asks whether to
+  send a voice note.
 - **Tell Muse** — say "tell Muse ...", "ask Muse ...", "pass this on to
   Muse ..." (or the same with "main" / "the main one") and the bot
   forwards the message to main Muse through the inbox relay and only
@@ -52,7 +71,10 @@ BotFather instead of the Developer Portal).
 - **Server questions (phase 3)** — ask "how many people are on the
   server", "who's online", "is Gareth online" or "what is Gareth
   playing" and the bot answers from real guild data (Server Members
-  intent), not a guess.
+  intent), not a guess. "Am I online, what game am I on" is answered
+  from live data too. "Who is on the server" gets a short summary
+  (how many online, who is in voice, the humans online) — the full
+  list only when Ben explicitly asks ("list everyone", "show all").
 - **Presence greetings (phase 3)** — when Ben comes online or starts a
   game, the bot sends him one brief in-character DM about it (at most
   once an hour per game). Only Ben, never other members unprompted.

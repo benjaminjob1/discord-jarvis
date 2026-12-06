@@ -64,8 +64,8 @@ def contains_both_phrase(text: str) -> bool:
 
 def contains_bot_name(text: str, names) -> bool:
     """True if any of `names` appears in `text` as a whole word or phrase,
-    case-insensitive. "jarvis" matches "Jarvis what can you do";
-    "jarvis" does not match "jarvisbot"."""
+    case-insensitive. "neon otter" matches "Neon Otter what can you do";
+    "otherbot" does not match "otherbotbot"."""
     if not text:
         return False
     for name in names:
@@ -77,8 +77,24 @@ def contains_bot_name(text: str, names) -> bool:
     return False
 
 
+def addresses_only_other(text: str, my_names, other_names) -> bool:
+    """True when `text` names the OTHER bot and does not name this bot or
+    both bots (6 Dec 2026). Used for voice-note captions and transcripts:
+    a name spoken aloud or written as a caption is addressing, not chat —
+    "Hey Jarvis!" names Jarvis only, so OtherBot stays silent instead of
+    sending a deferral. A text naming neither bot, both bots, or this bot
+    returns False (the bare-voice-note rule still applies: both answer)."""
+    if not text:
+        return False
+    if contains_both_phrase(text):
+        return False
+    if contains_bot_name(text, my_names):
+        return False
+    return contains_bot_name(text, other_names)
+
+
 def strip_leading_name(text: str, names) -> str:
-    """Strip one leading bot name from `text` ("Jarvis, tell Muse ..."
+    """Strip one leading bot name from `text` ("OtherBot, tell Muse ..."
     -> "tell Muse ..."), plus a trailing comma/colon and space. Only the
     start of the message is touched; names later in the text are kept."""
     if not text:

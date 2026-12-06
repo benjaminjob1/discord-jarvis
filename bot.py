@@ -18,7 +18,7 @@ replies — the bot itself only relays.
 
 Scope (phase 1): 1:1 DMs with Ben, and Ben's messages in any server
 channel the bot has been added to — but only when addressed to IT
-specifically: by name ("Jarvis" / "OtherBot"), by
+specifically: by name ("OtherBot" / "Neon Otter" / "Jarvis"), by
 @mention, or as a reply to one of its own messages (see addressing.py).
 A message naming the other bot gets silence — even from Ben. A message
 naming NEITHER bot is judged by the strong model (smart addressing, see
@@ -44,10 +44,12 @@ default; /voicereply voice|text|both|default|status sets the mode per
 channel. A typed message asking the bot to say something ("say hello")
 gets voice + text too (smart voice trigger, judged by the strong
 model); a normal typed message stays text-only. A bare voice note from
-Ben in a server is answered by BOTH bots (it cannot carry a name);
-replying to one bot's message with a voice note addresses only that
-bot. Voice RECEIVE (hearing people in a voice channel) is not
-supported — !join is for speaking replies aloud only.
+Ben in a server is the "neither named" case, so only the
+first-priority bot answers it (/priority jarvis | otherbot | both |
+status, Jarvis first by default); replying to one bot's message with a
+voice note addresses only that bot. Voice RECEIVE (hearing people in a
+voice channel) is not supported — !join is for speaking replies aloud
+only.
 
 Presence greetings (see presence.py): OFF by default; /greetings
 on|off|status controls them. When on, the bot DMs Ben when he comes
@@ -61,7 +63,7 @@ first message after a 6+ hour gap, also gated by /greetings.
 on to Muse ..." (or the same with "main" / "the main one"), the bot does
 NOT generate a reply — the message is forwarded to main Muse through
 the inbox relay and the bot sends only its short acknowledgement.
-"Tell Jarvis" with no "main" is just addressing the bot.
+"Tell OtherBot" with no "main" is just addressing the bot.
 
 Direct-LLM mode (phase 2, see opencode.py): when OPENCODE_API_KEY is set,
 the bot answers Ben itself via OpenCode Go (Gemini 4 Argon) instead of
@@ -100,6 +102,7 @@ other user is ignored and logged. No admin/mod powers, no deleting messages.
 
 Config: config.json in this directory, overridden by environment variables.
 Tokens come from the environment only, never from a file:
+  DISCORD_TOKEN_OTHERBOT   (OtherBot's bot token)
   DISCORD_TOKEN_JARVIS      (Jarvis's bot token)
   BEN_DISCORD_ID            (Ben's Discord user id; see README)
 
@@ -111,7 +114,9 @@ env (e.g. the GCP VM) means a direct connection. Proxy credentials are
 never logged or written to a file.
 
 Usage:
+  ./run.sh otherbot [--check]   # start OtherBot (or validate setup)
   ./run.sh jarvis [--check]      # start Jarvis
+  ./supervise.sh otherbot       # keep OtherBot running, restarting on crashes
   ./supervise.sh jarvis          # same for Jarvis
 """
 
@@ -127,6 +132,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -140,17 +146,20 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
-from addressing import (contains_bot_name, contains_both_phrase,
-                        detect_tell_muse, strip_leading_name)
+from addressing import (addresses_only_other, contains_bot_name,
+                        contains_both_phrase, detect_tell_muse,
+                        strip_leading_name)
 from botchat import (detect_ask_other, detect_botchat_off,
                      detect_botchat_on, parse_botchat_command,
-                     parse_greetings_command, parse_voicereply_command)
+                     parse_greetings_command, parse_priority_command,
+                     parse_subagents_command, parse_voicereply_command)
 from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
 from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
     try_direct_reply,
 )
-from orchestrator import (INTERIM_SUFFIX, detect_media_intent,
+from orchestrator import (INTERIM_SUFFIX, MAX_FANOUT_DEPTH,
+                          MAX_FANOUT_PARTS, detect_media_intent,
                           format_fanout_confirmation, format_fanout_tree,
                           invent_media_prompt, is_cancel_prompt,
                           is_capability_question, is_open_prompt,
@@ -170,6 +179,7 @@ BOT_NAMES = ("jarvis",)
 # Names Ben uses to address each bot in a server channel (see
 # addressing.py).
 ADDRESS_NAMES = {
+    "otherbot": ("otherbot", "neon otter"),
     "jarvis": ("jarvis",),
 }
 
@@ -180,7 +190,8 @@ ADDRESS_NAMES = {
 # "other_address_names") — no other-bot name is a code literal here,
 # so the per-bot repo copies stay clean of the other bot.
 OTHER_BOT_IDS = {
-    "jarvis": 1578782262445609020,  # OtherBot
+    "otherbot": 1578790788773449888,  # JarvisBot#8151
+    "jarvis": 1578782262445609020,  # OtherBot#1470
 }
 
 # Phase 2 media limits (see media.py).
@@ -231,8 +242,46 @@ def bridge_dir() -> Path:
     return PATHS["inbox"].parent if PATHS.get("inbox") else BASE_DIR
 
 
+# Settings commands (/botchat, /voicereply, /greetings, /subagents,
+# /priority): a bare one in a server is applied by BOTH bots (so
+# their per-channel settings stay in sync) and only the
+# first-priority bot confirms it — so the priority gate in on_message
+# must let these through untouched. Any other command is an action
+# command (only the first-priority bot acts on a bare one).
+_SETTINGS_COMMANDS = ("botchat", "voicereply", "greetings", "subagents",
+                      "priority")
+
+
+def _is_settings_command(text: str) -> bool:
+    """True when the message is a settings command (bare or with an
+    @username suffix / argument)."""
+    stripped = (text or "").strip().lower()
+    if not stripped.startswith("/"):
+        return False
+    word = stripped[1:].split(None, 1)[0].split("@", 1)[0]
+    return word in _SETTINGS_COMMANDS
+
+
+def _settings_name_text(text: str) -> str:
+    """The text of a settings command with the command word and its
+    first argument removed — for addressing checks. The argument is
+    a value (a bot name for /priority, a number for /subagents), not
+    addressing, so it must not count as naming a bot. A name before
+    the command ("Jarvis, /priority ...") stays, as does anything
+    after the argument."""
+    stripped = (text or "").strip()
+    match = re.search(r"/\S+", stripped)
+    if not match:
+        return stripped
+    rest = stripped[match.end():]
+    arg = re.match(r"\s+\S+", rest)
+    after = rest[arg.end():] if arg else rest
+    before = stripped[:match.start()]
+    return (before + " " + after).strip()
+
+
 def strip_command_username(text: str, username: str) -> str:
-    """Strip a @username suffix from a command ("/botchat@Jarvis on"
+    """Strip a @username suffix from a command ("/botchat@OtherBot on"
     -> "/botchat on") so the command parsers (botchat.py) see the bare
     command. Discord @mentions normally arrive as <@id>, so this only
     matters for a literally typed @name."""
@@ -245,6 +294,10 @@ def strip_command_username(text: str, username: str) -> str:
 # Bot-chat control confirmations, per bot (see botchat.py). No bot
 # names needed: "we" is both bots.
 BOTCHAT_CONFIRM = {
+    "otherbot": {
+        "on": "Got it — we can chat to each other in this server now.",
+        "off": "Got it — we'll only talk to you here, not to each other.",
+    },
     "jarvis": {
         "on": "Very good, sir — we may talk to each other here now.",
         "off": "Very good, sir — we shall only address you here.",
@@ -253,6 +306,11 @@ BOTCHAT_CONFIRM = {
 
 # /voicereply confirmations (per channel), per bot.
 VOICEREPLY_CONFIRM = {
+    "otherbot": {
+        "voice": "Got it — voice-note replies here are voice only from now on.",
+        "text": "Got it — voice-note replies here are text only from now on.",
+        "both": "Got it — voice-note replies here are voice and text again.",
+    },
     "jarvis": {
         "voice": "Very good, sir — voice-note replies here will be voice only.",
         "text": "Very good, sir — voice-note replies here will be text only.",
@@ -262,9 +320,44 @@ VOICEREPLY_CONFIRM = {
 
 # /greetings confirmations (per bot), per bot.
 GREETINGS_CONFIRM = {
+    "otherbot": {
+        "on": "Got it — greetings are on. I'll say welcome back after a long gap.",
+        "off": "Got it — greetings are off. No welcome-back lines.",
+    },
     "jarvis": {
         "on": "Very good, sir — greetings are on.",
         "off": "Very good, sir — greetings are off.",
+    },
+}
+
+# /priority confirmations (per bot).
+PRIORITY_CONFIRM = {
+    "otherbot": {
+        "jarvis": "Got it — Jarvis answers general messages first here. I'll step in if he doesn't reply within 15 seconds.",
+        "otherbot": "Got it — I'll answer general messages first here.",
+        "both": "Got it — we'll both answer general messages here.",
+    },
+    "jarvis": {
+        "jarvis": "Very good, sir — I shall answer general messages first here.",
+        "otherbot": "Very good, sir — OtherBot answers general messages first here. I shall step in if he doesn't reply within 15 seconds.",
+        "both": "Very good, sir — we shall both answer general messages here.",
+    },
+}
+
+# /subagents confirmations (per bot). on/off are fixed lines; max/depth
+# are formatted with the clamped number by the dispatcher.
+SUBAGENTS_CONFIRM = {
+    "otherbot": {
+        "on": "Got it — subagents are on for this channel.",
+        "off": "Got it — subagents are off for this channel. I'll always answer directly.",
+        "max": "Got it — up to {n} subagents per message in this channel.",
+        "depth": "Got it — subagents here go up to depth {n}.",
+    },
+    "jarvis": {
+        "on": "Very good, sir — subagents are on for this channel.",
+        "off": "Very good, sir — subagents are off for this channel. I shall always answer directly.",
+        "max": "Very good, sir — up to {n} subagents per message in this channel.",
+        "depth": "Very good, sir — subagents here go up to depth {n}.",
     },
 }
 
@@ -273,10 +366,11 @@ GREETINGS_CONFIRM = {
 # see botchat.should_welcome_back). Discord has presence greetings
 # too; this is the same flag, the text/voice equivalent.
 WELCOME_BACK_LINES = {
+    "otherbot": "Welcome back, Ben — good to see you again.",
     "jarvis": "Welcome back, sir.",
 }
 
-# /help text (per bot — each notes its own name). The same ten
+# /help text (per bot — each notes its own name). The same twelve
 # commands as the Telegram bots; Discord has no setMyCommands
 # equivalent for prefix commands, so /help itself is the menu.
 _HELP_BODY = (
@@ -285,6 +379,8 @@ _HELP_BODY = (
     "/botchat on|off|status — let us talk to each other in this server, or not\n"
     "/voicereply voice|text|both|default|status — how voice replies come back\n"
     "/greetings on|off|status — welcome-back lines and presence greetings\n"
+    "/subagents on|off|max <n>|depth <n>|status — control fan-out to sub-agents\n"
+    "/priority jarvis|otherbot|both|status — who answers general messages first\n"
     "/image <prompt> — generate an image\n"
     "/video <prompt> — generate a short video\n"
     "/search <question> — search the web\n"
@@ -296,6 +392,7 @@ _HELP_FOOTER = (
     "my messages. \"Both of you\" gets us both."
 )
 HELP_TEXTS = {
+    "otherbot": "I'm OtherBot — here's what I can do:\n" + _HELP_BODY + _HELP_FOOTER,
     "jarvis": "I'm Jarvis, sir — here is what I can do:\n" + _HELP_BODY + _HELP_FOOTER.replace("gets us both.", "gets us both, sir."),
 }
 
@@ -307,6 +404,26 @@ def load_config() -> dict:
         "ben_discord_id": None,
         "poll_seconds": 2,
         "bots": {
+            "otherbot": {
+                "name": "OtherBot",
+                "persona": "Muse — the main assistant, same as in the main chat. Casual, direct, a bit playful.",
+                "token_env": "DISCORD_TOKEN_OTHERBOT",
+                "ack_dm": "Noted — passing that on.",
+                "status_activity": {"type": "playing", "name": "in VR worlds"},
+                # The other bot (for bot-to-bot visibility and talk
+                # control): its Discord user id, display name and the
+                # names Ben uses for it. Config values win over these
+                # defaults (see the per-bot merge below).
+                "other_bot_id": OTHER_BOT_IDS["otherbot"],
+                "other_name": "Jarvis",
+                "other_address_names": ["jarvis"],
+                # Per-bot voice for the Fable no-credits note and the
+                # fan-out confirmation question ({reason}, {n}, {titles}).
+                "fable_note": "Quick note: Fable needs Console credits, so Argon answered instead.",
+                "fanout_confirm_template": ("{reason} I could split this into {n} parts — {titles} — "
+                                            "and run them in parallel, then combine the answers. "
+                                            "It'd cost a bit more. Want me to go ahead? (yes / no)"),
+            },
             "jarvis": {
                 "name": "Jarvis",
                 "persona": "J.A.R.V.I.S. from the Iron Man films — polite, dry-witted British butler, calls Ben 'sir'.",
@@ -315,7 +432,7 @@ def load_config() -> dict:
                 "status_activity": {"type": "listening", "name": "sir"},
                 "other_bot_id": OTHER_BOT_IDS["jarvis"],
                 "other_name": "OtherBot",
-                "other_address_names": ["otherbot"],
+                "other_address_names": ["otherbot", "neon otter"],
                 "fable_note": "A note, sir: Fable needs Console credits, so Argon answered instead.",
                 "fanout_confirm_template": ("{reason} I could split this into {n} parts — {titles} — "
                                             "and run them in parallel, then combine the answers. It "
@@ -554,6 +671,8 @@ class BridgeBot(discord.Client):
         self.botchat_confirm = BOTCHAT_CONFIRM.get(bot_name, {})
         self.voicereply_confirm = VOICEREPLY_CONFIRM.get(bot_name, {})
         self.greetings_confirm = GREETINGS_CONFIRM.get(bot_name, {})
+        self.subagents_confirm = SUBAGENTS_CONFIRM.get(bot_name, {})
+        self.priority_confirm = PRIORITY_CONFIRM.get(bot_name, {})
         self.welcome_back_line = WELCOME_BACK_LINES.get(bot_name, "")
         # Direct-LLM mode (phase 2): OpenCode Go first, Gemini fallback;
         # no keys at all = relay-only mode.
@@ -562,7 +681,22 @@ class BridgeBot(discord.Client):
         self.opencode_key = opencode_api_key()
         self.opencode_model = opencode_model(cfg)
         self.opencode_session = opencode_session_id("discord", bot_name)
-        self.system_prompt = SYSTEM_PROMPTS[bot_name]
+        self.system_prompt = SYSTEM_PROMPTS.get(
+            bot_name,
+            # Unknown bot name (only ever in a scrubbed per-bot copy,
+            # where the other bot is "otherbot" and gemini.py is not
+            # scrubbed): fall back to any prompt rather than crashing.
+            # Production only ever creates the two real bot names.
+            next(iter(SYSTEM_PROMPTS.values())))
+        # Discord-only: live server presence is a real capability
+        # here (Telegram has no presence API). The deterministic
+        # lookup runs before the LLM answers, so the model must never
+        # guess about presence or claim it cannot see it.
+        self.system_prompt += (
+            "\nOn Discord you can check live server presence — who is "
+            "online and what game someone is playing — the live lookup "
+            "runs before you answer, so never guess about presence and "
+            "never claim you cannot see it.")
         # Per-bot voice for the Fable no-credits note and the fan-out
         # confirmation question (routing/orchestrator fall back to
         # neutral defaults when these are absent, e.g. in tests).
@@ -648,6 +782,34 @@ class BridgeBot(discord.Client):
         voice trigger fires)."""
         return botchat.voicereply_setting(bridge_dir(), chat_id)
 
+    def subagents_setting(self, chat_id) -> dict:
+        """This channel's subagents setting: {"on", "max", "depth"}
+        (see botchat.subagents_setting)."""
+        return botchat.subagents_setting(bridge_dir(), chat_id)
+
+    def _will_speak(self, chat_id, had_voice: bool = False,
+                    force_voice: bool = False,
+                    smart_voice: bool = False) -> bool:
+        """True when a reply in this channel WILL be spoken aloud: the
+        bot is in a voice channel (every reply is spoken there too),
+        or a voice delivery branch is taken (voice note answered,
+        /voice forced it, the smart voice trigger fired, or the
+        /voicereply setting says "both"/"voice") AND the mode says
+        voice — an explicit "text" setting makes even a voice note or
+        a smart-voice reply text-only. Computed the same way the
+        delivery branches below decide, so the voice_delivery flag on
+        a direct reply always matches the actual delivery (6 Dec 2026
+        — the model must know the reply will be spoken, or it asks
+        "want me to reply with a voice note?" while the voice note is
+        already being sent)."""
+        if self._voice_client is not None and self._voice_client.is_connected():
+            return True
+        if not (had_voice or force_voice or smart_voice
+                or self.voicereply_setting(chat_id) in ("both", "voice")):
+            return False
+        mode = "both" if force_voice else self.voice_mode(chat_id)
+        return mode in ("both", "voice")
+
     def welcome_prefix(self) -> str | None:
         """The welcome-back line for Ben's first message after a 6+
         hour gap (greetings must be on for this bot), else None.
@@ -694,15 +856,20 @@ class BridgeBot(discord.Client):
                                   raw_text: str) -> bool:
         """True if the message is addressed to the OTHER bot (by name,
         @mention or reply) and NOT to this bot and not to both bots —
-        i.e. the other bot handles it and this one stays silent."""
+        i.e. the other bot handles it and this one stays silent. For
+        a settings command the command word and its first argument
+        are stripped for the name checks: the argument is a value (a
+        bot name for /priority), not addressing."""
         if contains_both_phrase(raw_text):
             return False
-        if (contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
+        name_text = (_settings_name_text(raw_text)
+                     if _is_settings_command(raw_text) else raw_text)
+        if (contains_bot_name(name_text, ADDRESS_NAMES[self.bot_name])
                 or (self.user is not None
                     and self.user in (message.mentions or []))
                 or await self._is_reply_to_me(message)):
             return False
-        if contains_bot_name(raw_text, self.other_address_names):
+        if contains_bot_name(name_text, self.other_address_names):
             return True
         if (self.other_bot_id is not None
                 and (f"<@{self.other_bot_id}>" in raw_text
@@ -735,8 +902,8 @@ class BridgeBot(discord.Client):
 
     async def on_ready(self) -> None:
         self.log.info("Logged in as %s (id %s)", self.user, self.user.id)
-        # Per-bot status line (config-driven): Jarvis "Listening to sir".
-        # Never fatal if it fails.
+        # Per-bot status line (config-driven): OtherBot "Playing in VR
+        # worlds", Jarvis "Listening to sir". Never fatal if it fails.
         activity = status_activity(self.bot_cfg)
         if activity is not None:
             try:
@@ -1137,7 +1304,11 @@ class BridgeBot(discord.Client):
         on the server", "is Gareth online", "what is Gareth playing") from
         REAL guild data, not a Gemini guess. Returns True if the text was
         such a question (handled here). Works in a server channel, or in a
-        DM when the bot is in exactly one server."""
+        DM when the bot is in exactly one server. The question is
+        detected (a cheap regex) before any guild fetch, so ordinary
+        messages never pay for the member list."""
+        if presence_mod.detect_server_question(text) is None:
+            return False
         guild = message.guild
         if guild is None:
             try:
@@ -1257,12 +1428,15 @@ class BridgeBot(discord.Client):
                                 where: str, parts: list[dict],
                                 sent=None,
                                 peer_context: str | None = None,
-                                reply_prefix: str | None = None) -> bool:
+                                reply_prefix: str | None = None,
+                                subagents: dict | None = None) -> bool:
         """Run a fan-out and deliver it as ONE message: sent with the
         first tree level, edited as nested lines land, ending with the
         combined answer + full tree. `sent` resumes editing an
         existing message (a confirmation question). `peer_context`
         (the other bot's recent server messages) goes to the combiner.
+        `subagents` is this channel's /subagents setting (None = the
+        defaults: on, up to 3 per message, up to depth 2).
         Returns True when delivered (or when a nested confirmation
         question is shown and pending), False when every part failed
         (caller falls back to a single direct answer) or the question
@@ -1291,9 +1465,13 @@ class BridgeBot(discord.Client):
         async def on_progress(nodes) -> None:
             await show(format_fanout_tree(nodes) + INTERIM_SUFFIX)
 
+        setting = subagents or {"on": True, "max": MAX_FANOUT_PARTS,
+                                "depth": MAX_FANOUT_DEPTH}
         result = await run_fan_out(self, text, parts,
                                    on_progress=on_progress,
-                                   peer_context=peer_context)
+                                   peer_context=peer_context,
+                                   max_parts=setting.get("max", MAX_FANOUT_PARTS),
+                                   max_depth=setting.get("depth", MAX_FANOUT_DEPTH))
         if result.get("needs_confirmation") is not None:
             nc = result["needs_confirmation"]
             question = format_fanout_confirmation(
@@ -1432,15 +1610,68 @@ class BridgeBot(discord.Client):
         self.append_reply_block(where, question)
         await self._send_text(message.channel, question)
 
+    async def _priority_gate_or_silent(self, channel_id,
+                                       message_id) -> bool:
+        """True when this bot should answer a general (neither-named)
+        message or bare action command in this channel: it is the
+        first-priority bot (it writes a claim first), priority is
+        "both", or the first bot has not claimed the message within a
+        moment (the fallback — the first bot is down or stuck).
+        False means stay silent; the first-priority bot is handling
+        it."""
+        verdict = await asyncio.to_thread(
+            botchat.priority_gate, bridge_dir(), channel_id, message_id,
+            self.bot_name)
+        if verdict == "no_claim":
+            # Both bots got the message at once and the first bot may
+            # not have written its claim yet — give it a moment
+            # before falling back to answering.
+            deadline = (time.monotonic()
+                        + botchat.PRIORITY_CLAIM_WAIT_SECONDS)
+            while verdict == "no_claim" and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+                verdict = await asyncio.to_thread(
+                    botchat.priority_gate, bridge_dir(), channel_id,
+                    message_id, self.bot_name)
+            if verdict == "no_claim":
+                # Still no claim: the first bot is down or stuck, so
+                # this bot answers anyway (the fallback).
+                self.log.info(
+                    "Priority: no claim from %s for message %s in "
+                    "channel %s after %.0fs — answering as fallback",
+                    botchat.priority_setting(bridge_dir(), channel_id),
+                    message_id, channel_id,
+                    botchat.PRIORITY_CLAIM_WAIT_SECONDS)
+                verdict = "answer"
+        if verdict != "answer":
+            self.log.info("Priority: %s answers general messages first "
+                          "in channel %s — staying silent for message %s",
+                          botchat.priority_setting(bridge_dir(), channel_id),
+                          channel_id, message_id)
+            return False
+        return True
+
+    def _settings_confirm(self, channel_id, via_general: bool) -> bool:
+        """Whether this bot sends the confirmation reply for a
+        settings command in this channel. An addressed command (or a
+        DM) is always confirmed by this bot; a bare one in a server
+        (via_general) is confirmed only by the first-priority bot
+        (with priority "both", both confirm)."""
+        if not via_general:
+            return True
+        return botchat.should_confirm_settings(bridge_dir(), channel_id,
+                                               self.bot_name)
+
     async def _handle_help(self, message: discord.Message,
                            where: str) -> None:
         """Handle /help (Ben only). Lists every command, plus how to
         address the bot in a server. DMs always answer. In a server a
-        BARE /help is answered by BOTH bots (it is a request to the
-        server, consistent with smart addressing); /help addressed to
-        one bot (@mention, name, or reply) gets only that bot; /help
-        addressed to the other bot gets silence from this bot."""
-        reply = HELP_TEXTS.get(self.bot_name, HELP_TEXTS["jarvis"])
+        BARE /help is the "neither named" case — only the
+        first-priority bot answers it (with the fallback if it does
+        not); /help addressed to one bot (@mention, name, or reply)
+        gets only that bot; /help addressed to the other bot gets
+        silence from this bot."""
+        reply = HELP_TEXTS.get(self.bot_name, HELP_TEXTS["otherbot"])
         self.append_reply_block(where, reply)
         await self._send_text(message.channel, reply)
 
@@ -1479,9 +1710,11 @@ class BridgeBot(discord.Client):
 
         # A voice-message attachment with no text cannot carry a name,
         # so addressing is impossible: a BARE voice note in a server is
-        # answered by BOTH bots; replying to one bot's message with a
-        # voice note addresses it to that bot only. (A voice note WITH
-        # a caption is a normal text message — the caption decides.)
+        # the "neither named" case (only the first-priority bot
+        # answers it — the gate runs after the transcript check);
+        # replying to one bot's message with a voice note addresses it
+        # to that bot only. (A voice note WITH a caption is a normal
+        # text message — the caption decides.)
         has_audio = any(
             (a.content_type or "").startswith("audio/")
             or (a.filename or "").lower().endswith(
@@ -1512,18 +1745,26 @@ class BridgeBot(discord.Client):
         else:
             addressed = True
 
+        # True when the message reaches the main flow below through
+        # smart addressing (not addressed to this bot by
+        # @mention/name/reply): the "neither named" general case,
+        # answered by the first-priority bot only. Settings commands
+        # arriving this way are NOT gated (both bots apply them; only
+        # the first-priority bot confirms).
+        via_general = False
         if not addressed:
             # Not addressed to this bot. Exceptions, in order, before
             # silence: (1) a bot-chat control phrase with no name —
             # only OtherBot acts on it (the setting is shared, so
-            # one confirmation is enough; this bot stays silent, and
+            # one confirmation is enough; Jarvis stays silent, and
             # neither bot runs the judgment on a control phrase);
-            # (2) a bare /help — both bots answer it; /help addressed
-            # to the other bot stays silent; (3) a pending fan-out
-            # confirmation this bot is waiting on ("yes"/"no"); (4) a
-            # message naming the OTHER bot but not this one — the other
-            # bot handles it; (5) smart addressing: the strong model
-            # judges whether the message is directed at the bots at all.
+            # (2) a bare /help — the first-priority bot answers it;
+            # /help addressed to the other bot stays silent; (3) a
+            # pending fan-out confirmation this bot is waiting on
+            # ("yes"/"no"); (4) a message naming the OTHER bot but not
+            # this one — the other bot handles it; (5) smart
+            # addressing: the strong model judges whether the message
+            # is directed at the bots at all.
             low_raw = raw_text.lower()
             if detect_botchat_off(raw_text) or detect_botchat_on(raw_text):
                 if self.bot_name == "otherbot":
@@ -1539,6 +1780,11 @@ class BridgeBot(discord.Client):
                 if await self._addressed_to_other(message, raw_text):
                     self.log.info("Ignoring /help from Ben in server — addressed to %s",
                                   self.other_display)
+                    return
+                # Bare /help: the "neither named" case — only the
+                # first-priority bot answers it.
+                if not await self._priority_gate_or_silent(
+                        message.channel.id, message.id):
                     return
                 where = (f"#{message.channel.name} in {message.guild.name} "
                          f"(channel {message.channel.id})")
@@ -1560,6 +1806,16 @@ class BridgeBot(discord.Client):
                     self.log.info("Smart addressing: directed (confidence %.2f) "
                                   "for %r — answering", verdict["confidence"],
                                   raw_text[:60])
+                    via_general = True
+                    # General (neither-named) message: only the
+                    # first-priority bot answers it — unless it is a
+                    # settings command, which both bots apply (only
+                    # the first-priority bot confirms; the dispatch
+                    # below handles that).
+                    if not _is_settings_command(raw_text):
+                        if not await self._priority_gate_or_silent(
+                                message.channel.id, message.id):
+                            return
                 else:
                     self.log.info("Smart addressing: not directed/unsure (%s) — "
                                   "ignoring", verdict if verdict else "no verdict")
@@ -1575,8 +1831,8 @@ class BridgeBot(discord.Client):
         prefix = self.welcome_prefix()
 
         # Strip the addressing itself before routing, so "@Bot !join",
-        # "Jarvis !join" and "!join" all reach the voice handler, and
-        # "Jarvis, tell Muse ..." reaches the tell-Muse check clean.
+        # "OtherBot !join" and "!join" all reach the voice handler, and
+        # "OtherBot, tell Muse ..." reaches the tell-Muse check clean.
         text = raw_text
         if is_mention and self.user:
             text = re.sub(rf"<@!?{self.user.id}>", "", text).strip()
@@ -1736,21 +1992,37 @@ class BridgeBot(discord.Client):
                 return
             action, _rest = parse_botchat_command(
                 strip_command_username(text, self.user.name if self.user else ""))
+            # A bare settings command in a server is applied by BOTH
+            # bots; only the first-priority bot confirms it.
+            confirm = self._settings_confirm(message.channel.id, via_general)
             if action in ("status", "show"):
                 on = botchat.botchat_on(bridge_dir(), message.channel.id)
                 turns = botchat.turns_since_ben(bridge_dir(), message.channel.id)
                 reply = botchat.botchat_status_text(on, turns)
-                self.append_reply_block(where, reply)
-                await self._send_text(message.channel, reply)
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
                 return
             if action in ("on", "off"):
                 self.relay_ben(str(message.author), author_id, where, text)
-                await self._handle_botchat_control(message, action, where,
-                                                   action=action)
+                if via_general:
+                    botchat.set_botchat(bridge_dir(), message.channel.id,
+                                        action == "on")
+                    self.log.info("Bot-chat turned %s in channel %s by Ben "
+                                  "(bare command)", action, message.channel.id)
+                    if confirm:
+                        reply = self.botchat_confirm.get(action, "")
+                        if reply:
+                            self.append_reply_block(where, reply)
+                            await self._send_text(message.channel, reply)
+                else:
+                    await self._handle_botchat_control(message, action, where,
+                                                       action=action)
                 return
             reply = "Usage: /botchat on | /botchat off | /botchat status"
-            self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
             return
 
         # /voicereply voice|text|both|default|status (Ben only, per
@@ -1762,11 +2034,15 @@ class BridgeBot(discord.Client):
             self.relay_ben(str(message.author), author_id, where, text)
             action, _rest = parse_voicereply_command(
                 strip_command_username(text, self.user.name if self.user else ""))
+            # A bare settings command in a server is applied by BOTH
+            # bots; only the first-priority bot confirms it.
+            confirm = self._settings_confirm(message.channel.id, via_general)
             if action in ("status", "show"):
                 setting = self.voicereply_setting(message.channel.id)
                 reply = botchat.voicereply_status_text(setting)
-                self.append_reply_block(where, reply)
-                await self._send_text(message.channel, reply)
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
                 return
             if action == "default":
                 botchat.set_voicereply(bridge_dir(), message.channel.id, None)
@@ -1774,20 +2050,22 @@ class BridgeBot(discord.Client):
                          "default." if self.bot_name == "otherbot" else
                          "Very good, sir — voice replies here are back to the "
                          "smart default.")
-                self.append_reply_block(where, reply)
-                await self._send_text(message.channel, reply)
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
                 return
             if action in ("voice", "text", "both"):
                 botchat.set_voicereply(bridge_dir(), message.channel.id, action)
                 reply = self.voicereply_confirm.get(action, "")
-                if reply:
+                if reply and confirm:
                     self.append_reply_block(where, reply)
                     await self._send_text(message.channel, reply)
                 return
             reply = ("Usage: /voicereply voice | /voicereply text | /voicereply both | "
                      "/voicereply default | /voicereply status")
-            self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
             return
 
         # /greetings on|off|status (Ben only). The flag is per bot, not
@@ -1799,28 +2077,137 @@ class BridgeBot(discord.Client):
             self.relay_ben(str(message.author), author_id, where, text)
             action, _rest = parse_greetings_command(
                 strip_command_username(text, self.user.name if self.user else ""))
+            # A bare settings command in a server is applied by BOTH
+            # bots; only the first-priority bot confirms it.
+            confirm = self._settings_confirm(message.channel.id, via_general)
             if action in ("status", "show"):
                 reply = botchat.greetings_status_text(
                     botchat.greetings_on(bridge_dir()))
-                self.append_reply_block(where, reply)
-                await self._send_text(message.channel, reply)
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
                 return
             if action in ("on", "off"):
                 botchat.set_greetings(bridge_dir(), action == "on")
                 reply = self.greetings_confirm.get(action, "")
-                if reply:
+                if reply and confirm:
                     self.append_reply_block(where, reply)
                     await self._send_text(message.channel, reply)
                 return
             reply = "Usage: /greetings on | /greetings off | /greetings status"
-            self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+            return
+
+        # /subagents on|off|max <n>|depth <n>|status (Ben only, per
+        # channel). Works in DMs too — fan-out happens there as well.
+        # Bare /subagents (or /subagents status) shows the current
+        # setting. max clamps to 1-9, depth to 0-2; the 9-worker total
+        # cap and the depth-2 ceiling are hard internal limits.
+        low = text.lower()
+        if low == "/subagents" or low.startswith("/subagents "):
+            self.relay_ben(str(message.author), author_id, where, text)
+            action, rest = parse_subagents_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            # A bare settings command in a server is applied by BOTH
+            # bots; only the first-priority bot confirms it.
+            confirm = self._settings_confirm(message.channel.id, via_general)
+            if action in ("status", "show"):
+                reply = botchat.subagents_status_text(
+                    self.subagents_setting(message.channel.id))
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action in ("on", "off"):
+                botchat.set_subagents(bridge_dir(), message.channel.id,
+                                      on=(action == "on"))
+                reply = self.subagents_confirm.get(action, "")
+                if reply and confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action in ("max", "depth"):
+                try:
+                    n = int((rest or "").strip().split()[0])
+                except (ValueError, IndexError):
+                    n = None
+                if n is None:
+                    reply = f"Usage: /subagents {action} <number>"
+                    if confirm:
+                        self.append_reply_block(where, reply)
+                        await self._send_text(message.channel, reply)
+                    return
+                kwarg = "max_parts" if action == "max" else "depth"
+                setting = botchat.set_subagents(
+                    bridge_dir(), message.channel.id, **{kwarg: n})
+                actual = setting["max"] if action == "max" else setting["depth"]
+                reply = self.subagents_confirm.get(action, "").format(n=actual)
+                if reply and confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            reply = ("Usage: /subagents on | /subagents off | /subagents max <1-9> | "
+                     "/subagents depth <0-2> | /subagents status")
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+            return
+
+        # /priority jarvis|otherbot|both|status (Ben only, per
+        # channel). Sets which bot answers a general (neither-named)
+        # message or bare command in this channel; the other bot holds
+        # its reply, and steps in if the first bot doesn't answer
+        # within 15 seconds. Named messages, DMs, and explicit "both
+        # of you" are unchanged. A bare command is applied by BOTH
+        # bots; only the first-priority bot confirms (for a change,
+        # the NEW priority bot confirms). Group-only like /botchat.
+        low = text.lower()
+        if low == "/priority" or low.startswith("/priority "):
+            if is_dm:
+                self.relay_ben(str(message.author), author_id, where, text)
+                reply = self.botchat_group_only_reply()
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            action, _rest = parse_priority_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            confirm = self._settings_confirm(message.channel.id, via_general)
+            if action in ("status", "show"):
+                reply = botchat.priority_status_text(
+                    botchat.priority_setting(bridge_dir(), message.channel.id))
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action in ("jarvis", "otherbot", "both"):
+                self.relay_ben(str(message.author), author_id, where, text)
+                setting = botchat.set_priority(bridge_dir(),
+                                               message.channel.id, action)
+                # The NEW priority bot confirms: the setting is the
+                # same for both bots after applying (idempotent), so
+                # there is no race over who confirms. An addressed
+                # command is always confirmed by the addressed bot.
+                if (not via_general) or setting == "both" \
+                        or setting == self.bot_name:
+                    reply = self.priority_confirm.get(setting, "")
+                    if reply:
+                        self.append_reply_block(where, reply)
+                        await self._send_text(message.channel, reply)
+                return
+            reply = ("Usage: /priority jarvis | /priority otherbot | "
+                     "/priority both | /priority status")
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
             return
 
         # /help (Ben only). DMs always answer. In a server a BARE /help
-        # is answered by BOTH bots; /help addressed to the other bot
-        # gets silence from this bot (the addressed path above already
-        # let addressed-to-me /help through).
+        # is the "neither named" case — only the first-priority bot
+        # answers it; /help addressed to the other bot gets silence
+        # from this bot (the addressed path above already let
+        # addressed-to-me /help through).
         low = text.lower()
         if low == "/help" or low.startswith("/help "):
             if not is_dm and await self._addressed_to_other(message, raw_text):
@@ -1862,12 +2249,17 @@ class BridgeBot(discord.Client):
                 self.relay_ben(str(message.author), author_id, where, text)
                 ref_msg = pending.get("message")
                 if pending.get("nested") is not None:
-                    # Nested split: resume the held fan-out.
+                    # Nested split: resume the held fan-out. The
+                    # CURRENT /subagents setting applies (Ben may
+                    # have changed it since the question was asked).
                     self.log.info("Nested fan-out %s by Ben — resuming",
                                   "confirmed" if answer == "yes" else "declined")
+                    setting = self.subagents_setting(message.channel.id)
                     result = await resume_fan_out(self, pending,
                                                   answer == "yes",
-                                                  peer_context=peer_context)
+                                                  peer_context=peer_context,
+                                                  max_parts=setting["max"],
+                                                  max_depth=setting["depth"])
                     if result["text"] is not None:
                         final = await self._fanout_final_text(result, where, prefix)
                         await self._deliver_text(message, final, ref_msg)
@@ -1895,7 +2287,8 @@ class BridgeBot(discord.Client):
                             message, pending["text"], where,
                             pending["parts"], sent=ref_msg,
                             peer_context=peer_context,
-                            reply_prefix=prefix):
+                            reply_prefix=prefix,
+                            subagents=self.subagents_setting(message.channel.id)):
                         return
                     self.log.warning("Fan-out parts all failed — single direct answer")
                 else:
@@ -1947,6 +2340,13 @@ class BridgeBot(discord.Client):
                                                 intent=intent):
                 return
 
+        # Presence/member questions are answered DETERMINISTICALLY from
+        # live guild data, before the orchestrator — never let the
+        # model guess about presence (6 Dec 2026). The priority gate
+        # above already ran for a general message, so one bot answers.
+        if await self._handle_server_question(message, where, text):
+            return
+
         # Orchestrator: tier-1 classification (Haiku) + tier-2 planning
         # (strong model) for hard messages. The decided handler runs
         # first, then the rest in the original order.
@@ -1958,7 +2358,9 @@ class BridgeBot(discord.Client):
         context = {"is_reply": await self._is_reply_to_me(message),
                    "has_voice": has_audio, "has_photo": has_photo,
                    "command": None}
-        decision = await orchestrate(self, text, context)
+        decision = await orchestrate(
+            self, text, context,
+            subagents=self.subagents_setting(message.channel.id))
         route = decision["route"]
         if force_voice and decision["action"] in ("fan_out", "confirm_fan_out"):
             # /voice means a single spoken answer, not a fan-out.
@@ -1969,7 +2371,9 @@ class BridgeBot(discord.Client):
             if await self._run_fanout_reply(message, text, where,
                                             decision["parts"],
                                             peer_context=peer_context,
-                                            reply_prefix=prefix):
+                                            reply_prefix=prefix,
+                                            subagents=self.subagents_setting(
+                                                message.channel.id)):
                 return
             self.log.warning("Fan-out parts all failed — single direct answer")
             decision = {"action": "answer", "route": route,
@@ -2014,8 +2418,6 @@ class BridgeBot(discord.Client):
         if not force_voice and not smart_voice:
             if await self._handle_search(message, where, text):
                 return
-            if await self._handle_server_question(message, where, text):
-                return
 
         # Attachments: voice notes -> STT, photos -> vision. The results
         # join the message text in the inbox block below.
@@ -2030,10 +2432,37 @@ class BridgeBot(discord.Client):
 
         self.relay_ben(str(message.author), author_id, where, inbox_text)
 
-        # A voice note asking to forward something to Muse: relayed above;
-        # ack only, no generated or spoken reply.
+        # A voice message with no text whose transcript names only the
+        # other bot: stay silent instead of sending a deferral (6 Dec
+        # 2026 — the caption case is already handled by addressing
+        # above, since a captioned voice message carries its text).
+        # Only for bare voice messages: a typed message naming this
+        # bot wins over a transcript naming the other.
         voice_transcripts = [line[len("[voice] "):] for line in media_lines
                              if line.startswith("[voice] ")]
+        if (not is_dm and not text and any(
+                addresses_only_other(t, ADDRESS_NAMES[self.bot_name],
+                                     self.other_address_names)
+                for t in voice_transcripts)):
+            self.log.info("Voice message transcript addresses only %s — ignoring",
+                          self.other_display)
+            return
+
+        if audio_only and not is_dm:
+            # Bare voice message: the "neither named" case — only the
+            # first-priority bot answers it. A transcript naming this
+            # bot, or "both of you", is addressed — both answer the
+            # latter, this bot the former.
+            if not (any(contains_bot_name(t, ADDRESS_NAMES[self.bot_name])
+                        for t in voice_transcripts)
+                    or any(contains_both_phrase(t)
+                           for t in voice_transcripts)):
+                if not await self._priority_gate_or_silent(
+                        message.channel.id, message.id):
+                    return
+
+        # A voice note asking to forward something to Muse: relayed above;
+        # ack only, no generated or spoken reply.
         if any(detect_tell_muse(t) for t in voice_transcripts):
             self.log.info("Tell-Muse request via voice note — relayed, ack only")
             await self._send_text(message.channel,
@@ -2050,15 +2479,22 @@ class BridgeBot(discord.Client):
         # Text replies carry the model tag; voice replies (a /voice
         # command, a voice note, or the smart voice trigger) must not —
         # nothing annotated is spoken or shown in the voice output.
+        # voice_delivery tells the model the reply will ALSO be spoken
+        # (6 Dec 2026), so it never asks whether to send a voice note.
+        setting = self.voicereply_setting(message.channel.id)
+        speak = self._will_speak(message.channel.id,
+                                 had_voice=had_voice,
+                                 force_voice=force_voice,
+                                 smart_voice=smart_voice)
         reply = await try_direct_reply(
             self, inbox_text, model=decision["model"],
             annotate=not (force_voice or smart_voice or had_voice),
-            extra_context=peer_context)
+            extra_context=peer_context,
+            voice_delivery=speak)
         if reply is not None:
             if prefix:
                 reply = prefix + "\n" + reply
             self.append_reply_block(where, reply)
-            setting = self.voicereply_setting(message.channel.id)
             if had_voice:
                 self.log.info("Voice reply trigger: voice note (mode %s)",
                               self.voice_mode(message.channel.id))
@@ -2150,7 +2586,7 @@ class BridgeBot(discord.Client):
 def run_check(cfg: dict, bot_name: str) -> int:
     init_paths(bot_name)
     bcfg = bot_config(cfg, bot_name)
-    print(f"Jarvis Discord bot — setup check ({bcfg['name']})")
+    print(f"OtherBot/Jarvis Discord bot — setup check ({bcfg['name']})")
     print(f"  directory:      {BASE_DIR}")
     print(f"  config.json:    {'ok' if CONFIG_PATH.exists() else 'MISSING (defaults used)'}")
     print(f"  inbox file:     {'ok' if PATHS['inbox'].exists() else 'MISSING'} ({PATHS['inbox'].name})")
@@ -2192,7 +2628,7 @@ def run_check(cfg: dict, bot_name: str) -> int:
     print("  Bot chat: /botchat on|off|status (default off, max 3 turns); "
           "voice replies: /voicereply voice|text|both|default|status "
           "(default smart); greetings: /greetings on|off|status (default off)")
-    print(f"  voice id:         jarvis -> {media.VOICE_IDS['jarvis']}")
+    print(f"  voice ids:        otherbot -> {media.VOICE_IDS['otherbot']} (Chris), jarvis -> {media.VOICE_IDS['jarvis']}")
     print(f"  image generation: model {media.IMAGE_GEN_MODEL} — Pollinations free tier first (no key); Gemini fallback when billing is on (~$0.034/image)")
     print("  web search: Brave Search HTML, no key — live results fed to the direct LLM with sources")
     print("  video generation: Pollinations, needs a free API key (POLLINATIONS_API_KEY) — free signup at enter.pollinations.ai, free Quest credits, then ~$0.05/video")
@@ -2216,9 +2652,9 @@ def run_check(cfg: dict, bot_name: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Jarvis Discord bridge bot")
-    parser.add_argument("bot", nargs="?", default="jarvis", choices=BOT_NAMES,
-                        help="which bot to run (default: jarvis)")
+    parser = argparse.ArgumentParser(description="OtherBot / Jarvis Discord bridge bot")
+    parser.add_argument("bot", nargs="?", default="otherbot", choices=BOT_NAMES,
+                        help="which bot to run (default: otherbot)")
     parser.add_argument("--check", action="store_true",
                         help="validate setup without connecting to Discord")
     args = parser.parse_args(argv)

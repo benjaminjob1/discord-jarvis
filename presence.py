@@ -126,12 +126,16 @@ def member_snapshot(members: list, guild_name: str = "") -> dict:
 
     Returns counts plus per-status name lists. Each online/idle/dnd name
     carries its activity where known, e.g. "Ben (playing Green Hell VR)".
+    "humans_online" is the humans who are not offline (for the short
+    "who is on" summary); "in_voice" is who is in a voice channel,
+    e.g. "Ben (in General)"; "bots_online" counts non-offline bots.
     """
     snap = {
         "guild_name": guild_name,
         "total": 0, "humans": 0, "bots": 0,
         "online": [], "idle": [], "dnd": [], "offline": [],
-        "online_count": 0,
+        "online_count": 0, "humans_online": [], "in_voice": [],
+        "bots_online": 0,
     }
     for m in members:
         snap["total"] += 1
@@ -148,16 +152,24 @@ def member_snapshot(members: list, guild_name: str = "") -> dict:
             # "Online right now" counts people, not bots.
             if not _is_bot(m):
                 snap["online_count"] += 1
+                snap["humans_online"].append(label)
+            else:
+                snap["bots_online"] += 1
             snap[status].append(label)
         else:
             snap["offline"].append(label)
+        voice = getattr(m, "voice", None)
+        channel = getattr(voice, "channel", None) if voice else None
+        channel_name = getattr(channel, "name", None) if channel else None
+        if channel_name:
+            snap["in_voice"].append(f"{_display_name(m)} (in {channel_name})")
     return snap
 
 
-def _short_list(names: list[str]) -> str:
+def _short_list(names: list[str], cap: int = MAX_NAMES_LISTED) -> str:
     if not names:
         return "—"
-    shown = names[:MAX_NAMES_LISTED]
+    shown = names[:cap]
     extra = len(names) - len(shown)
     text = ", ".join(shown)
     if extra:
@@ -207,6 +219,7 @@ _QUESTION_PATTERNS: list[tuple[str, re.Pattern]] = [
         re.IGNORECASE)),
     ("list_members", re.compile(
         r"(list|show)( me)? (the )?(server )?members|"
+        r"(list|show) (everyone|everybody|all|all members|all the members)\b|"
         r"who'?s in the server|who is in the server",
         re.IGNORECASE)),
 ]
@@ -223,11 +236,23 @@ def detect_server_question(text: str) -> tuple[str, str | None] | None:
     low = (text or "").strip().lower()
     if not low:
         return None
-    # "What am I playing / am I online" — the asker means themself (Ben).
+    # "Am I online / what game am I on" — the asker means themself (Ben).
+    # is_online is checked first: a combined question ("am I online and
+    # what game am I on") routes to is_online, whose answer already
+    # appends the activity, so Ben gets both facts. "i am online"
+    # covers "do you know if I am online"; "what game ... on" covers
+    # "what game am I on" / "what game is X on" (no "playing" needed).
+    if re.search(r"(?<!what game )\b(i am|am i) (online|on|here)\b", low):
+        return ("is_online", "am i")
+    game_match = re.search(
+        r"\bwhat game (?:am i|is (.+?)) (?:on|playing)\b", low)
+    if game_match:
+        name = game_match.group(1)
+        if name is None:
+            return ("what_playing", "am i")
+        return ("what_playing", name.strip().strip("?.,!"))
     if re.search(r"\bwhat am i (playing|doing)\b", low):
         return ("what_playing", "am i")
-    if re.search(r"\bam i (online|on|here)\b", low):
-        return ("is_online", "am i")
     for kind, pattern in _QUESTION_PATTERNS:
         match = pattern.search(low)
         if not match:
@@ -264,16 +289,22 @@ def answer_server_question(members: list, guild_name: str, text: str,
             )
 
         if kind == "who_online":
-            parts = []
-            if snap["online"]:
-                parts.append(f"Online now: {_short_list(snap['online'])}.")
-            if snap["idle"]:
-                parts.append(f"Idle: {_short_list(snap['idle'])}.")
-            if snap["dnd"]:
-                parts.append(f"Do not disturb: {_short_list(snap['dnd'])}.")
-            if snap["offline"]:
-                parts.append(f"Offline: {_short_list(snap['offline'])}.")
-            return " ".join(parts) if parts else f"No members found on {server}."
+            # Short smart summary by default: how many humans are
+            # online, who is in voice, and the bots as a count — never
+            # a wall of names, and never the offline list. The full
+            # list is only for an explicit "list everyone".
+            humans = snap["humans_online"]
+            if not humans:
+                return f"Nobody is online on {server} right now."
+            parts = [f"{snap['online_count']} online on {server}: "
+                     f"{_short_list(humans, cap=10)}."]
+            if snap["in_voice"]:
+                parts.append(f"In voice: {_short_list(snap['in_voice'], cap=10)}.")
+            if snap["bots_online"]:
+                parts.append(f"Plus {snap['bots_online']} bot"
+                             f"{'s' if snap['bots_online'] != 1 else ''} online.")
+            parts.append("Say 'list everyone' for the full list.")
+            return " ".join(parts)
 
         if kind == "list_members":
             all_names = (snap["online"] + snap["idle"] + snap["dnd"]
@@ -328,6 +359,10 @@ async def get_members(guild) -> list:
 # ---------------------------------------------------------------- greetings
 
 _GREET_LINES = {
+    "otherbot": {
+        "online": "Hey, you're back online! What are we getting into today?",
+        "game": "Oh nice — {activity}! Want me to look anything up about it, or just enjoy?",
+    },
     "jarvis": {
         "online": "Good to see you back online, sir.",
         "game": "I see you've started {activity}, sir. Shall I keep things ready in the meantime?",
@@ -400,6 +435,6 @@ class PresenceGreeter:
     @staticmethod
     def greet_line(bot_name: str, kind: str, activity: str | None) -> str:
         """In-character greeting for a due presence event."""
-        lines = _GREET_LINES.get(bot_name, _GREET_LINES["jarvis"])
+        lines = _GREET_LINES.get(bot_name, _GREET_LINES["otherbot"])
         template = lines.get(kind, lines["online"])
         return template.format(activity=activity or "")

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Media helpers for the Jarvis Discord bot (phase 2).
+"""Media helpers for the OtherBot / Jarvis Discord bots (phase 2).
 
 Voice notes and photos in DMs / @mentions, image generation, and speaking
 direct-LLM replies into a voice channel.
 
-  - TTS and STT go through ElevenLabs, using the same key as the
-    phone agent (custom.elevenlabs credential, via the
-    surrogate mechanism — see ~/workspace/custom-connectors/custom.elevenlabs/
-    bin/elevenlabs.py). No new account, no new key.
+  - TTS and STT go through ElevenLabs. Key source, in order: the
+    ELEVENLABS_API_KEY environment variable (the GCP path — the VM
+    has no surrogate mechanism), else the registered custom.elevenlabs
+    credential via the surrogate mechanism — see
+    ~/workspace/custom-connectors/custom.elevenlabs/bin/elevenlabs.py.
+    No new account, no new key. The env-key path was added 6 Dec 2026:
+    the surrogate-only version failed on the VM with "No module named
+    'dynamic_credentials'" (a sandbox path that does not exist there),
+    breaking Discord STT and TTS entirely.
   - Image description and image generation go through the Gemini API
     (GEMINI_API_KEY, same as gemini.py). Flash models are multimodal, so
     vision works on the free tier. Image *generation* does NOT have a
@@ -25,9 +30,9 @@ rejected — it needs a ~1GB model download and runs on CPU on this VM,
 while Scribe uses the ElevenLabs key Ben already has.
 
 No new dependency: stdlib only (urllib), same pattern as gemini.py.
-The ElevenLabs key comes from the Secure Vault surrogate flow — never
-hardcode it, never write it into a file. The Gemini key comes from the
-environment only.
+The ElevenLabs key comes from ELEVENLABS_API_KEY when set, else the
+Secure Vault surrogate flow — never hardcode it, never write it into
+a file. The Gemini key comes from the environment only.
 
 Every function never raises; it returns None on any failure and logs.
 ``last_error`` holds a short description of the most recent failure
@@ -49,9 +54,11 @@ import uuid
 
 log = logging.getLogger("media")
 
-# ElevenLabs TTS voice for this bot (Ben, 6 Dec 2026): Jarvis keeps
-# the voice it used before.
+# ElevenLabs TTS voices, one per bot (Ben, 6 Dec 2026): OtherBot
+# speaks as Chris ("Chris - Charming, Down-to-Earth"); Jarvis keeps
+# the voice both bots used before.
 VOICE_IDS = {
+    "otherbot": "iP95p4xoKVk53GoZ742B",  # Chris
     "jarvis": "wDsJlOXPqcvIUKdLXjDs",
 }
 
@@ -101,7 +108,38 @@ last_video_provider: str | None = None
 # after a None return to explain the failure to Ben (notably billing).
 last_error: str | None = None
 
-_SURROGATE_PATH = "/opt/muse/skills/custom-connector-setup/bin"
+# --- ElevenLabs key --------------------------------------------------------
+# Two sources, in order (6 Dec 2026 — the Discord media.py used to have
+# only the surrogate, which does not exist on the GCP VM, so every
+# ElevenLabs call failed with "No module named 'dynamic_credentials'"):
+#   1. ELEVENLABS_API_KEY env var (real key; the GCP path — the VM has
+#      no surrogate mechanism, so the service env must carry this key).
+#   2. The registered custom.elevenlabs credential via the surrogate
+#      mechanism (this sandbox; keeps the local bots working unchanged).
+# The env var is read per call, not at import, so tests can set it and
+# so a key added after import still works.
+
+def _env_elevenlabs_key() -> str:
+    """Real ElevenLabs key from the environment, or '' when unset."""
+    return os.environ.get("ELEVENLABS_API_KEY", "").strip()
+
+
+# --- ElevenLabs surrogate -------------------------------------------------
+
+try:
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import add_surrogate_to_request  # noqa: E402
+    _SURROGATE_OK = True
+except Exception as exc:  # noqa: BLE001 - surrogate missing means no ElevenLabs
+    add_surrogate_to_request = None  # type: ignore[assignment]
+    _SURROGATE_OK = False
+    log.warning("ElevenLabs surrogate unavailable (%s); env-key path still available", exc)
+
+
+def elevenlabs_available() -> bool:
+    """True if an env key is set or the surrogate import worked (no network call)."""
+    return bool(_env_elevenlabs_key()) or (
+        _SURROGATE_OK and add_surrogate_to_request is not None)
 
 
 def _set_error(msg: str | None) -> None:
@@ -110,17 +148,23 @@ def _set_error(msg: str | None) -> None:
 
 
 def _elevenlabs_request(url: str, data: bytes, content_type: str) -> urllib.request.Request:
-    """Build an ElevenLabs request with the surrogate credential attached.
+    """Build an ElevenLabs request: ELEVENLABS_API_KEY as an xi-api-key
+    header when set, else the surrogate credential.
 
-    Raises on surrogate failure — callers catch and return None.
+    Raises when neither key source is available — callers catch and
+    return None. The key value is never logged.
     """
-    if _SURROGATE_PATH not in sys.path:
-        sys.path.insert(0, _SURROGATE_PATH)
-    from dynamic_credentials import add_surrogate_to_request  # noqa: PLC0415
+    api_key = _env_elevenlabs_key()
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", content_type)
-    add_surrogate_to_request(req, "custom.elevenlabs",
-                             allowed_hosts=[ELEVENLABS_HOST])
+    if api_key:
+        req.add_header("xi-api-key", api_key)
+    elif _SURROGATE_OK and add_surrogate_to_request is not None:
+        add_surrogate_to_request(req, "custom.elevenlabs",
+                                 allowed_hosts=[ELEVENLABS_HOST])
+    else:
+        raise ValueError(
+            "ElevenLabs unavailable (no ELEVENLABS_API_KEY and no surrogate)")
     return req
 
 
@@ -312,7 +356,7 @@ def _pollinations_get(url: str, timeout: int, magic: bytes, kind: str) -> bytes 
     """One Pollinations GET; validates the response magic bytes so a
     rate-limit card or error page is never mistaken for media."""
     req = urllib.request.Request(url, method="GET",
-                                 headers={"User-Agent": "Jarvis-bot/1.0"})
+                                 headers={"User-Agent": "OtherBot-bot/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
@@ -441,7 +485,7 @@ def _download_mp4(url: str, timeout: int = 120) -> bytes | None:
     """Download a video URL; MP4 bytes (ftyp magic) or None."""
     global last_error
     req = urllib.request.Request(url, method="GET",
-                                 headers={"User-Agent": "Jarvis-bot/1.0"})
+                                 headers={"User-Agent": "OtherBot-bot/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:

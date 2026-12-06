@@ -807,11 +807,12 @@ def _normalise_model(name) -> str:
     return strong_model()
 
 
-def _normalise_parts(raw) -> list[dict]:
+def _normalise_parts(raw, max_parts: int = MAX_FANOUT_PARTS) -> list[dict]:
     """Validate a parts list from a planner/worker reply. Each part
     needs a title (a few words) and a self-contained prompt; the model
     is the planner's choice (Haiku for simple subtasks, strong for
-    hard ones). Capped at 3 parts."""
+    hard ones). Capped at `max_parts` (the /subagents setting, default
+    3 — the hard 9-worker total cap in run_fan_out still applies)."""
     parts = []
     if not isinstance(raw, list):
         return parts
@@ -826,12 +827,12 @@ def _normalise_parts(raw) -> list[dict]:
             "prompt": prompt,
             "model": _normalise_model(part.get("model")),
         })
-        if len(parts) >= MAX_FANOUT_PARTS:
+        if len(parts) >= max(1, max_parts):
             break
     return parts
 
 
-def _planner_prompt() -> str:
+def _planner_prompt(max_parts: int = MAX_FANOUT_PARTS) -> str:
     strong = strong_model()
     return (
         "You are the planning tier for Ben's personal AI assistant. "
@@ -846,7 +847,7 @@ def _planner_prompt() -> str:
         "ask)\", \"parts\": [{\"title\": \"a few words, e.g. 'lore'\", "
         "\"prompt\": \"the self-contained instruction for that part\", "
         "\"model\": \"claude-haiku-5-5\" or \"" + strong + "\"}]}} — at "
-        "most 3 parts. Set warranted true only for tasks that are "
+        f"most {max(1, max_parts)} parts. Set warranted true only for tasks that are "
         "large AND split into clearly independent parts (research "
         "from several angles; design with separate lore, mechanics "
         "and asset parts; code plus tests plus review). 'certain': "
@@ -859,10 +860,12 @@ def _planner_prompt() -> str:
     )
 
 
-def parse_planner_response(text: str) -> dict | None:
+def parse_planner_response(text: str,
+                           max_parts: int = MAX_FANOUT_PARTS) -> dict | None:
     """Parse a tier-2 planner reply into {"warranted", "certain",
     "reason", "confirm_question", "parts"}. Returns None when there
-    is no usable JSON or no fan_out block."""
+    is no usable JSON or no fan_out block. Parts are capped at
+    `max_parts` (the /subagents setting)."""
     if not text:
         return None
     raw = text.strip()
@@ -881,7 +884,7 @@ def parse_planner_response(text: str) -> dict | None:
     fan_out = data.get("fan_out")
     if not isinstance(fan_out, dict):
         return None
-    parts = _normalise_parts(fan_out.get("parts"))
+    parts = _normalise_parts(fan_out.get("parts"), max_parts)
     if not fan_out.get("warranted") or not parts:
         return {"warranted": False, "certain": False, "reason": "",
                 "confirm_question": "", "parts": []}
@@ -894,25 +897,27 @@ def parse_planner_response(text: str) -> dict | None:
     }
 
 
-async def plan_fan_out(bridge, text: str) -> dict | None:
+async def plan_fan_out(bridge, text: str,
+                       max_parts: int = MAX_FANOUT_PARTS) -> dict | None:
     """Run the tier-2 planning call (strong model; Fable falls back
     to Argon via opencode_chat when credits are absent — never Haiku
     for these decisions). Returns the parsed plan or None (no key,
     call failed, or unparsable — the caller answers directly with the
-    strong model). Never raises."""
+    strong model). Never raises. `max_parts` (the /subagents setting)
+    caps the plan's parts."""
     if not getattr(bridge, "opencode_key", ""):
         return None
     try:
         reply, _flag, _actual = await opencode_chat(
             bridge.opencode_key, strong_model(), bridge.system_prompt,
-            f"Ben's message: {text}\n\n{_planner_prompt()}",
+            f"Ben's message: {text}\n\n{_planner_prompt(max_parts)}",
             bridge.opencode_session)
     except Exception as exc:  # noqa: BLE001 - planning failure -> direct
         log.warning("Tier-2 planning call failed: %s", exc)
         return None
     if not reply:
         return None
-    plan = parse_planner_response(reply)
+    plan = parse_planner_response(reply, max_parts)
     if plan is None:
         log.warning("Tier-2 planning reply did not parse")
     return plan
@@ -926,7 +931,8 @@ def _strong_default(via: str) -> dict:
 
 async def orchestrate(bridge, text: str, context: dict | None = None,
                       model_override: str | None = None,
-                      triage_fn=None, plan_fn=None) -> dict:
+                      triage_fn=None, plan_fn=None,
+                      subagents: dict | None = None) -> dict:
     """Decide how one message is answered. Returns a decision dict:
       {"action": "answer"|"fan_out"|"confirm_fan_out",
        "route": one of ROUTES,
@@ -944,7 +950,14 @@ async def orchestrate(bridge, text: str, context: dict | None = None,
     triage is uncertain or fails. Fan-out only ever comes from tier 2,
     only for chat_hard/code, and only when tier 2 says it is
     warranted; when tier 2 is not certain about it, the action is
-    "confirm_fan_out" (ask Ben first) instead of "fan_out"."""
+    "confirm_fan_out" (ask Ben first) instead of "fan_out".
+    `subagents` is the /subagents setting dict {"on", "max", "depth"}
+    (botchat.subagents_setting; None = defaults: on, 3, 2). When off,
+    the planner is never called and the answer is always a single
+    direct strong-model reply — no fan-out confirmation question can
+    arise. `max_parts` caps the plan's parts; `max_depth` caps
+    nesting (0 = workers never split further). The 9-worker total cap
+    is a hard internal ceiling, never user-settable."""
     if model_override:
         return await apply_voice_intent(bridge, text, {
             "action": "answer",
@@ -992,13 +1005,37 @@ async def orchestrate(bridge, text: str, context: dict | None = None,
         return {"action": "answer", "route": route, "model": None,
                 "via": "tier1"}
     # chat_hard / code: tier 2 decides single answer vs fan-out.
+    # /subagents off: skip the planner entirely — a single direct
+    # strong-model answer, never a fan-out confirmation question.
+    max_parts = MAX_FANOUT_PARTS
+    if subagents is not None:
+        try:
+            max_parts = max(1, min(MAX_WORKERS_TOTAL,
+                                   int(subagents.get("max", MAX_FANOUT_PARTS))))
+        except (TypeError, ValueError):
+            max_parts = MAX_FANOUT_PARTS
+        if not subagents.get("on", True):
+            log.info("Subagents OFF for this chat — direct strong answer")
+            return {"action": "answer", "route": route,
+                    "model": strong_model(), "via": "tier2"}
     planner = plan_fn or plan_fan_out
     try:
-        plan = await planner(bridge, text)
+        if plan_fn is not None:
+            # Injected planners (tests) take only (bridge, text).
+            plan = await planner(bridge, text)
+        else:
+            plan = await planner(bridge, text, max_parts)
     except Exception as exc:  # noqa: BLE001 - planning failure -> direct
         log.warning("Tier-2 planning failed: %s", exc)
         plan = None
     if plan is None or not plan.get("warranted"):
+        return {"action": "answer", "route": route,
+                "model": strong_model(), "via": "tier2"}
+    # Safety net: a planner (real or injected) that returned more
+    # parts than the setting allows is clamped here.
+    plan = dict(plan)
+    plan["parts"] = list(plan["parts"])[:max_parts]
+    if not plan["parts"]:
         return {"action": "answer", "route": route,
                 "model": strong_model(), "via": "tier2"}
     base = {"route": route, "model": strong_model(),
@@ -1121,10 +1158,12 @@ def _worker_split_prompt(part: dict) -> str:
     )
 
 
-def parse_worker_reply(text: str) -> tuple[str, dict | None]:
+def parse_worker_reply(text: str,
+                       max_parts: int = MAX_FANOUT_PARTS) -> tuple[str, dict | None]:
     """A worker's reply is either ("answer", None) — the text is the
     answer — or ("split", proposal) when the whole reply parses as a
-    split JSON with a valid parts list. Anything else is an answer."""
+    split JSON with a valid parts list. Anything else is an answer.
+    Parts are capped at `max_parts` (the /subagents setting)."""
     if not text:
         return "answer", None
     raw = text.strip()
@@ -1140,7 +1179,7 @@ def parse_worker_reply(text: str) -> tuple[str, dict | None]:
                 data = None
     if not isinstance(data, dict) or data.get("split") is not True:
         return "answer", None
-    parts = _normalise_parts(data.get("parts"))
+    parts = _normalise_parts(data.get("parts"), max_parts)
     if not parts:
         return "answer", None
     return "split", {
@@ -1151,15 +1190,19 @@ def parse_worker_reply(text: str) -> tuple[str, dict | None]:
     }
 
 
-async def _run_worker(bridge, part: dict, depth: int) -> dict:
+async def _run_worker(bridge, part: dict, depth: int,
+                      max_depth: int = MAX_FANOUT_DEPTH,
+                      max_parts: int = MAX_FANOUT_PARTS) -> dict:
     """Run one worker. Returns {"kind": "answer", "title", "model",
     "text", "flag"} or {"kind": "split", "title", "model", "proposal",
     "flag"}. Only a strong-model worker below the max depth gets the
     split option; every other worker answers directly. "flag" is
     "no_credits" when the call fell back from Fable to Argon for
-    missing Console credits."""
+    missing Console credits. `max_depth` is the /subagents depth
+    (0 = workers never split); a split into fewer than 2 parts is
+    never offered."""
     can_split = (part["model"] == strong_model()
-                 and depth < MAX_FANOUT_DEPTH)
+                 and depth < max_depth and max_parts >= 2)
     prompt = (_worker_split_prompt(part) if can_split else part["prompt"])
     reply, flag, actual = await opencode_chat(
         bridge.opencode_key, part["model"], bridge.system_prompt,
@@ -1168,7 +1211,7 @@ async def _run_worker(bridge, part: dict, depth: int) -> dict:
         return {"kind": "failed", "title": part["title"],
                 "model": part["model"], "flag": flag}
     if can_split:
-        kind, proposal = parse_worker_reply(reply)
+        kind, proposal = parse_worker_reply(reply, max_parts)
         if kind == "split":
             return {"kind": "split", "title": part["title"],
                     "model": actual or part["model"],
@@ -1209,24 +1252,30 @@ async def _combine(bridge, text: str, leaves: list[dict],
 async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
                       workers_used: int = 0,
                       on_progress=None,
-                      peer_context: str | None = None) -> dict:
+                      peer_context: str | None = None,
+                      max_parts: int = MAX_FANOUT_PARTS,
+                      max_depth: int = MAX_FANOUT_DEPTH) -> dict:
     """Run a fan-out level: each part gets its own worker call, in
-    parallel (at most 3 per parent), then the strong model combines
-    the leaf results into one reply. Workers may themselves split
-    (depth < 2, strong model only); nested splits run after their
-    parent proposes them, and on_progress(nodes) is called whenever
-    the tree gains a level so the caller can send/edit the reply
-    message. Returns {"text": combined reply or None, "nodes": the
-    tree (each {"title", "model", "children"}), "no_credits": True if
-    any call fell back from Fable to Argon for missing Console
-    credits, "combiner": the model that combined the answer (or
-    None), "workers_used": total workers run, "needs_confirmation":
-    None, or the nested-split payload when a worker was unsure about
-    splitting (the caller asks Ben and resumes with resume_fan_out)}.
+    parallel (at most `max_parts` per parent — the /subagents setting),
+    then the strong model combines the leaf results into one reply.
+    Workers may themselves split (depth < `max_depth`, strong model
+    only); nested splits run after their parent proposes them, and
+    on_progress(nodes) is called whenever the tree gains a level so
+    the caller can send/edit the reply message. Returns {"text":
+    combined reply or None, "nodes": the tree (each {"title", "model",
+    "children"}), "no_credits": True if any call fell back from Fable
+    to Argon for missing Console credits, "combiner": the model that
+    combined the answer (or None), "workers_used": total workers run,
+    "needs_confirmation": None, or the nested-split payload when a
+    worker was unsure about splitting (the caller asks Ben and resumes
+    with resume_fan_out)}.
     If every part fails, "text" is None and the caller answers the
-    message directly with a single model instead. Never raises."""
+    message directly with a single model instead. Never raises. The
+    9-worker total cap (MAX_WORKERS_TOTAL) is a hard internal ceiling
+    on top of the per-message `max_parts` setting."""
+    parts = list(parts)[:max(1, max_parts)]
     results = await asyncio.gather(*[
-        _run_worker(bridge, part, depth) for part in parts
+        _run_worker(bridge, part, depth, max_depth, max_parts) for part in parts
     ])
     workers_used += len(parts)
     leaves: list[dict] = []
@@ -1276,7 +1325,7 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
                                  "workers_used": workers_used}
                 continue
             # Certain split: run the sub-workers now. (Sub-workers run
-            # at depth + 1, which is the max depth, so they never
+            # at depth + 1; when that reaches the max depth they never
             # propose a further split — no deeper confirmation can
             # arise from the recursion below.)
             nodes.append({"title": res["title"],
@@ -1285,7 +1334,8 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
                 await on_progress([dict(n) for n in nodes])
             sub = await run_fan_out(
                 bridge, text, proposal["parts"], depth + 1,
-                workers_used, on_progress, peer_context)
+                workers_used, on_progress, peer_context,
+                max_parts, max_depth)
             workers_used = sub["workers_used"]
             if sub.get("no_credits"):
                 no_credits = True
@@ -1318,7 +1368,9 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
 
 
 async def resume_fan_out(bridge, pending: dict, confirmed: bool,
-                         peer_context: str | None = None) -> dict:
+                         peer_context: str | None = None,
+                         max_parts: int = MAX_FANOUT_PARTS,
+                         max_depth: int = MAX_FANOUT_DEPTH) -> dict:
     """Resume a fan-out held at a nested confirmation gate. `pending`
     is the entry from pending_fanout_entry (with "nested" set to the
     needs_confirmation payload from run_fan_out). On "yes" the
@@ -1326,7 +1378,8 @@ async def resume_fan_out(bridge, pending: dict, confirmed: bool,
     subtask directly. The remaining leaves are then combined exactly
     as in run_fan_out. Returns the same dict shape (with
     "needs_confirmation" always None — a resumed fan-out does not ask
-    again). Never raises."""
+    again). Never raises. `max_parts`/`max_depth` are the CURRENT
+    /subagents setting, re-read by the caller at resume time."""
     nested = pending["nested"]
     proposal = nested["proposal"]
     parent = nested["parent"]
@@ -1337,7 +1390,8 @@ async def resume_fan_out(bridge, pending: dict, confirmed: bool,
     if confirmed:
         sub = await run_fan_out(
             bridge, text, proposal["parts"], nested["depth"] + 1,
-            nested["workers_used"], peer_context=peer_context)
+            nested["workers_used"], peer_context=peer_context,
+            max_parts=max_parts, max_depth=max_depth)
         if sub.get("no_credits"):
             no_credits = True
         # The parent node is the last node added for this level.

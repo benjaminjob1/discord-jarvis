@@ -35,7 +35,7 @@ class FakeMedia:
     def __init__(self, stt="hello there", tts=b"FAKE-MP3"):
         self.stt_text_result = stt
         self.tts_result = tts
-        self.VOICE_IDS = {"jarvis": "v-neo", "otherbot": "v-jar"}
+        self.VOICE_IDS = {"otherbot": "v-neo", "jarvis": "v-jar"}
         self.stt_calls = []
         self.tts_calls = []
 
@@ -84,14 +84,14 @@ class FakeVC:
 class FakeBot:
     def __init__(self, tmp: Path):
         self.ben_id = BEN_ID
-        self.bot_name = "jarvis"
+        self.bot_name = "otherbot"
         self.loop = asyncio.get_event_loop()
         self.voice_session = None
         self.voice_client = None
         self._voice_client = None
         self.user = SimpleNamespace(id=777)
-        botmod.init_paths("jarvis")
-        botmod.PATHS["inbox"] = tmp / "inbox-jarvis.md"
+        botmod.init_paths("otherbot")
+        botmod.PATHS["inbox"] = tmp / "inbox-otherbot.md"
         botmod.PATHS["inbox"].write_text("")
         self.inbox_path = botmod.PATHS["inbox"]
 
@@ -102,7 +102,7 @@ class FakeBot:
 
     def append_voice_reply(self, where, text):
         botmod.append_inbox(botmod.format_inbox_block(
-            botmod.new_msg_id(), "Jarvis (voice reply)", 777, where,
+            botmod.new_msg_id(), "OtherBot (voice reply)", 777, where,
             f"[voice call] {text}"))
 
 
@@ -207,7 +207,34 @@ async def test_failure_modes(tmp):
     # media.py now exists in this repo (parallel build): load_media finds it.
     check("load_media finds the real shared media module",
           voice.load_media() is not None
-          and voice.load_media().VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
+          and voice.load_media().VOICE_IDS["otherbot"] == "iP95p4xoKVk53GoZ742B")
+
+
+async def test_voice_delivery_flag(tmp):
+    # The default (no gemini_fn) branch tells the model the reply will
+    # be spoken into the voice channel (6 Dec 2026 voice-delivery fix),
+    # so it never asks whether to send a voice note.
+    import gemini as gemini_mod
+    calls = {}
+
+    async def _fake_direct(bot, text, **kw):
+        calls["voice_delivery"] = kw.get("voice_delivery")
+        return "spoken reply"
+
+    orig = gemini_mod.try_direct_reply
+    gemini_mod.try_direct_reply = _fake_direct
+    try:
+        fake_bot = FakeBot(tmp)
+        vc = FakeVC()
+        fake_bot._voice_client = vc
+        media = FakeMedia()
+        r = await voice.handle_voice_transcript(
+            fake_bot, int(BEN_ID), "Ben", voice.pcm_to_wav(pcm(2.0)),
+            "voice #general", media_mod=media, gemini_fn=None)
+        check("voice transcript default branch passes voice_delivery=True",
+              r == "spoken reply" and calls.get("voice_delivery") is True)
+    finally:
+        gemini_mod.try_direct_reply = orig
 
 
 async def test_session_attach(tmp):
@@ -252,6 +279,7 @@ async def main() -> int:
         tmp = Path(tmp)
         await test_full_loop(tmp)
         await test_failure_modes(tmp)
+        await test_voice_delivery_flag(tmp)
         await test_session_attach(tmp)
     test_env()
     print("ALL VOICE TESTS PASSED")

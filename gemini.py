@@ -159,20 +159,41 @@ async def gemini_reply(api_key: str, model: str, system_prompt: str, user_text: 
         return None
 
 
+# Appended to the user message when the reply will ALSO be spoken aloud
+# as a voice note (6 Dec 2026): without it the model composed "Want me to
+# reply with a voice note?" while the voice note was already being sent.
+# opencode.py imports this so both direct-reply paths use the same text.
+VOICE_DELIVERY_INSTRUCTION = (
+    "This reply will also be sent as a voice note, so do not ask whether "
+    "to send a voice note, do not offer to speak, and write as if already "
+    "speaking."
+)
+
+
 async def try_direct_reply(bridge, text: str,
-                           extra_context: str | None = None) -> str | None:
+                           extra_context: str | None = None,
+                           voice_delivery: bool = False) -> str | None:
     """Direct-LLM answer for a bot bridge, or None if no key is set or the
     call fails. The bridge needs .gemini_key, .gemini_model, .system_prompt
     and .log attributes (both the Telegram Bridge and the Discord BridgeBot
     provide them). `extra_context` (the other bot's recent group messages)
-    is prepended to the message for this one answer only."""
+    is prepended to the message for this one answer only.
+    `voice_delivery` (6 Dec 2026): the reply will ALSO be spoken aloud as
+    a voice note, so the model is told not to ask whether to send a voice
+    note, not to offer to speak, and to write as if already speaking —
+    without this it composed "Want me to reply with a voice note?" while
+    the voice note was already being sent."""
     if not getattr(bridge, "gemini_key", ""):
         return None
     user_text = ((extra_context + "\n\n" + text) if extra_context else text)
+    if voice_delivery:
+        user_text += "\n\n[" + VOICE_DELIVERY_INSTRUCTION + "]"
     reply = await gemini_reply(bridge.gemini_key, bridge.gemini_model,
                                bridge.system_prompt, user_text)
     if reply:
-        bridge.log.info("Direct Gemini reply via %s (no outbox wait)", bridge.gemini_model)
+        bridge.log.info("Direct Gemini reply via %s (no outbox wait%s)",
+                        bridge.gemini_model,
+                        ", voice delivery" if voice_delivery else "")
     else:
         bridge.log.warning("Gemini direct reply failed; falling back to inbox relay")
     return reply

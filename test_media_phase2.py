@@ -9,6 +9,7 @@ Run: .venv/bin/python test_media_phase2.py
 import asyncio
 import io
 import json
+import os
 import sys
 import tempfile
 import urllib.error
@@ -122,7 +123,7 @@ class FakeMessage:
         self.reactions.append(emoji)
 
 
-def make_bot(tmp, bot_name="jarvis"):
+def make_bot(tmp, bot_name="otherbot"):
     bot.init_paths(bot_name)
     bot.PATHS["inbox"] = Path(tmp) / f"inbox-{bot_name}.md"
     bot.PATHS["outbox"] = Path(tmp) / f"outbox-{bot_name}.md"
@@ -135,7 +136,7 @@ def make_bot(tmp, bot_name="jarvis"):
 
 
 def inbox_text(tmp):
-    p = Path(tmp) / "inbox-jarvis.md"
+    p = Path(tmp) / "inbox-otherbot.md"
     return p.read_text() if p.exists() else ""
 
 
@@ -372,17 +373,17 @@ async def run_tests():
         media.generate_video = orig_vid
 
         # --- 7. !join / !leave with a fake voice channel. In a server
-        # channel these need addressing too (6 Dec 2026 rule): "Jarvis
+        # channel these need addressing too (6 Dec 2026 rule): "OtherBot
         # !join" works, bare "!join" is ignored (see 7b below).
         b = make_bot(tmp)
         vc_channel = FakeVoiceChannel()
         author = FakeAuthor(voice=FakeVoiceState(channel=vc_channel))
-        msg = FakeMessage(author, content="Jarvis !join", guild=FakeGuild())
+        msg = FakeMessage(author, content="OtherBot !join", guild=FakeGuild())
         await b.on_message(msg)
         check("!join connects", b._voice_client is vc_channel.client)
         check("!join confirms in channel",
               msg.channel.sent and "Joined voice-room" in msg.channel.sent[0][0])
-        msg2 = FakeMessage(author, content="Jarvis !leave", guild=FakeGuild())
+        msg2 = FakeMessage(author, content="OtherBot !leave", guild=FakeGuild())
         await b.on_message(msg2)
         check("!leave disconnects", vc_channel.client.disconnected and b._voice_client is None)
 
@@ -398,7 +399,7 @@ async def run_tests():
         # --- 8. !join when Ben is not in a voice channel ---
         b = make_bot(tmp)
         msg = FakeMessage(FakeAuthor(voice=FakeVoiceState(channel=None)),
-                          content="Jarvis !join", guild=FakeGuild())
+                          content="OtherBot !join", guild=FakeGuild())
         await b.on_message(msg)
         check("!join with no channel: plain message",
               msg.channel.sent and "not in a voice channel" in msg.channel.sent[0][0])
@@ -482,7 +483,7 @@ async def run_tests():
         bot.orchestrate = _fake_orch
         bot.try_direct_reply = _never_reached
         try:
-            msg = FakeMessage(FakeAuthor(), content="Jarvis, image and video generation pls",
+            msg = FakeMessage(FakeAuthor(), content="OtherBot, image and video generation pls",
                               guild=FakeGuild())
             await b.on_message(msg)
             check("media 'Image and video generation pls' -> asks for a description, no chat",
@@ -491,7 +492,7 @@ async def run_tests():
             pending = botchat.pending_media(bot.bridge_dir(), msg.channel.id)
             check("media pending 'both' remembered",
                   pending is not None and pending["kind"] == "both", str(pending))
-            msg2 = FakeMessage(FakeAuthor(), content="Jarvis, whatever you want, random even",
+            msg2 = FakeMessage(FakeAuthor(), content="OtherBot, whatever you want, random even",
                                guild=FakeGuild(), channel=msg.channel)
             await b.on_message(msg2)
             files = [f.filename for _, f in msg2.channel.sent if f is not None]
@@ -588,12 +589,56 @@ async def run_tests():
     check("media: text parser joins parts",
           media._parse_text({"candidates": [{"content": {"parts": [
               {"text": "Hello "}, {"text": "there"}]}}]}) == "Hello there")
-    check("media: VOICE_IDS — Jarvis keeps the old voice",
-          media.VOICE_IDS == {"jarvis": "wDsJlOXPqcvIUKdLXjDs"})
+    check("media: VOICE_IDS — OtherBot is Chris, Jarvis keeps the old voice",
+          media.VOICE_IDS["otherbot"] == "iP95p4xoKVk53GoZ742B"
+          and media.VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs"
+          and media.VOICE_IDS["otherbot"] != media.VOICE_IDS["jarvis"])
     body, ctype = media._multipart_body({"model_id": "scribe_v2"}, "file",
                                         "audio.ogg", "audio/ogg", b"ABC")
     check("media: multipart body well-formed",
           b"scribe_v2" in body and b"ABC" in body and ctype.startswith("multipart/form-data"))
+
+    # --- ElevenLabs auth (6 Dec 2026): env key first (the GCP path —
+    # the VM has no surrogate mechanism), surrogate as fallback, and
+    # the surrogate import never breaks the env-key path.
+    saved_key = os.environ.get("ELEVENLABS_API_KEY")
+    os.environ["ELEVENLABS_API_KEY"] = "test-key-123"
+    try:
+        req = media._elevenlabs_request(
+            "https://api.elevenlabs.io/v1/text-to-speech/abc",
+            b"{}", "application/json")
+        check("elevenlabs: env key sets xi-api-key header, no surrogate needed",
+              req.get_header("Xi-api-key") == "test-key-123")
+        check("elevenlabs: env key present -> available",
+              media.elevenlabs_available() is True)
+    finally:
+        if saved_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = saved_key
+    # Neither source: raises (callers catch it and return None).
+    saved_surrogate = media._SURROGATE_OK
+    saved_add = media.add_surrogate_to_request
+    os.environ.pop("ELEVENLABS_API_KEY", None)
+    media._SURROGATE_OK = False
+    media.add_surrogate_to_request = None
+    try:
+        raised = False
+        try:
+            media._elevenlabs_request(
+                "https://api.elevenlabs.io/v1/text-to-speech/abc",
+                b"{}", "application/json")
+        except ValueError:
+            raised = True
+        check("elevenlabs: no key and no surrogate -> raises ValueError",
+              raised)
+        check("elevenlabs: no key and no surrogate -> not available",
+              media.elevenlabs_available() is False)
+    finally:
+        media._SURROGATE_OK = saved_surrogate
+        media.add_surrogate_to_request = saved_add
+        if saved_key is not None:
+            os.environ["ELEVENLABS_API_KEY"] = saved_key
 
     print(f"{'ALL TESTS PASSED' if not failures else 'FAILURES: ' + str(failures)}")
     return 1 if failures else 0

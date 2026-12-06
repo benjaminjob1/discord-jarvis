@@ -28,7 +28,7 @@ FRAGILE — read before trusting this:
 The shared media module (media.py, built in parallel) is imported lazily:
 media.tts_bytes(text, voice_id, model_id="eleven_turbo_v2_5") -> bytes|None
 media.stt_text(audio_bytes, mime="audio/ogg") -> str|None
-media.VOICE_IDS = {"jarvis": ...}
+media.VOICE_IDS = {"otherbot": ..., "jarvis": ...}
 If media.py is absent, voice receive still runs but STT/TTS return None and
 transcripts stay in the inbox for Muse to answer via the outbox (relay).
 """
@@ -254,7 +254,11 @@ async def handle_voice_transcript(bot, user_id: int, user_name: str,
                 reply = await gemini_fn(bot, text)
             else:
                 from gemini import try_direct_reply
-                reply = await try_direct_reply(bot, text)
+                # The reply is spoken into the voice channel below, so
+                # the model is told (6 Dec 2026): never ask whether to
+                # send a voice note, never offer to speak.
+                reply = await try_direct_reply(bot, text,
+                                               voice_delivery=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("Gemini voice reply failed: %s", exc)
         if not reply:

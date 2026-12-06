@@ -13,6 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import gemini
 import opencode
 import orchestrator
 from orchestrator import (
@@ -37,7 +38,7 @@ def make_bridge(**overrides):
         opencode_session="ses_test",
         system_prompt="You are a test bot.",
         log=log,
-        bot_name="jarvis",
+        bot_name="otherbot",
         fable_note=None,
         fanout_confirm_template=None,
     )
@@ -316,6 +317,144 @@ class OrchestrateTests(unittest.TestCase):
                          ("answer", strong_model()))
 
 
+class SubagentsTests(unittest.TestCase):
+    """The /subagents setting (6 Dec 2026): off disables fan-out
+    entirely (no planner call, no confirmation question), max caps
+    the parts per message, depth caps nesting."""
+
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def _hard_text(self):
+        return ("Design a VR world with separate lore, mechanics "
+                "and an asset list, for a multiplayer game.")
+
+    def test_off_skips_planner_entirely(self):
+        async def bad_plan(*args):
+            raise AssertionError("planner must not run when subagents are off")
+        d = self.run_async(orchestrate(
+            make_bridge(), self._hard_text(), {},
+            triage_fn=fake_triage("chat_hard"), plan_fn=bad_plan,
+            subagents={"on": False, "max": 3, "depth": 2}))
+        self.assertEqual((d["action"], d["route"], d["model"], d["via"]),
+                         ("answer", "chat_hard", strong_model(), "tier2"))
+
+    def test_off_never_asks_to_confirm(self):
+        # Even a plan that would ask Ben first cannot produce a
+        # confirmation question when subagents are off.
+        parts = [{"title": "lore", "prompt": "Write the lore.",
+                  "model": CHEAP_MODEL}]
+        d = self.run_async(orchestrate(
+            make_bridge(), self._hard_text(), {},
+            triage_fn=fake_triage("chat_hard"),
+            plan_fn=fake_plan(True, certain=False, parts=parts),
+            subagents={"on": False, "max": 3, "depth": 2}))
+        self.assertEqual(d["action"], "answer")
+
+    def test_on_restores_fan_out(self):
+        parts = [{"title": "lore", "prompt": "Write the lore.",
+                  "model": CHEAP_MODEL}]
+        d = self.run_async(orchestrate(
+            make_bridge(), self._hard_text(), {},
+            triage_fn=fake_triage("chat_hard"),
+            plan_fn=fake_plan(True, certain=True, parts=parts),
+            subagents={"on": True, "max": 3, "depth": 2}))
+        self.assertEqual(d["action"], "fan_out")
+
+    def test_max_clamps_plan_parts(self):
+        parts = [{"title": f"p{i}", "prompt": "do it",
+                  "model": CHEAP_MODEL} for i in range(5)]
+        d = self.run_async(orchestrate(
+            make_bridge(), self._hard_text(), {},
+            triage_fn=fake_triage("chat_hard"),
+            plan_fn=fake_plan(True, certain=True, parts=parts),
+            subagents={"on": True, "max": 2, "depth": 2}))
+        self.assertEqual(len(d["parts"]), 2)
+        self.assertEqual([p["title"] for p in d["parts"]], ["p0", "p1"])
+
+    def test_planner_response_max_parts(self):
+        raw = json.dumps({"fan_out": {"warranted": True, "certain": True,
+                                      "reason": "r",
+                                      "parts": [{"title": f"p{i}",
+                                                 "prompt": "do it",
+                                                 "model": CHEAP_MODEL}
+                                                for i in range(5)]}})
+        self.assertEqual(
+            len(parse_planner_response(raw, max_parts=2)["parts"]), 2)
+        self.assertEqual(
+            len(parse_planner_response(raw, max_parts=1)["parts"]), 1)
+
+    def test_worker_reply_max_parts(self):
+        raw = json.dumps({"split": True, "certain": True, "reason": "r",
+                          "confirm_question": "",
+                          "parts": [{"title": f"p{i}", "prompt": "do it",
+                                     "model": CHEAP_MODEL} for i in range(4)]})
+        kind, prop = parse_worker_reply(raw, max_parts=2)
+        self.assertEqual(kind, "split")
+        self.assertEqual(len(prop["parts"]), 2)
+
+    def test_plan_fan_out_prompt_carries_max(self):
+        bridge = make_bridge()
+        seen = {}
+
+        async def fake_chat(api_key, model, system_prompt, user_text,
+                            session_id, strict=False):
+            seen["prompt"] = user_text
+            return (json.dumps({"fan_out": {"warranted": True,
+                                            "certain": True, "reason": "r",
+                                            "confirm_question": "",
+                                            "parts": [{"title": "a",
+                                                       "prompt": "do a",
+                                                       "model": CHEAP_MODEL}]}}),
+                    None, model)
+        with mock.patch.object(orchestrator, "opencode_chat", fake_chat):
+            plan = self.run_async(plan_fan_out(bridge, "Design a world.",
+                                              max_parts=2))
+        self.assertTrue(plan["warranted"])
+        self.assertIn("at most 2 parts", seen["prompt"])
+
+    def test_run_fan_out_max_parts_caps_workers(self):
+        bridge = make_bridge()
+        parts = [{"title": f"p{i}", "prompt": f"Do part {i}.",
+                  "model": CHEAP_MODEL} for i in range(3)]
+        replies = {
+            (CHEAP_MODEL, "Do part 0."): ("Part 0.", None, CHEAP_MODEL),
+            (strong_model(), "Combine the results"):
+                ("Combined.", None, strong_model()),
+        }
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            result = self.run_async(run_fan_out(bridge, "Do it.", parts,
+                                                max_parts=1))
+        self.assertEqual(result["workers_used"], 1)
+        self.assertEqual([n["title"] for n in result["nodes"]], ["p0"])
+
+    def test_run_fan_out_depth_zero_never_splits(self):
+        bridge = make_bridge()
+        parts = [{"title": "lore", "prompt": "Write the lore.",
+                  "model": strong_model()}]
+        split_json = json.dumps({"split": True, "certain": True,
+                                 "reason": "Two angles.",
+                                 "confirm_question": "",
+                                 "parts": [{"title": "a", "prompt": "do a",
+                                            "model": CHEAP_MODEL}]})
+        # The worker's reply IS the split JSON — but at depth 0 it
+        # never got the split prompt, so the JSON is its answer.
+        replies = {
+            (strong_model(), "Write the lore."):
+                (split_json, None, strong_model()),
+            (strong_model(), "Combine the results"):
+                ("Combined.", None, strong_model()),
+        }
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            result = self.run_async(run_fan_out(bridge, "Write it.", parts,
+                                                max_depth=0))
+        self.assertEqual(result["text"], "Combined.")
+        self.assertEqual(len(result["nodes"]), 1)
+        self.assertEqual(result["nodes"][0]["children"], [])
+
+
 class TreeTests(unittest.TestCase):
     def test_flat_tree(self):
         nodes = [{"title": "lore", "model": CHEAP_MODEL, "children": []},
@@ -492,6 +631,99 @@ class DirectReplyAnnotationTests(unittest.TestCase):
             reply = self.run_async(opencode.try_direct_reply(
                 bridge, "search this", suffix="\n\nSources:\n- example.com"))
         self.assertEqual(reply, "Answer.\n\nSources:\n- example.com\n— via Haiku")
+
+
+class VoiceDeliveryTests(unittest.TestCase):
+    """The voice-delivery flag (6 Dec 2026): when a reply will ALSO be
+    spoken as a voice note, the model is told so in the prompt — or it
+    composes "Want me to reply with a voice note?" while the voice
+    note is already being sent."""
+
+    # The exact failing reply (VM logs 2026-12-06 02:11:19-02:11:25 UTC):
+    # Ben typed "Hey can you speak now", the smart voice trigger fired,
+    # and Haiku composed this 101-char reply — sent as BOTH a voice
+    # note and a text. The question is nonsense when the voice note
+    # already exists.
+    FAILING_REPLY = ("Hey Ben! Yes, I can send voice replies, so I can talk "
+                    "to you now. Want me to reply with a voice note?")
+
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def test_opencode_voice_delivery_adds_instruction(self):
+        bridge = make_bridge()
+        seen = {}
+
+        async def fake_chat(api_key, model, system_prompt, user_text,
+                            session_id, strict=False):
+            seen["user_text"] = user_text
+            return ("Spoken answer.", None, CHEAP_MODEL)
+        with mock.patch.object(opencode, "opencode_chat", fake_chat):
+            reply = self.run_async(opencode.try_direct_reply(
+                bridge, "Hey can you speak now", voice_delivery=True))
+        self.assertEqual(reply, "Spoken answer.\n— via Haiku")
+        self.assertIn("do not ask whether to send a voice note",
+                      seen["user_text"])
+        self.assertIn("write as if already speaking", seen["user_text"])
+
+    def test_opencode_text_delivery_adds_nothing(self):
+        bridge = make_bridge()
+        seen = {}
+
+        async def fake_chat(api_key, model, system_prompt, user_text,
+                            session_id, strict=False):
+            seen["user_text"] = user_text
+            return ("Text answer.", None, CHEAP_MODEL)
+        with mock.patch.object(opencode, "opencode_chat", fake_chat):
+            self.run_async(opencode.try_direct_reply(
+                bridge, "Hey can you speak now"))
+        self.assertNotIn("voice note", seen["user_text"])
+
+    def test_gemini_voice_delivery_adds_instruction(self):
+        bridge = make_bridge(gemini_key="g_test",
+                             gemini_model="gemini-2.5-flash")
+        seen = {}
+
+        async def fake_reply(api_key, model, system_prompt, user_text):
+            seen["user_text"] = user_text
+            return "Spoken answer."
+        with mock.patch.object(gemini, "gemini_reply", fake_reply):
+            reply = self.run_async(gemini.try_direct_reply(
+                bridge, "Hey can you speak now", voice_delivery=True))
+        self.assertEqual(reply, "Spoken answer.")
+        self.assertIn("do not ask whether to send a voice note",
+                      seen["user_text"])
+
+    def test_fallback_carries_voice_delivery_to_gemini(self):
+        # OpenCode fails -> the Gemini fallback still gets the flag.
+        bridge = make_bridge(gemini_key="g_test",
+                             gemini_model="gemini-2.5-flash")
+        seen = {}
+
+        async def fake_chat(*args, **kwargs):
+            return (None, None, None)
+
+        async def fake_reply(api_key, model, system_prompt, user_text):
+            seen["user_text"] = user_text
+            return "Spoken answer."
+        with mock.patch.object(opencode, "opencode_chat", fake_chat), \
+                mock.patch.object(gemini, "gemini_reply", fake_reply):
+            reply = self.run_async(opencode.try_direct_reply(
+                bridge, "Hey can you speak now", voice_delivery=True))
+        self.assertEqual(reply, "Spoken answer.")
+        self.assertIn("do not ask whether to send a voice note",
+                      seen["user_text"])
+
+    def test_regression_failing_reply_text(self):
+        # The failing reply asks "Want me to reply with a voice note?"
+        # — the voice-delivery instruction forbids exactly that
+        # question, so a voice-delivered reply can never contain it.
+        self.assertIn("Want me to reply with a voice note?",
+                      self.FAILING_REPLY)
+        self.assertIn("do not ask whether to send a voice note",
+                      gemini.VOICE_DELIVERY_INSTRUCTION)
+        self.assertIn("do not offer to speak",
+                      gemini.VOICE_DELIVERY_INSTRUCTION)
 
 
 def _stub_chat(replies):

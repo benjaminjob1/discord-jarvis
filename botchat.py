@@ -16,7 +16,9 @@ there — the same file-bridge idea as the inbox/outbox pair:
       {"chats": {chat_id: {"on": bool, "turns": int,
                            "one_off": {"for", "asked_by", "at"} | None,
                            "last_control": {"action", "by", "at"} | None,
-                           "voicereply": "both" | "voice" | "text" | None}},
+                           "voicereply": "both" | "voice" | "text" | None,
+                           "priority": "jarvis" | "otherbot" | "both" | None,
+                           "claims": {message_id: {"bot", "at"}}}},
        "bot": {"greetings": bool, "last_ben_ts": float}}
       "on" is bot-chat (may the bots reply to each other in this
       chat); "turns" counts bot-to-bot turns since Ben's last message
@@ -28,6 +30,10 @@ there — the same file-bridge idea as the inbox/outbox pair:
       hear it (the smart voice trigger); an explicit "both"/"voice"/
       "text" overrides that for every reply in the chat; "greetings"
       is the per-bot presence/welcome-back flag (default off);
+      "priority" is which bot answers a general (neither-named)
+      message or bare command in that chat — "jarvis" (default),
+      "otherbot", or "both"; "claims" records which bot claimed
+      which message (for the priority fallback, see priority_gate);
       "last_ben_ts" is when Ben last messaged this bot (any chat).
 
 State updates are read-modify-write under an exclusive flock on
@@ -72,6 +78,15 @@ CONTROL_DEDUP_SECONDS = 10.0
 
 VOICEREPLY_MODES = ("both", "voice", "text")
 VOICEREPLY_DEFAULT = "both"
+
+# --- subagents (per chat) ------------------------------------------------
+# Fan-out defaults match the orchestrator's current behaviour: on, up to
+# 3 sub-agents per message, up to depth 2. The 9-worker total cap and
+# the depth-2 ceiling are hard internal limits, never user-settable.
+SUBAGENTS_DEFAULT_MAX = 3
+SUBAGENTS_MAX_LIMIT = 9
+SUBAGENTS_DEFAULT_DEPTH = 2
+SUBAGENTS_DEPTH_LIMIT = 2
 
 # --- file paths ---------------------------------------------------------
 
@@ -167,10 +182,38 @@ def peer_context_text(base_dir: Path, chat_id, my_bot: str,
 
 # --- state file ----------------------------------------------------------
 
+# --- priority constants --------------------------------------------------
+# Which bot answers a general (neither-named) message or bare command
+# in a chat: "jarvis" (default — Ben's suggestion), "otherbot", or
+# "both" (the old behaviour: both answer). The first-priority bot
+# writes a claim for the message BEFORE its LLM call; the other bot
+# checks for a live claim before answering and stays silent while
+# one is live. If the claim is older than the timeout with no reply
+# from the first bot in the group context, the other bot answers
+# anyway (the first bot is down or stuck).
+PRIORITY_DEFAULT = "jarvis"
+PRIORITY_BOTS = ("jarvis", "otherbot", "both")
+# Timeout justification: double replies are worse than a slow
+# fallback. A direct LLM reply normally lands in 2-8s, so 15s is
+# ~2x the slow end — a claim older than that with no reply means the
+# first bot is not going to answer, and waiting longer would leave
+# Ben hanging.
+PRIORITY_CLAIM_TIMEOUT_SECONDS = 15.0
+# How long the other bot waits for the first bot's claim to appear
+# when none is recorded yet: both bots got the message at once, and
+# the first bot may not have written its claim yet. 2s is long enough
+# for the first bot to claim (it claims before any LLM call) and
+# short enough that Ben barely notices when the first bot is down.
+PRIORITY_CLAIM_WAIT_SECONDS = 2.0
+# Claims older than this are pruned on write.
+PRIORITY_CLAIM_PRUNE_SECONDS = 60.0
+
+
 def _default_chat_state() -> dict:
     return {"on": False, "turns": 0, "one_off": None,
             "last_control": None, "voicereply": None,
-            "pending_media": None}
+            "pending_media": None, "subagents": None,
+            "priority": None, "claims": None}
 
 
 def _default_state() -> dict:
@@ -268,6 +311,19 @@ def turns_since_ben(base_dir: Path, chat_id) -> int:
         return 0
 
 
+def set_botchat(base_dir: Path, chat_id, on: bool) -> None:
+    """Set bot-chat on/off for this chat, with no dedup claim — the
+    caller decides who confirms. Used for a bare /botchat command,
+    which both bots apply; only the first-priority bot confirms."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["on"] = bool(on)
+        chat["last_control"] = {"action": "on" if on else "off",
+                                "by": None, "at": time.time()}
+        return None
+    _update_state(base_dir, _fn)
+
+
 def claim_control(base_dir: Path, chat_id, action: str,
                   by_bot: str, window: float = CONTROL_DEDUP_SECONDS
                   ) -> bool:
@@ -357,6 +413,180 @@ def set_voicereply(base_dir: Path, chat_id, mode: str | None) -> None:
         chat["voicereply"] = mode if mode in VOICEREPLY_MODES else None
         return None
     _update_state(base_dir, _fn)
+
+
+# --- subagents (per chat) ------------------------------------------------
+# None (unset) is the default: fan-out ON, up to 3 sub-agents per
+# message, up to depth 2. Off means always a single direct answer —
+# never a fan-out confirmation question. Stored as {"on", "max",
+# "depth"}; old state files backfill through _default_chat_state.
+
+def _normalise_subagents(raw) -> dict:
+    """The effective subagents setting for one chat: {"on", "max",
+    "depth"}, clamped (max 1-9, depth 0-2), defaults when unset."""
+    setting = {"on": True, "max": SUBAGENTS_DEFAULT_MAX,
+               "depth": SUBAGENTS_DEFAULT_DEPTH}
+    if not isinstance(raw, dict):
+        return setting
+    if isinstance(raw.get("on"), bool):
+        setting["on"] = raw["on"]
+    try:
+        setting["max"] = max(1, min(SUBAGENTS_MAX_LIMIT,
+                                    int(raw.get("max", SUBAGENTS_DEFAULT_MAX))))
+    except (TypeError, ValueError):
+        setting["max"] = SUBAGENTS_DEFAULT_MAX
+    try:
+        setting["depth"] = max(0, min(SUBAGENTS_DEPTH_LIMIT,
+                                      int(raw.get("depth", SUBAGENTS_DEFAULT_DEPTH))))
+    except (TypeError, ValueError):
+        setting["depth"] = SUBAGENTS_DEFAULT_DEPTH
+    return setting
+
+
+def subagents_setting(base_dir: Path, chat_id) -> dict:
+    """This chat's subagents setting: {"on", "max", "depth"} (clamped,
+    defaults when Ben never set one)."""
+    return _normalise_subagents(get_chat_state(base_dir, chat_id).get("subagents"))
+
+
+def set_subagents(base_dir: Path, chat_id, on: bool | None = None,
+                  max_parts: int | None = None,
+                  depth: int | None = None) -> dict:
+    """Merge a subagents change for this chat (None = leave unchanged)
+    and return the new effective setting. max clamps to 1-9, depth to
+    0-2. Turning off keeps the max/depth values, so re-enabling
+    restores them."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        setting = _normalise_subagents(chat.get("subagents"))
+        if on is not None:
+            setting["on"] = bool(on)
+        if max_parts is not None:
+            try:
+                setting["max"] = max(1, min(SUBAGENTS_MAX_LIMIT, int(max_parts)))
+            except (TypeError, ValueError):
+                pass
+        if depth is not None:
+            try:
+                setting["depth"] = max(0, min(SUBAGENTS_DEPTH_LIMIT, int(depth)))
+            except (TypeError, ValueError):
+                pass
+        chat["subagents"] = setting
+        return setting
+    return _update_state(base_dir, _fn)
+
+
+# --- priority (per chat) ---------------------------------------------------
+# /priority jarvis|otherbot|both|status. Only the first-priority bot
+# answers a general (neither-named) message or a bare command in the
+# chat; named messages, DMs, and explicit "both of you" are unchanged.
+# Settings commands are different: both bots APPLY a bare settings
+# command (so their per-chat settings stay in sync) but only the
+# first-priority bot sends the confirmation reply — see
+# should_confirm_settings.
+
+def _normalise_priority(raw) -> str:
+    """The effective priority for one chat: "jarvis" (default),
+    "otherbot", or "both"."""
+    if raw in PRIORITY_BOTS:
+        return raw
+    return PRIORITY_DEFAULT
+
+
+def priority_setting(base_dir: Path, chat_id) -> str:
+    """This chat's priority: "jarvis" | "otherbot" | "both"
+    (default "jarvis" when Ben never set one)."""
+    return _normalise_priority(get_chat_state(base_dir, chat_id).get("priority"))
+
+
+def set_priority(base_dir: Path, chat_id, value) -> str:
+    """Set this chat's priority (unknown values are ignored) and
+    return the new effective setting."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        if value in PRIORITY_BOTS:
+            chat["priority"] = value
+        return _normalise_priority(chat.get("priority"))
+    return _update_state(base_dir, _fn)
+
+
+def _prune_claims(chat: dict, now: float) -> dict:
+    """This chat's claims dict, with entries older than the prune
+    window dropped. Claims are {message_id: {"bot", "at"}}."""
+    claims = chat.get("claims")
+    if not isinstance(claims, dict):
+        claims = {}
+        chat["claims"] = claims
+        return claims
+    stale = [k for k, v in claims.items()
+             if not isinstance(v, dict)
+             or now - float(v.get("at", 0) or 0) > PRIORITY_CLAIM_PRUNE_SECONDS]
+    for key in stale:
+        del claims[key]
+    return claims
+
+
+def claim_reply(base_dir: Path, chat_id, message_id, bot_name: str) -> None:
+    """Record that this bot is answering message_id in this chat.
+    Called BEFORE the LLM call, so the other bot sees a live claim
+    and holds its reply."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        claims = _prune_claims(chat, time.time())
+        claims[str(message_id)] = {"bot": bot_name, "at": time.time()}
+        return None
+    _update_state(base_dir, _fn)
+
+
+def _claim_entry(base_dir: Path, chat_id, message_id) -> dict | None:
+    """The recorded claim for message_id, or None. A peek — it does
+    not prune or expire anything."""
+    chat = get_chat_state(base_dir, chat_id)
+    claims = chat.get("claims")
+    if not isinstance(claims, dict):
+        return None
+    entry = claims.get(str(message_id))
+    return entry if isinstance(entry, dict) else None
+
+
+def priority_gate(base_dir: Path, chat_id, message_id,
+                  my_bot_name: str) -> str:
+    """Decide whether this bot answers a general (neither-named)
+    message. Returns "answer", "silent", or "no_claim":
+    - priority "both" -> "answer" (both bots answer, as before);
+    - priority is this bot -> write a claim, "answer";
+    - priority is the other bot: a live claim from it -> "silent";
+      a stale claim -> "answer" only if it has not replied in the
+      group context since the claim (a reply there means it did
+      answer, so stay silent even though the claim is stale);
+      no claim at all -> "no_claim" (the caller waits briefly for
+      the first bot's claim to appear, then answers as fallback)."""
+    setting = priority_setting(base_dir, chat_id)
+    if setting == "both":
+        return "answer"
+    if setting == my_bot_name:
+        claim_reply(base_dir, chat_id, message_id, my_bot_name)
+        return "answer"
+    entry = _claim_entry(base_dir, chat_id, message_id)
+    if entry is None:
+        return "no_claim"
+    at = float(entry.get("at", 0) or 0)
+    if time.time() - at > PRIORITY_CLAIM_TIMEOUT_SECONDS:
+        for peer in read_peer_messages(base_dir, chat_id, my_bot_name):
+            if peer.get("ts", 0) >= at:
+                return "silent"
+        return "answer"
+    return "silent"
+
+
+def should_confirm_settings(base_dir: Path, chat_id,
+                            my_bot_name: str) -> bool:
+    """Whether this bot sends the confirmation reply for a bare
+    settings command in this chat. Both bots apply the setting; only
+    the first-priority bot confirms (with priority "both", both
+    confirm, as before)."""
+    setting = priority_setting(base_dir, chat_id)
+    return setting == "both" or setting == my_bot_name
 
 
 # --- pending media (per chat) ------------------------------------------
@@ -456,8 +686,10 @@ def should_welcome_back(base_dir: Path,
 
 # --- command parsing -------------------------------------------------------
 # /botchat on|off|status, /voicereply voice|text|both|default|status,
-# /greetings on|off|status. A @username suffix on the command must
-# already be stripped by the caller.
+# /greetings on|off|status, /subagents on|off|max <n>|depth <n>|status,
+# /priority jarvis|otherbot|both|status.
+# A @username suffix on the command must already be stripped by the
+# caller.
 
 def _parse_command(text: str, command: str, verbs: tuple[str, ...]
                    ) -> tuple[str, str]:
@@ -492,6 +724,21 @@ def parse_greetings_command(text: str) -> tuple[str, str]:
     """("show", "") — bare /greetings; ("on"/"off"/"status", "");
     ("unknown", verb) — anything else."""
     return _parse_command(text, "greetings", ("on", "off", "status"))
+
+
+def parse_subagents_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /subagents; ("on"/"off"/"status", "");
+    ("max"/"depth", "<n>") — the number is the rest, clamped by the
+    setter (max 1-9, depth 0-2); ("unknown", verb) — anything else."""
+    return _parse_command(text, "subagents",
+                          ("on", "off", "status", "max", "depth"))
+
+
+def parse_priority_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /priority; ("jarvis"/"otherbot"/"both"/
+    "status", ""); ("unknown", verb) — anything else."""
+    return _parse_command(text, "priority",
+                          ("jarvis", "otherbot", "both", "status"))
 
 
 # --- plain-word triggers ----------------------------------------------------
@@ -638,3 +885,28 @@ def greetings_status_text(on: bool) -> str:
                 "or start a game, and say welcome back after a long gap.")
     return ("Greetings are OFF — no presence greetings and no "
             "welcome-back lines.")
+
+
+def subagents_status_text(setting: dict) -> str:
+    """The /subagents status line. `setting` is subagents_setting()'s
+    {"on", "max", "depth"} dict."""
+    if not setting.get("on", True):
+        return ("Subagents are OFF for this chat — I always answer "
+                "directly.")
+    return (f"Subagents are ON for this chat — up to {setting['max']} "
+            f"per message, up to depth {setting['depth']}.")
+
+
+def priority_status_text(setting: str) -> str:
+    """The /priority status line. `setting` is priority_setting()'s
+    "jarvis" | "otherbot" | "both"."""
+    if setting == "otherbot":
+        return ("Priority is OtherBot — OtherBot answers general "
+                "messages first in this chat; Jarvis steps in if "
+                "OtherBot doesn't reply within 15 seconds.")
+    if setting == "both":
+        return ("Priority is both — we both answer general messages "
+                "in this chat.")
+    return ("Priority is Jarvis — Jarvis answers general messages "
+            "first in this chat; OtherBot steps in if Jarvis doesn't "
+            "reply within 15 seconds.")

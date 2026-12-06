@@ -22,11 +22,11 @@ def main() -> int:
     failures = 0
 
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("jarvis")
+        bot.init_paths("otherbot")
         # Point the bridge files at the temp dir.
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
-        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-otherbot.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-otherbot.md"
+        bot.PATHS["state"] = Path(tmp) / "state-otherbot.json"
 
         # 1. Inbox block formats and parses back.
         block = bot.format_inbox_block("m-test123", "Ben (id 999)", "999", "dm",
@@ -79,7 +79,7 @@ def main() -> int:
     for name in bot.BOT_NAMES:
         bcfg = bot.bot_config(cfg, name)
         assert bcfg["token_env"] and bcfg["name"], name
-    print("ok: bot config loads (jarvis)")
+    print("ok: both bot configs load (otherbot, jarvis)")
 
     # 6. Server addressing rule (6 Dec 2026): in a server channel the bot
     # replies ONLY when addressed to IT — by name, @mention, or reply to
@@ -87,13 +87,13 @@ def main() -> int:
     # Handlers are exercised with fake messages; GEMINI_API_KEY is unset in
     # this process, so direct replies are None and nothing goes to the net.
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("jarvis")
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
-        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
+        bot.init_paths("otherbot")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-otherbot.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-otherbot.md"
+        bot.PATHS["state"] = Path(tmp) / "state-otherbot.json"
         cfg = bot.load_config()
         cfg["ben_discord_id"] = "999"
-        client = bot.BridgeBot(cfg, "jarvis")
+        client = bot.BridgeBot(cfg, "otherbot")
         client.gemini_key = ""  # relay-only: no network in tests
         # Fake the logged-in bot user so @mentions can be detected.
         fake_self = SimpleNamespace(id=12345)
@@ -158,19 +158,19 @@ def main() -> int:
         msg.guild = None
         asyncio.run(client.on_message(msg))
         assert "hello in dm" in inbox_text()
-        assert sent == ["Very good, sir — passing that on."]
+        assert sent == ["Noted — passing that on."]
         print("ok: DM from Ben without @mention -> processed")
 
         # 6f. Ben by name -> processed (leading name stripped).
-        msg, _, _ = server_message(999, "Jarvis hello there")
+        msg, _, _ = server_message(999, "OtherBot hello there")
         asyncio.run(client.on_message(msg))
         assert "hello there" in inbox_text()
-        assert "Jarvis hello there" not in inbox_text()
+        assert "OtherBot hello there" not in inbox_text()
         print("ok: server message from Ben by name -> processed (name stripped)")
 
         # 6g. Ben naming the OTHER bot -> ignored.
         before = inbox_text()
-        msg, _, _ = server_message(999, "OtherBot hello there")
+        msg, _, _ = server_message(999, "Jarvis hello there")
         asyncio.run(client.on_message(msg))
         assert inbox_text() == before
         print("ok: server message from Ben naming the other bot -> ignored")
@@ -197,15 +197,15 @@ def main() -> int:
             msg.guild = None
             asyncio.run(client.on_message(msg))
             assert "tell Muse check the poll" in inbox_text()
-            assert sent == ["Very good, sir — passing that on."]
+            assert sent == ["Noted — passing that on."]
             print("ok: DM 'tell Muse ...' -> relayed, ack only (no generated reply)")
 
-            # 6j. Server "Jarvis tell Muse ..." -> relayed, ack only.
-            msg, sent, _ = server_message(999, "Jarvis tell Muse check the poll")
+            # 6j. Server "OtherBot tell Muse ..." -> relayed, ack only.
+            msg, sent, _ = server_message(999, "OtherBot tell Muse check the poll")
             asyncio.run(client.on_message(msg))
             assert "tell Muse check the poll" in inbox_text()
-            assert sent == ["Very good, sir — passing that on."]
-            print("ok: server 'Jarvis tell Muse ...' -> relayed, ack only")
+            assert sent == ["Noted — passing that on."]
+            print("ok: server 'OtherBot tell Muse ...' -> relayed, ack only")
 
             # 6k. Server "tell Muse ..." with no addressing -> ignored.
             before = inbox_text()
@@ -214,11 +214,11 @@ def main() -> int:
             assert inbox_text() == before and sent == []
             print("ok: server 'tell Muse ...' without addressing -> ignored")
 
-            # 6l. "Tell Jarvis ..." with no muse/main is NOT a forward.
-            msg, sent, _ = server_message(999, "Tell Jarvis what can you do")
+            # 6l. "Tell OtherBot ..." with no muse/main is NOT a forward.
+            msg, sent, _ = server_message(999, "Tell OtherBot what can you do")
             asyncio.run(client.on_message(msg))
             assert sent == ["hello back"]
-            print("ok: server 'Tell Jarvis ...' (no muse/main) -> normal direct reply")
+            print("ok: server 'Tell OtherBot ...' (no muse/main) -> normal direct reply")
 
             # 6m. Server "both of you" -> processed (both-answer exception).
             msg, sent, _ = server_message(999, "What models are both of you using?")
@@ -227,7 +227,7 @@ def main() -> int:
             print("ok: server 'both of you ...' -> processed (both bots answer)")
 
             # 6n. Server naming BOTH bots -> processed.
-            msg, sent, _ = server_message(999, "Jarvis and OtherBot, what models are you using?")
+            msg, sent, _ = server_message(999, "OtherBot and Jarvis, what models are you using?")
             asyncio.run(client.on_message(msg))
             assert sent == ["hello back"]
             print("ok: server naming both bots -> processed")
@@ -344,7 +344,7 @@ def main() -> int:
             msg, sent, _ = dm9("/model haiku tell Muse hi")
             asyncio.run(client.on_message(msg))
             assert "tell Muse hi" in inbox_text()
-            assert sent == ["Very good, sir — passing that on."]
+            assert sent == ["Noted — passing that on."]
             print("ok: /model haiku tell Muse ... -> relayed, ack only")
 
             # 9g. DM, chat_simple -> Haiku direct reply.
@@ -365,7 +365,7 @@ def main() -> int:
             msg, sent, _ = dm9("Muse should know about the poll")
             asyncio.run(client.on_message(msg))
             assert "Muse should know about the poll" in inbox_text()
-            assert sent == ["Very good, sir — passing that on."]
+            assert sent == ["Noted — passing that on."]
             assert direct_calls == []
             print("ok: DM forward_to_muse -> relayed, ack only (no generated reply)")
 
@@ -422,7 +422,7 @@ def main() -> int:
             decision.update(route="chat_simple", model=CHEAP_MODEL,
                             action="answer", parts=[])
             direct_calls.clear()
-            msg, sent, _ = server9("Jarvis hello there")
+            msg, sent, _ = server9("OtherBot hello there")
             asyncio.run(client.on_message(msg))
             assert sent == ["direct answer"]
             assert direct_calls == [("hello there", CHEAP_MODEL, True)]
@@ -430,7 +430,7 @@ def main() -> int:
 
             # 9n. Server naming the other bot -> ignored entirely.
             before = inbox_text()
-            msg, sent, _ = server9("OtherBot hello there")
+            msg, sent, _ = server9("Jarvis hello there")
             asyncio.run(client.on_message(msg))
             assert inbox_text() == before and sent == []
             print("ok: server naming the other bot -> ignored")
@@ -440,27 +440,27 @@ def main() -> int:
 
     # 10. Bot-to-bot visibility, /botchat, /voicereply, /greetings,
     # smart addressing, smart voice trigger, /help and media dispatch
-    # (6 Dec 2026 deploy). Single-bot view: this repo has one bot, so
-    # the other bot is a fake message author and the ask-one-off
-    # answering half is covered by a claim_bot_turn check (the other
-    # bot's client cannot be constructed here — its config block is
-    # deleted). The two-bot integration is covered by the combined
-    # repo's tests.
+    # (6 Dec 2026 deploy). Two BridgeBot clients share one temp dir
+    # (same inbox/outbox/state + botchat state), like the two
+    # processes on the VM share one bridge dir.
     import time  # noqa: E402
     import botchat  # noqa: E402
     import media as media_mod  # noqa: E402
     with tempfile.TemporaryDirectory() as tmp:
-        bot.init_paths("jarvis")
-        bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
-        bot.PATHS["outbox"] = Path(tmp) / "outbox-jarvis.md"
-        bot.PATHS["state"] = Path(tmp) / "state-jarvis.json"
+        bot.init_paths("otherbot")
+        bot.PATHS["inbox"] = Path(tmp) / "inbox-otherbot.md"
+        bot.PATHS["outbox"] = Path(tmp) / "outbox-otherbot.md"
+        bot.PATHS["state"] = Path(tmp) / "state-otherbot.json"
         cfg = bot.load_config()
         cfg["ben_discord_id"] = "999"
-        client = bot.BridgeBot(cfg, "jarvis")
-        client.gemini_key = ""
-        fake_self = SimpleNamespace(id=1578790788773449888, name="Jarvis")
-        fake_other = SimpleNamespace(id=1578782262445609020, name="OtherBot")
-        client._connection.user = fake_self
+        neo = bot.BridgeBot(cfg, "otherbot")
+        neo.gemini_key = ""
+        jar = bot.BridgeBot(cfg, "jarvis")
+        jar.gemini_key = ""
+        fake_neo = SimpleNamespace(id=1578782262445609020, name="OtherBot")
+        fake_jar = SimpleNamespace(id=1578790788773449888, name="Jarvis")
+        neo._connection.user = fake_neo
+        jar._connection.user = fake_jar
 
         def inbox10():
             p = bot.PATHS["inbox"]
@@ -477,10 +477,14 @@ def main() -> int:
             async def read(self):
                 return self._data
 
+        msg_counter = {"n": 0}
+
         def msg10(content, author_id=999, author_bot=False, guild=True,
                   channel_id=123, mentions=None, reference=None,
-                  attachments=None):
+                  attachments=None, guild_members=None):
             sent = []
+            msg_counter["n"] += 1
+            msg_id = msg_counter["n"]
 
             async def _send(text=None, file=None, **kw):
                 if file is not None:
@@ -504,10 +508,15 @@ def main() -> int:
             channel = SimpleNamespace(
                 name="general" if guild else "dm", id=channel_id,
                 send=_send)
+            guild_obj = None
+            if guild:
+                guild_obj = SimpleNamespace(name="TestServer",
+                                            members=guild_members)
             msg = SimpleNamespace(
+                id=msg_id,
                 author=SimpleNamespace(bot=author_bot, id=author_id,
                                        voice=None),
-                guild=SimpleNamespace(name="TestServer") if guild else None,
+                guild=guild_obj,
                 channel=channel, content=content, mentions=mentions or [],
                 attachments=attachments or [], reference=reference,
                 add_reaction=_react, reply=_reply,
@@ -525,7 +534,8 @@ def main() -> int:
 
         async def _fake_direct10(_bridge, text, **kw):
             direct_calls.append((text, kw.get("extra_context"),
-                                 kw.get("annotate")))
+                                 kw.get("annotate"),
+                                 kw.get("voice_delivery")))
             return "direct answer"
 
         async def _fake_orch10(*_a, **_k):
@@ -543,10 +553,16 @@ def main() -> int:
         orig_poll = media_mod.pollinations_generate_image
         orig_gen = media_mod.gemini_generate_image
         orig_vid = media_mod.generate_video
+        stt10 = {"text": "hello there", "calls": 0}
+
+        def _fake_stt10(*_a, **_k):
+            stt10["calls"] += 1
+            return stt10["text"]
+
         bot.try_direct_reply = _fake_direct10
         bot.orchestrate = _fake_orch10
         bot.judge_addressed = _fake_judge10
-        media_mod.stt_text = lambda *a, **k: "hello there"
+        media_mod.stt_text = _fake_stt10
         media_mod.tts_bytes = lambda *a, **k: b"FAKEMP3"
         media_mod.pollinations_generate_image = lambda *a, **k: b"\xff\xd8\xffJPEGFAKE"
         media_mod.gemini_generate_image = lambda *a, **k: b"\x89PNGFAKE"
@@ -555,167 +571,178 @@ def main() -> int:
             # 10a. Peer context: the other bot's recorded server
             # message appears in the answering context; DMs never share.
             botchat.record_group_message(
-                bot.bridge_dir(), 123, "otherbot",
+                bot.bridge_dir(), 123, "jarvis",
                 "I use Argon for the hard stuff.")
             direct_calls.clear()
-            msg, sent = msg10("Jarvis, what does the other bot use?")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, what does Jarvis use?")
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             assert direct_calls and "I use Argon for the hard stuff." in (
                 direct_calls[0][1] or ""), direct_calls
             print("ok: peer context in answer (other bot's server message in extra_context)")
             direct_calls.clear()
-            msg, sent = msg10("what does the other bot use?", guild=False,
+            msg, sent = msg10("what does Jarvis use?", guild=False,
                               channel_id=456)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             assert direct_calls and direct_calls[0][1] is None, direct_calls
             print("ok: DM never shares peer context (extra_context None)")
 
             # 10b. Bot-chat OFF (default): never replies to the other bot.
             before = inbox10()
-            msg, sent = msg10("Jarvis, what do you think about VR?",
-                              author_id=fake_other.id, author_bot=True)
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, what do you think about VR?",
+                              author_id=fake_jar.id, author_bot=True)
+            asyncio.run(neo.on_message(msg))
             assert sent == [] and inbox10() == before
             print("ok: bot-chat off = never replies to the other bot")
 
-            # 10c. Ask one-off (posting half): this bot posts the
-            # relayed question and the one-off permission is set for
-            # the other bot; the answering half is covered by the
-            # claim check (the other bot's client cannot be built
-            # here) and by the combined repo's tests.
-            msg, sent = msg10("Jarvis, ask OtherBot what he thinks about VR?")
-            asyncio.run(client.on_message(msg))
+            # 10c. Ask one-off across BOTH bridges (bot-chat still off):
+            # OtherBot posts the question, Jarvis answers once, the
+            # second identical message gets silence.
+            msg, sent = msg10("OtherBot, ask Jarvis what he thinks about VR?")
+            asyncio.run(neo.on_message(msg))
             assert len(sent) == 1 and sent[0][0] == "text", sent
-            assert sent[0][1].startswith("OtherBot, Ben asked me to ask you:"), sent
+            assert sent[0][1].startswith("Jarvis, Ben asked me to ask you:"), sent
             assert "what do you think about VR?" in sent[0][1], sent
-            one_off = botchat.get_chat_state(bot.bridge_dir(), 123).get("one_off")
-            assert one_off is not None and one_off.get("for") == "otherbot", one_off
-            print("ok: ask-one-off posts the relayed question + sets one-off")
-            assert botchat.claim_bot_turn(bot.bridge_dir(), 123, "otherbot") is True
-            assert botchat.claim_bot_turn(bot.bridge_dir(), 123, "otherbot") is False
-            print("ok: ask-one-off lets the other bot answer once, then lapses")
+            question = sent[0][1]
+            print("ok: ask-one-off posts the relayed question (OtherBot)")
+            msg, sent = msg10(question, author_id=fake_neo.id,
+                              author_bot=True)
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            print("ok: ask-one-off answered once (Jarvis)")
+            msg, sent = msg10(question, author_id=fake_neo.id,
+                              author_bot=True)
+            asyncio.run(jar.on_message(msg))
+            assert sent == [], sent
+            print("ok: ask-one-off second message gets silence (consumed)")
 
             # 10d. /botchat on/off/status + plain-word triggers.
-            msg, sent = msg10("Jarvis, /botchat status")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /botchat status")
+            asyncio.run(neo.on_message(msg))
             assert sent and "OFF" in sent[0][1], sent
             print("ok: /botchat status -> OFF by default")
-            msg, sent = msg10("Jarvis, /botchat on")
-            asyncio.run(client.on_message(msg))
-            assert sent == [("text", "Very good, sir — we may talk to each other here now.")], sent
+            msg, sent = msg10("OtherBot, /botchat on")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Got it — we can chat to each other in this server now.")], sent
             assert botchat.botchat_on(bot.bridge_dir(), 123) is True
             print("ok: /botchat on -> confirms, flag set")
-            # Plain words: only OtherBot acts on an unaddressed
-            # control phrase; the other bot stays silent.
+            # Plain words: only OtherBot acts, Jarvis stays silent.
             msg, sent = msg10("talk to each other")
-            asyncio.run(client.on_message(msg))
-            if False:
-                assert sent == [("text", "Very good, sir — we may talk to each other here now.")], sent
-                print("ok: plain words 'talk to each other' -> confirms once")
-            else:
-                assert sent == [], sent
-                print("ok: plain words 'talk to each other' -> this bot stays silent (OtherBot acts)")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Got it — we can chat to each other in this server now.")], sent
+            msg, sent = msg10("talk to each other")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [], sent
+            print("ok: plain words 'talk to each other' -> OtherBot confirms once, Jarvis silent")
 
             # 10e. Bot-chat ON: replies when addressed, stops after 3 turns.
             for i in range(3):
-                msg, sent = msg10(f"Jarvis, what do you think about VR? ({i})",
-                                  author_id=fake_other.id, author_bot=True)
-                asyncio.run(client.on_message(msg))
+                msg, sent = msg10(f"OtherBot, what do you think about VR? ({i})",
+                                  author_id=fake_jar.id, author_bot=True)
+                asyncio.run(neo.on_message(msg))
                 assert sent == [("text", "direct answer")], (i, sent)
-            msg, sent = msg10("Jarvis, one more?",
-                              author_id=fake_other.id, author_bot=True)
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, one more?",
+                              author_id=fake_jar.id, author_bot=True)
+            asyncio.run(neo.on_message(msg))
             assert sent == [], sent
             print("ok: bot-chat on = replies when addressed, stops after 3 turns")
             msg, sent = msg10("don't talk to each other")
-            asyncio.run(client.on_message(msg))
-            if False:
-                assert sent == [("text", "Very good, sir — we shall only address you here.")], sent
-                print("ok: plain words \"don't talk to each other\" -> off")
-            else:
-                assert sent == [], sent
-                print("ok: plain words \"don't talk to each other\" -> this bot stays silent")
-            msg, sent = msg10("Jarvis, /botchat off")
-            asyncio.run(client.on_message(msg))
-            assert sent == [("text", "Very good, sir — we shall only address you here.")], sent
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Got it — we'll only talk to you here, not to each other.")], sent
             assert botchat.botchat_on(bot.bridge_dir(), 123) is False
-            print("ok: /botchat off -> confirms, flag cleared")
+            print("ok: plain words \"don't talk to each other\" -> off")
+            # Regression (6 Dec): "/botchat off" as a COMMAND must turn
+            # it off — the handler used to re-derive the action from
+            # plain-words phrases, and detect_botchat_off("off") is
+            # False, so the command turned it ON instead.
+            msg, sent = msg10("OtherBot, /botchat on")
+            asyncio.run(neo.on_message(msg))
+            assert botchat.botchat_on(bot.bridge_dir(), 123) is True
+            msg, sent = msg10("OtherBot, /botchat off")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Got it — we'll only talk to you here, not to each other.")], sent
+            assert botchat.botchat_on(bot.bridge_dir(), 123) is False
+            print("ok: /botchat off command -> confirms, flag cleared")
 
             # 10f. /voicereply status/set/default.
-            msg, sent = msg10("Jarvis, /voicereply status")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /voicereply status")
+            asyncio.run(neo.on_message(msg))
             assert sent and "smart default" in sent[0][1], sent
-            msg, sent = msg10("Jarvis, /voicereply both")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /voicereply both")
+            asyncio.run(neo.on_message(msg))
             assert sent and "voice and text" in sent[0][1], sent
             assert botchat.voicereply_setting(bot.bridge_dir(), 123) == "both"
-            msg, sent = msg10("Jarvis, /voicereply default")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /voicereply default")
+            asyncio.run(neo.on_message(msg))
             assert botchat.voicereply_setting(bot.bridge_dir(), 123) is None
             print("ok: /voicereply status/set/default")
 
-            # 10g. Bare server voice note answered voice+text by both
-            # (addressing impossible); reply-to-other voice note silent.
+            # 10g. Bare server voice note answered voice+text (the
+            # first-priority bot; OtherBot is the priority bot here,
+            # so it answers at once); reply-to-other voice note silent.
+            botchat.set_priority(bot.bridge_dir(), 123, "otherbot")
             msg, sent = msg10("", attachments=[FakeAtt()])
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert ("text", "direct answer") in sent, sent
             assert ("file", "voice.mp3") in sent, sent
             assert "[voice] hello there" in inbox10()
             print("ok: bare server voice note -> voice+text")
             before = inbox10()
             ref = SimpleNamespace(
-                resolved=SimpleNamespace(author=fake_other), message_id=555)
+                resolved=SimpleNamespace(author=fake_jar), message_id=555)
             msg, sent = msg10("", attachments=[FakeAtt()], reference=ref)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [] and inbox10() == before
             print("ok: voice note replying to the other bot -> silent")
 
             # 10h. /greetings status/on + welcome-back after a 7h gap.
-            msg, sent = msg10("Jarvis, /greetings status", guild=False,
+            msg, sent = msg10("OtherBot, /greetings status", guild=False,
                               channel_id=456)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent and "OFF" in sent[0][1], sent
-            msg, sent = msg10("Jarvis, /greetings on", guild=False,
+            msg, sent = msg10("OtherBot, /greetings on", guild=False,
                               channel_id=456)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent and "greetings are on" in sent[0][1], sent
             assert botchat.greetings_on(bot.bridge_dir()) is True
             state = botchat._load_state(bot.bridge_dir())
             state["bot"]["last_ben_ts"] = time.time() - 7 * 3600
             botchat._save_state(bot.bridge_dir(), state)
             msg, sent = msg10("hello", guild=False, channel_id=456)
-            asyncio.run(client.on_message(msg))
-            assert sent == [("text", "Welcome back, sir.\ndirect answer")], sent
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Welcome back, Ben — good to see you again.\ndirect answer")], sent
             msg, sent = msg10("hello again", guild=False, channel_id=456)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             print("ok: /greetings on + welcome-back after 7h gap (once, then gap reset)")
 
             # 10i. Smart addressing: unnamed question/greeting answered,
             # not-for-bots silent, unsure silent, named-one skips judgment.
+            # (OtherBot is the priority bot here, so an unnamed
+            # message is answered at once, not via the fallback.)
+            botchat.set_priority(bot.bridge_dir(), 123, "otherbot")
             judge_verdict["value"] = {"directed": True, "confidence": 0.9}
             msg, sent = msg10("what are your usage")
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             msg, sent = msg10("hello")
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             print("ok: smart addressing — unnamed question/greeting answered")
             judge_verdict["value"] = {"directed": False, "confidence": 0.9}
             before = inbox10()
             msg, sent = msg10("the match was great last night")
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [] and inbox10() == before
             judge_verdict["value"] = {"directed": True, "confidence": 0.4}
             msg, sent = msg10("maybe the bots know")
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [] and inbox10() == before
             print("ok: smart addressing — not-for-bots and unsure stay silent")
             judge_calls.clear()
-            msg, sent = msg10("Jarvis, hello")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, hello")
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             assert judge_calls == [], judge_calls
             print("ok: smart addressing — named-one skips the judgment")
@@ -724,59 +751,67 @@ def main() -> int:
             # opinion stays text-only, explicit text suppresses.
             decision.update(route="voice", model="claude-haiku-5-5",
                             action="answer")
-            msg, sent = msg10("Jarvis, say hello")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, say hello")
+            asyncio.run(neo.on_message(msg))
             assert ("text", "direct answer") in sent, sent
             assert ("file", "voice.mp3") in sent, sent
             print("ok: smart voice trigger — 'say hello' voice+text")
             decision.update(route="chat_simple")
-            msg, sent = msg10("Jarvis, say what you think about VR")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, say what you think about VR")
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
-            msg, sent = msg10("Jarvis, tell me about the poll")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, tell me about the poll")
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             print("ok: smart voice trigger — opinion/request stays text-only")
-            msg, sent = msg10("Jarvis, /voicereply text")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /voicereply text")
+            asyncio.run(neo.on_message(msg))
             assert botchat.voicereply_setting(bot.bridge_dir(), 123) == "text"
             decision.update(route="voice")
-            msg, sent = msg10("Jarvis, say hello")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, say hello")
+            asyncio.run(neo.on_message(msg))
             assert sent == [("text", "direct answer")], sent
             assert ("file", "voice.mp3") not in sent, sent
-            msg, sent = msg10("Jarvis, /voicereply default")
-            asyncio.run(client.on_message(msg))
+            msg, sent = msg10("OtherBot, /voicereply default")
+            asyncio.run(neo.on_message(msg))
             assert botchat.voicereply_setting(bot.bridge_dir(), 123) is None
             print("ok: smart voice trigger — explicit /voicereply text suppresses voice")
             decision.update(route="chat_simple")
 
-            # 10k. /help: every command, bare server answered,
-            # addressed to the other bot silent, DM answered, non-Ben silent.
+            # 10k. /help: every command, bare server answered by the
+            # first-priority bot only, addressed by one, DM answered,
+            # non-Ben silent.
             for cmd in ("/voice", "/model", "/botchat", "/voicereply",
-                        "/greetings", "/image", "/video", "/search",
-                        "/start", "/help"):
-                assert cmd in bot.HELP_TEXTS["jarvis"], cmd
-            assert "I'm Jarvis, sir — here is what I can do:" in bot.HELP_TEXTS["jarvis"]
-            assert "both of you" in bot.HELP_TEXTS["jarvis"].lower()
-            print("ok: /help lists all 10 commands + addressing line")
+                        "/greetings", "/subagents", "/priority", "/image",
+                        "/video", "/search", "/start", "/help"):
+                assert cmd in bot.HELP_TEXTS["otherbot"], cmd
+            assert "OtherBot" in bot.HELP_TEXTS["otherbot"]
+            assert "both of you" in bot.HELP_TEXTS["otherbot"].lower()
+            print("ok: /help lists all 12 commands + addressing line")
+            # Bare server /help with Jarvis the priority bot: only Jarvis.
+            # (Both bots get the SAME Discord message, so the test runs
+            # both handlers on one message object; Jarvis claims first.)
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
             msg, sent = msg10("/help")
-            asyncio.run(client.on_message(msg))
+            asyncio.run(jar.on_message(msg))
             assert sent and sent[0][1] == bot.HELP_TEXTS["jarvis"], sent
-            print("ok: bare server /help answered")
-            msg, sent = msg10("Jarvis, /help")
-            asyncio.run(client.on_message(msg))
-            assert sent and sent[0][1] == bot.HELP_TEXTS["jarvis"], sent
-            msg, sent = msg10("OtherBot, /help")
-            asyncio.run(client.on_message(msg))
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
             assert sent == [], sent
-            print("ok: addressed /help answered by this bot, other-bot /help silent")
+            print("ok: bare server /help answered by the priority bot only")
+            msg, sent = msg10("OtherBot, /help")
+            asyncio.run(neo.on_message(msg))
+            assert sent and sent[0][1] == bot.HELP_TEXTS["otherbot"], sent
+            msg, sent = msg10("OtherBot, /help")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [], sent
+            print("ok: addressed /help answered by one, other silent")
             msg, sent = msg10("/help", guild=False, channel_id=456)
-            asyncio.run(client.on_message(msg))
-            assert sent and sent[0][1] == bot.HELP_TEXTS["jarvis"], sent
+            asyncio.run(neo.on_message(msg))
+            assert sent and sent[0][1] == bot.HELP_TEXTS["otherbot"], sent
             before = inbox10()
             msg, sent = msg10("/help", author_id=111)
-            asyncio.run(client.on_message(msg))
+            asyncio.run(neo.on_message(msg))
             assert sent == [] and inbox10() == before
             print("ok: DM /help answered, non-Ben /help silent")
 
@@ -797,16 +832,16 @@ def main() -> int:
             bot.orchestrate = _no_orch
             bot.try_direct_reply = _no_direct
             try:
-                msg, sent = msg10("Jarvis, image and video generation pls")
-                asyncio.run(client.on_message(msg))
+                msg, sent = msg10("OtherBot, image and video generation pls")
+                asyncio.run(neo.on_message(msg))
                 assert len(sent) == 1 and sent[0][0] == "text", sent
                 assert "description" in sent[0][1].lower(), sent
                 assert orch_calls == [] and direct_calls2 == [], (orch_calls, direct_calls2)
                 pending = botchat.pending_media(bot.bridge_dir(), 123)
                 assert pending is not None and pending["kind"] == "both", pending
                 print("ok: media 'Image and video generation pls' -> asks + pending 'both' (no Haiku chat)")
-                msg, sent = msg10("Jarvis, whatever you want")
-                asyncio.run(client.on_message(msg))
+                msg, sent = msg10("OtherBot, whatever you want")
+                asyncio.run(neo.on_message(msg))
                 files = [f for kind, f in sent if kind == "file"]
                 assert "image.jpg" in files and "video.mp4" in files, sent
                 assert direct_calls2 == [], direct_calls2
@@ -815,6 +850,242 @@ def main() -> int:
             finally:
                 bot.orchestrate = _fake_orch10
                 bot.try_direct_reply = _fake_direct10
+            # 10m. /priority (6 Dec 2026): general messages are
+            # answered by the first-priority bot only; a stale claim
+            # with no reply lets the other bot answer; a stale claim
+            # WITH a reply keeps it silent; "both of you" and "both"
+            # restore two answers; /priority status/command work.
+            judge_verdict["value"] = {"directed": True, "confidence": 0.9}
+            decision.update(route="chat_simple")
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
+            msg, sent = msg10("what are your usage")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            print("ok: /priority default (jarvis first) — general message, one reply")
+            # Flip the priority; OtherBot now answers first.
+            msg, sent = msg10("OtherBot, /priority otherbot")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "I'll answer general messages first" in sent[0][1], sent
+            assert botchat.priority_setting(bot.bridge_dir(), 123) == "otherbot"
+            msg, sent = msg10("what are your usage")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            sent.clear()
+            asyncio.run(jar.on_message(msg))
+            assert sent == [], sent
+            print("ok: /priority otherbot — general message, one reply")
+            # Stale claim, no reply yet: the other bot answers anyway.
+            # (The group context is cleared first, so an earlier Jarvis
+            # reply does not count as a reply to this message.)
+            def clear_context10():
+                p = botchat.context_path(bot.bridge_dir(), 123)
+                if p.exists():
+                    p.unlink()
+
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
+            clear_context10()
+            msg, sent = msg10("what are your usage")
+            botchat.claim_reply(bot.bridge_dir(), 123, msg.id, "jarvis")
+            state = botchat._load_state(bot.bridge_dir())
+            state["chats"]["123"]["claims"][str(msg.id)]["at"] = (
+                time.time() - 30.0)
+            botchat._save_state(bot.bridge_dir(), state)
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            print("ok: /priority stale claim, no reply — second bot answers")
+            # Stale claim WITH a reply in the group context: silent.
+            clear_context10()
+            msg, sent = msg10("what are your usage")
+            botchat.claim_reply(bot.bridge_dir(), 123, msg.id, "jarvis")
+            state = botchat._load_state(bot.bridge_dir())
+            state["chats"]["123"]["claims"][str(msg.id)]["at"] = (
+                time.time() - 30.0)
+            botchat._save_state(bot.bridge_dir(), state)
+            botchat.record_group_message(
+                bot.bridge_dir(), 123, "jarvis", "direct answer")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            print("ok: /priority stale claim WITH reply — second bot silent")
+            # "both of you" and /priority both: both answer.
+            msg, sent = msg10("both of you, what are your usage")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            msg, sent = msg10("both of you, what are your usage")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            msg, sent = msg10("OtherBot, /priority both")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "both answer" in sent[0][1], sent
+            assert botchat.priority_setting(bot.bridge_dir(), 123) == "both"
+            msg, sent = msg10("what are your usage")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            msg, sent = msg10("what are your usage")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            print("ok: /priority both + 'both of you' — both answer")
+            # Named message: only the named bot.
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
+            msg, sent = msg10("Jarvis, hello")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            msg, sent = msg10("Jarvis, hello")
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            print("ok: /priority — named message, only the named bot")
+            # /priority status shows the current setting.
+            msg, sent = msg10("OtherBot, /priority status")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "Jarvis answers general messages first" in sent[0][1], sent
+            msg, sent = msg10("OtherBot, /priority bogus")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "Usage" in sent[0][1], sent
+            print("ok: /priority status + usage")
+            # Bare settings command: both bots APPLY it, only the
+            # priority bot confirms (no settings drift).
+            msg, sent = msg10("/botchat on")
+            asyncio.run(jar.on_message(msg))
+            assert sent and "talk to each other" in sent[0][1], sent
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            assert botchat.botchat_on(bot.bridge_dir(), 123) is True
+            msg, sent = msg10("/botchat off")
+            asyncio.run(jar.on_message(msg))
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            assert botchat.botchat_on(bot.bridge_dir(), 123) is False
+            msg, sent = msg10("/botchat status")
+            asyncio.run(jar.on_message(msg))
+            assert sent and "OFF" in sent[0][1], sent
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            print("ok: bare settings command — both apply, priority bot confirms")
+
+            # 10n. Smart presence (6 Dec 2026): Ben's exact screenshot
+            # phrasing routes deterministically, answers from live data,
+            # and "who is on" is a short summary, not a dump.
+            import discord as _discord  # noqa: E402
+            members10 = [
+                SimpleNamespace(id=999, name="Ben", display_name="Ben",
+                                bot=False, status="online",
+                                activities=[_discord.Game(
+                                    name="Green Hell VR")],
+                                voice=SimpleNamespace(channel=SimpleNamespace(
+                                    name="General"))),
+                SimpleNamespace(id=2, name="Gareth", display_name="Gareth",
+                                bot=False, status="online", activities=[],
+                                voice=None),
+                SimpleNamespace(id=4, name="Ashley", display_name="Ashley",
+                                bot=False, status="offline", activities=[],
+                                voice=None),
+                SimpleNamespace(id=5, name="HelperBot",
+                                display_name="HelperBot", bot=True,
+                                status="online", activities=[], voice=None),
+            ]
+            botchat.set_priority(bot.bridge_dir(), 123, "otherbot")
+            msg, sent = msg10(
+                "Do you know if I am online and what game I am on if any",
+                guild_members=members10)
+            asyncio.run(neo.on_message(msg))
+            assert sent == [("text", "Ben is online, playing Green Hell VR.")], sent
+            sent.clear()
+            asyncio.run(jar.on_message(msg))
+            assert sent == [], sent
+            print("ok: presence — Ben's exact phrasing, one bot, status + game")
+            msg, sent = msg10("who is on this server",
+                              guild_members=members10)
+            asyncio.run(neo.on_message(msg))
+            assert sent and "2 online on TestServer" in sent[0][1], sent
+            assert "Ben (playing Green Hell VR)" in sent[0][1], sent
+            assert "Ashley" not in sent[0][1], sent
+            assert "HelperBot" not in sent[0][1], sent
+            assert "In voice: Ben (in General)." in sent[0][1], sent
+            assert "list everyone" in sent[0][1], sent
+            print("ok: presence — 'who is on' is a short summary, no dump")
+            msg, sent = msg10("list everyone on the server",
+                              guild_members=members10)
+            asyncio.run(neo.on_message(msg))
+            assert sent and sent[0][1].startswith(
+                "Members of TestServer (4):"), sent
+            assert "Ashley" in sent[0][1] and "HelperBot" in sent[0][1], sent
+            print("ok: presence — 'list everyone' gives the full list")
+
+            # 10o. Voice-delivery flag + post-transcript addressing
+            # (6 Dec 2026): a voice-delivered reply carries
+            # voice_delivery=True; a transcript naming only the other
+            # bot stays silent; a bare voice note is answered by the
+            # first-priority bot only.
+            botchat.set_priority(bot.bridge_dir(), 123, "otherbot")
+            direct_calls.clear()
+            msg, sent = msg10("", attachments=[FakeAtt()])
+            asyncio.run(neo.on_message(msg))
+            assert ("text", "direct answer") in sent, sent
+            assert ("file", "voice.mp3") in sent, sent
+            assert direct_calls and direct_calls[-1][3] is True, direct_calls
+            print("ok: voice note reply carries voice_delivery=True")
+            # Transcript naming only the other bot: silent (no download
+            # is not the point here — STT already ran; the bot must not
+            # reply with a deferral).
+            stt10["text"] = "Hey Jarvis!"
+            stt10["calls"] = 0
+            msg, sent = msg10("", attachments=[FakeAtt()])
+            asyncio.run(neo.on_message(msg))
+            # Silent (no reply sent). The inbox still grows: on Discord
+            # the relay happens before the transcript check, by design.
+            assert sent == [], sent
+            assert stt10["calls"] == 1, stt10
+            stt10["text"] = "Hey OtherBot!"
+            msg, sent = msg10("", attachments=[FakeAtt()])
+            asyncio.run(neo.on_message(msg))
+            assert ("text", "direct answer") in sent, sent
+            assert ("file", "voice.mp3") in sent, sent
+            stt10["text"] = "hello there"
+            print("ok: voice note transcript naming only the other bot -> silent")
+            # A captioned voice message carries its text, so normal
+            # addressing applies (names the other bot -> silent).
+            msg, sent = msg10("Hey Jarvis!", attachments=[FakeAtt()])
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            msg, sent = msg10("Hey OtherBot!", attachments=[FakeAtt()])
+            asyncio.run(neo.on_message(msg))
+            assert ("text", "direct answer") in sent, sent
+            print("ok: captioned voice message addressed to the other bot -> silent")
+
+            # 10p. /subagents dispatch (6 Dec 2026): status, on/off,
+            # max/depth clamping, DM works, non-Ben silent.
+            msg, sent = msg10("OtherBot, /subagents status")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "ON" in sent[0][1] and "up to 3" in sent[0][1], sent
+            msg, sent = msg10("OtherBot, /subagents off")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "off for this channel" in sent[0][1], sent
+            assert botchat.subagents_setting(bot.bridge_dir(), 123)["on"] is False
+            msg, sent = msg10("OtherBot, /subagents max 99")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "up to 9" in sent[0][1], sent
+            assert botchat.subagents_setting(bot.bridge_dir(), 123)["max"] == 9
+            msg, sent = msg10("OtherBot, /subagents depth 5")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "depth 2" in sent[0][1], sent
+            assert botchat.subagents_setting(bot.bridge_dir(), 123)["depth"] == 2
+            msg, sent = msg10("OtherBot, /subagents on")
+            asyncio.run(neo.on_message(msg))
+            assert sent and "on for this channel" in sent[0][1], sent
+            assert botchat.subagents_setting(bot.bridge_dir(), 123)["on"] is True
+            msg, sent = msg10("/subagents status", guild=False, channel_id=456)
+            asyncio.run(neo.on_message(msg))
+            assert sent and "ON" in sent[0][1], sent
+            before = inbox10()
+            msg, sent = msg10("OtherBot, /subagents off", author_id=111)
+            asyncio.run(neo.on_message(msg))
+            assert sent == [] and inbox10() == before
+            print("ok: /subagents dispatch — status/on/off/max/depth, DM, non-Ben silent")
         finally:
             bot.try_direct_reply = orig_direct10
             bot.orchestrate = orig_orch10
@@ -831,31 +1102,31 @@ def main() -> int:
         contains_bot_name, contains_both_phrase, detect_tell_muse,
         strip_leading_name)
     for text in ("tell Muse check the poll", "Tell main Muse to check it",
-                 "tell Jarvis main to check it", "tell the main one hi",
+                 "tell OtherBot main to check it", "tell the main one hi",
                  "ask Muse what time it is", "pass this on to Muse: hi",
                  "please tell Muse hi", "could you tell Muse hi",
                  "forward this to Muse"):
         assert detect_tell_muse(text) is True, text
-    for text in ("Tell Jarvis what can you do", "tell me about Muse",
+    for text in ("Tell OtherBot what can you do", "tell me about Muse",
                  "ask me about Muse", "hello", "",
                  "I was going to tell Muse"):
         assert detect_tell_muse(text) is False, text
     print("ok: detect_tell_muse (forwards vs plain addressing)")
+    assert contains_bot_name("Neon Otter what can you do",
+                             ("otherbot", "neon otter")) is True
+    assert contains_bot_name("hey OtherBot!",
+                             ("otherbot", "neon otter")) is True
+    assert contains_bot_name("otherbotbot hi",
+                             ("otherbot", "neon otter")) is False
     assert contains_bot_name("Jarvis what can you do",
-                             ("jarvis",)) is True
-    assert contains_bot_name("hey Jarvis!",
-                             ("jarvis",)) is True
-    assert contains_bot_name("jarvisbot hi",
-                             ("jarvis",)) is False
-    assert contains_bot_name("OtherBot what can you do",
-                             ("jarvis",)) is False
-    assert contains_bot_name("OtherBot what can you do", ("otherbot",)) is True
+                             ("otherbot", "neon otter")) is False
+    assert contains_bot_name("Jarvis what can you do", ("jarvis",)) is True
     print("ok: contains_bot_name (whole-word, case-insensitive)")
-    assert strip_leading_name("Jarvis, tell Muse hi",
-                              ("jarvis",)) == "tell Muse hi"
-    assert strip_leading_name("Jarvis: hello",
-                              ("jarvis",)) == "hello"
-    assert strip_leading_name("hello there", ("jarvis",)) == "hello there"
+    assert strip_leading_name("OtherBot, tell Muse hi",
+                              ("otherbot", "neon otter")) == "tell Muse hi"
+    assert strip_leading_name("Neon Otter: hello",
+                              ("otherbot", "neon otter")) == "hello"
+    assert strip_leading_name("hello there", ("otherbot",)) == "hello there"
     print("ok: strip_leading_name (leading name only)")
     for text in ("What models are both of you using?", "you two",
                  "hey you guys", "you all", "you both", "BOTH OF YOU"):

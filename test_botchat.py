@@ -25,7 +25,7 @@ def _set_one_off_at(tmp: Path, chat_id, for_bot: str, ago_seconds: float) -> Non
     state_file = botchat.state_path(tmp)
     state = json.loads(state_file.read_text())
     chat = state["chats"][str(chat_id)]
-    chat["one_off"] = {"for": for_bot, "asked_by": "jarvis",
+    chat["one_off"] = {"for": for_bot, "asked_by": "otherbot",
                        "at": time.time() - ago_seconds}
     state_file.write_text(json.dumps(state))
 
@@ -34,33 +34,33 @@ class ContextTests(unittest.TestCase):
     def test_peer_messages_only_the_other_bot(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.record_group_message(base, -100, "otherbot", "Hello Ben")
-            botchat.record_group_message(base, -100, "jarvis", "Hi Ben")
-            botchat.record_group_message(base, -100, "otherbot", "VR at 10:00")
-            peers = botchat.read_peer_messages(base, -100, "jarvis")
+            botchat.record_group_message(base, -100, "jarvis", "Hello Ben")
+            botchat.record_group_message(base, -100, "otherbot", "Hi Ben")
+            botchat.record_group_message(base, -100, "jarvis", "VR at 10:00")
+            peers = botchat.read_peer_messages(base, -100, "otherbot")
             self.assertEqual([p["text"] for p in peers],
                              ["Hello Ben", "VR at 10:00"])
-            self.assertTrue(all(p["bot"] == "otherbot" for p in peers))
+            self.assertTrue(all(p["bot"] == "jarvis" for p in peers))
 
     def test_peer_context_text_format(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             self.assertIsNone(botchat.peer_context_text(base, -100,
-                                                        "jarvis", "OtherBot"))
-            botchat.record_group_message(base, -100, "otherbot",
+                                                        "otherbot", "Jarvis"))
+            botchat.record_group_message(base, -100, "jarvis",
                                          "I like VR a lot")
-            text = botchat.peer_context_text(base, -100, "jarvis",
-                                             "OtherBot")
-            self.assertIn("Recent messages from OtherBot", text)
+            text = botchat.peer_context_text(base, -100, "otherbot",
+                                             "Jarvis")
+            self.assertIn("Recent messages from Jarvis", text)
             self.assertIn("- I like VR a lot", text)
-            self.assertIn("Use these when Ben asks about OtherBot", text)
+            self.assertIn("Use these when Ben asks about Jarvis", text)
 
     def test_peer_context_keeps_last_ten(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             for i in range(12):
-                botchat.record_group_message(base, -100, "otherbot", f"msg {i}")
-            peers = botchat.read_peer_messages(base, -100, "jarvis")
+                botchat.record_group_message(base, -100, "jarvis", f"msg {i}")
+            peers = botchat.read_peer_messages(base, -100, "otherbot")
             self.assertEqual(len(peers), 10)
             self.assertEqual(peers[0]["text"], "msg 2")
             self.assertEqual(peers[-1]["text"], "msg 11")
@@ -69,7 +69,7 @@ class ContextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             for i in range(250):
-                botchat.record_group_message(base, -100, "otherbot", f"m{i}")
+                botchat.record_group_message(base, -100, "jarvis", f"m{i}")
             path = botchat.context_path(base, -100)
             lines = path.read_text().splitlines()
             self.assertLessEqual(len(lines), 200)
@@ -78,7 +78,7 @@ class ContextTests(unittest.TestCase):
     def test_empty_text_not_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.record_group_message(base, -100, "otherbot", "")
+            botchat.record_group_message(base, -100, "jarvis", "")
             self.assertFalse(botchat.context_path(base, -100).exists())
 
 
@@ -89,68 +89,68 @@ class ControlTests(unittest.TestCase):
             self.assertFalse(botchat.botchat_on(base, -100))
             # First claim applies and confirms.
             self.assertTrue(botchat.claim_control(base, -100, "on",
-                                                  "jarvis"))
+                                                  "otherbot"))
             self.assertTrue(botchat.botchat_on(base, -100))
             # The other bot claiming the SAME action within 10s is deduped.
             self.assertFalse(botchat.claim_control(base, -100, "on",
-                                                   "otherbot"))
+                                                   "jarvis"))
             self.assertTrue(botchat.botchat_on(base, -100))
             # A different action still applies.
             self.assertTrue(botchat.claim_control(base, -100, "off",
-                                                  "otherbot"))
+                                                  "jarvis"))
             self.assertFalse(botchat.botchat_on(base, -100))
             # The same bot re-claiming is not deduped against itself.
             self.assertTrue(botchat.claim_control(base, -100, "off",
-                                                  "otherbot"))
+                                                  "jarvis"))
 
     def test_turns_and_loop_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             # Off: never replies to the other bot.
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
             self.assertEqual(botchat.turns_since_ben(base, -100), 0)
-            botchat.claim_control(base, -100, "on", "jarvis")
+            botchat.claim_control(base, -100, "on", "otherbot")
             # On: three turns, then the guard stops it.
             for _ in range(3):
                 self.assertTrue(botchat.claim_bot_turn(base, -100,
-                                                       "otherbot"))
+                                                       "jarvis"))
             self.assertEqual(botchat.turns_since_ben(base, -100), 3)
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
             # Ben speaking resets the count.
             botchat.note_ben_message(base, -100)
             self.assertEqual(botchat.turns_since_ben(base, -100), 0)
-            self.assertTrue(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertTrue(botchat.claim_bot_turn(base, -100, "jarvis"))
 
     def test_one_off_permission(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            # Off, but a one-off for otherbot lets otherbot answer once.
-            botchat.set_one_off(base, -100, "otherbot", "jarvis")
-            self.assertTrue(botchat.claim_bot_turn(base, -100, "otherbot"))
-            # Consumed: the next claim (still off) fails.
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
-            # A one-off for the other bot does not cover this bot.
+            # Off, but a one-off for jarvis lets jarvis answer once.
             botchat.set_one_off(base, -100, "jarvis", "otherbot")
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertTrue(botchat.claim_bot_turn(base, -100, "jarvis"))
+            # Consumed: the next claim (still off) fails.
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
+            # A one-off for the other bot does not cover this bot.
+            botchat.set_one_off(base, -100, "otherbot", "jarvis")
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
             # A stale one-off (older than ten minutes) does not count.
-            _set_one_off_at(base, -100, "otherbot", ago_seconds=601)
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
+            _set_one_off_at(base, -100, "jarvis", ago_seconds=601)
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
 
     def test_note_ben_message_keeps_fresh_one_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.set_one_off(base, -100, "otherbot", "jarvis")
+            botchat.set_one_off(base, -100, "jarvis", "otherbot")
             # Ben's message arriving right after the ask was set must
             # NOT clear the fresh permission (both bots process Ben's
             # message at the same time as the ask is set).
             botchat.note_ben_message(base, -100)
-            self.assertTrue(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertTrue(botchat.claim_bot_turn(base, -100, "jarvis"))
             # A stale one-off (older than a minute) IS cleared when
             # Ben speaks again.
-            botchat.set_one_off(base, -100, "otherbot", "jarvis")
-            _set_one_off_at(base, -100, "otherbot", ago_seconds=120)
+            botchat.set_one_off(base, -100, "jarvis", "otherbot")
+            _set_one_off_at(base, -100, "jarvis", ago_seconds=120)
             botchat.note_ben_message(base, -100)
-            self.assertFalse(botchat.claim_bot_turn(base, -100, "otherbot"))
+            self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
 
 
 class ParserTests(unittest.TestCase):
@@ -190,6 +190,29 @@ class ParserTests(unittest.TestCase):
             botchat.parse_greetings_command("/greetings status"),
             ("status", ""))
 
+    def test_subagents_command(self):
+        self.assertEqual(botchat.parse_subagents_command("/subagents"),
+                         ("show", ""))
+        self.assertEqual(botchat.parse_subagents_command("/subagents on"),
+                         ("on", ""))
+        self.assertEqual(botchat.parse_subagents_command("/subagents off"),
+                         ("off", ""))
+        self.assertEqual(
+            botchat.parse_subagents_command("/subagents status"),
+            ("status", ""))
+        self.assertEqual(botchat.parse_subagents_command("/subagents max 5"),
+                         ("max", "5"))
+        self.assertEqual(
+            botchat.parse_subagents_command("/subagents depth 1"),
+            ("depth", "1"))
+        self.assertEqual(
+            botchat.parse_subagents_command("/subagents max")[0], "max")
+        self.assertEqual(
+            botchat.parse_subagents_command("/subagents maybe")[0],
+            "unknown")
+        self.assertEqual(botchat.parse_subagents_command("hello")[0],
+                         "not-a-command")
+
 
 class DetectorTests(unittest.TestCase):
     def test_botchat_off_checked_before_on(self):
@@ -215,31 +238,31 @@ class DetectorTests(unittest.TestCase):
 
     def test_detect_ask_other(self):
         ask = botchat.detect_ask_other(
-            "Jarvis, ask OtherBot what he thinks about VR", ("otherbot",))
-        self.assertEqual(ask, {"other": "otherbot",
+            "OtherBot, ask Jarvis what he thinks about VR", ("jarvis",))
+        self.assertEqual(ask, {"other": "jarvis",
                                "question": "what do you think about VR?"})
-        ask = botchat.detect_ask_other("ask OtherBot", ("otherbot",))
+        ask = botchat.detect_ask_other("ask Jarvis", ("jarvis",))
         self.assertEqual(ask["question"], "what do you think")
-        ask = botchat.detect_ask_other("ask OtherBot to review my code",
-                                       ("otherbot",))
+        ask = botchat.detect_ask_other("ask Jarvis to review my code",
+                                       ("jarvis",))
         self.assertEqual(ask["question"], "could you review my code?")
         self.assertIsNotNone(botchat.detect_ask_other(
-            "get OtherBot's take on this", ("otherbot",)))
+            "get Jarvis's take on this", ("jarvis",)))
         self.assertIsNotNone(botchat.detect_ask_other(
-            "check with OtherBot about the poll", ("otherbot",)))
-        # "What does OtherBot think?" (no "ask") is answered from
+            "check with Jarvis about the poll", ("jarvis",)))
+        # "What does Jarvis think?" (no "ask") is answered from
         # context, not an ask.
         self.assertIsNone(botchat.detect_ask_other(
-            "what does OtherBot think?", ("otherbot",)))
+            "what does Jarvis think?", ("jarvis",)))
         # Asking the wrong bot does not match.
         self.assertIsNone(botchat.detect_ask_other(
-            "ask Jarvis about it", ("otherbot",)))
-        self.assertIsNone(botchat.detect_ask_other("", ("otherbot",)))
+            "ask OtherBot about it", ("jarvis",)))
+        self.assertIsNone(botchat.detect_ask_other("", ("jarvis",)))
 
     def test_format_ask_message(self):
         self.assertEqual(
-            botchat.format_ask_message("OtherBot", "what do you think?"),
-            "OtherBot, Ben asked me to ask you: what do you think?")
+            botchat.format_ask_message("Jarvis", "what do you think?"),
+            "Jarvis, Ben asked me to ask you: what do you think?")
 
 
 class VoicereplyTests(unittest.TestCase):
@@ -308,6 +331,211 @@ class GreetingsTests(unittest.TestCase):
         self.assertIn("OFF", botchat.botchat_status_text(False, 0))
 
 
+class SubagentsTests(unittest.TestCase):
+    """The /subagents setting (6 Dec 2026): on, up to 3 per message,
+    up to depth 2 by default; max clamps to 1-9, depth to 0-2; off
+    keeps the max/depth values so re-enabling restores them."""
+
+    def test_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.subagents_setting(base, -100),
+                             {"on": True, "max": 3, "depth": 2})
+
+    def test_on_off_keeps_max_depth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_subagents(base, -100, max_parts=5, depth=1)
+            self.assertEqual(botchat.subagents_setting(base, -100),
+                             {"on": True, "max": 5, "depth": 1})
+            botchat.set_subagents(base, -100, on=False)
+            self.assertEqual(botchat.subagents_setting(base, -100),
+                             {"on": False, "max": 5, "depth": 1})
+            botchat.set_subagents(base, -100, on=True)
+            self.assertEqual(botchat.subagents_setting(base, -100),
+                             {"on": True, "max": 5, "depth": 1})
+
+    def test_max_clamps_to_1_9(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_subagents(base, -100, max_parts=0)
+            self.assertEqual(botchat.subagents_setting(base, -100)["max"], 1)
+            botchat.set_subagents(base, -100, max_parts=99)
+            self.assertEqual(botchat.subagents_setting(base, -100)["max"], 9)
+            botchat.set_subagents(base, -100, max_parts=9)
+            self.assertEqual(botchat.subagents_setting(base, -100)["max"], 9)
+
+    def test_depth_clamps_to_0_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_subagents(base, -100, depth=-1)
+            self.assertEqual(
+                botchat.subagents_setting(base, -100)["depth"], 0)
+            botchat.set_subagents(base, -100, depth=5)
+            self.assertEqual(
+                botchat.subagents_setting(base, -100)["depth"], 2)
+            botchat.set_subagents(base, -100, depth=0)
+            self.assertEqual(
+                botchat.subagents_setting(base, -100)["depth"], 0)
+
+    def test_old_state_backfills_defaults(self):
+        # A state file written before /subagents existed has no
+        # "subagents" field: the setting is the default.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_file = botchat.state_path(base)
+            state_file.write_text(json.dumps(
+                {"chats": {"-100": {"on": False, "turns": 0}},
+                 "bot": {"greetings": False, "last_ben_ts": 0.0}}))
+            self.assertEqual(botchat.subagents_setting(base, -100),
+                             {"on": True, "max": 3, "depth": 2})
+
+    def test_status_texts(self):
+        self.assertEqual(
+            botchat.subagents_status_text({"on": True, "max": 3, "depth": 2}),
+            "Subagents are ON for this chat — up to 3 per message, "
+            "up to depth 2.")
+        self.assertEqual(
+            botchat.subagents_status_text({"on": True, "max": 1, "depth": 0}),
+            "Subagents are ON for this chat — up to 1 per message, "
+            "up to depth 0.")
+        self.assertEqual(
+            botchat.subagents_status_text({"on": False, "max": 3, "depth": 2}),
+            "Subagents are OFF for this chat — I always answer directly.")
+
+
+class PriorityTests(unittest.TestCase):
+    """The /priority setting (6 Dec 2026): Jarvis answers general
+    (neither-named) messages first by default; the other bot holds
+    while the first bot's claim is live, and steps in when the claim
+    is stale (15s) with no reply from the first bot. Both bots apply
+    a bare settings command; only the first-priority bot confirms."""
+
+    def test_defaults_and_old_state_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.priority_setting(base, -100), "jarvis")
+            state_file = botchat.state_path(base)
+            state_file.write_text(json.dumps(
+                {"chats": {"-100": {"on": False, "turns": 0}},
+                 "bot": {"greetings": False, "last_ben_ts": 0.0}}))
+            self.assertEqual(botchat.priority_setting(base, -100), "jarvis")
+
+    def test_set_and_status_texts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.set_priority(base, -100, "otherbot"),
+                             "otherbot")
+            self.assertIn("OtherBot",
+                          botchat.priority_status_text(
+                              botchat.priority_setting(base, -100)))
+            self.assertIn("15 seconds",
+                          botchat.priority_status_text("otherbot"))
+            self.assertEqual(botchat.set_priority(base, -100, "both"), "both")
+            self.assertIn("both",
+                          botchat.priority_status_text(
+                              botchat.priority_setting(base, -100)))
+            # Unknown values are ignored (setting stays "both").
+            self.assertEqual(botchat.set_priority(base, -100, "muse"), "both")
+
+    def test_parse(self):
+        self.assertEqual(botchat.parse_priority_command("/priority"),
+                         ("show", ""))
+        self.assertEqual(botchat.parse_priority_command("/priority status"),
+                         ("status", ""))
+        self.assertEqual(botchat.parse_priority_command("/priority jarvis"),
+                         ("jarvis", ""))
+        self.assertEqual(botchat.parse_priority_command("/priority otherbot"),
+                         ("otherbot", ""))
+        self.assertEqual(botchat.parse_priority_command("/priority both"),
+                         ("both", ""))
+        self.assertEqual(botchat.parse_priority_command("/priority muse"),
+                         ("unknown", "muse"))
+
+    def test_gate_priority_bot_claims_other_holds(self):
+        # Default priority is Jarvis: Jarvis claims and answers;
+        # OtherBot sees the live claim and stays silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "jarvis"),
+                             "answer")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
+                             "silent")
+
+    def test_gate_both_answers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_priority(base, -100, "both")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "jarvis"),
+                             "answer")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
+                             "answer")
+
+    def test_gate_no_claim_yet(self):
+        # Priority OtherBot, and OtherBot has not claimed yet: the
+        # caller (Jarvis) gets "no_claim" so it waits briefly before
+        # falling back; OtherBot claims and answers.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_priority(base, -100, "otherbot")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "jarvis"),
+                             "no_claim")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
+                             "answer")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "jarvis"),
+                             "silent")
+
+    def test_gate_stale_claim_no_reply_falls_back(self):
+        # Jarvis claimed 20s ago and never replied: OtherBot answers.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.claim_reply(base, -100, 42, "jarvis")
+            state = botchat._load_state(base)
+            state["chats"]["-100"]["claims"]["42"]["at"] = time.time() - 20
+            botchat._save_state(base, state)
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
+                             "answer")
+
+    def test_gate_stale_claim_with_reply_stays_silent(self):
+        # Jarvis claimed 20s ago and DID reply (in the group context
+        # since the claim): OtherBot stays silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.claim_reply(base, -100, 42, "jarvis")
+            state = botchat._load_state(base)
+            state["chats"]["-100"]["claims"]["42"]["at"] = time.time() - 20
+            botchat._save_state(base, state)
+            botchat.record_group_message(base, -100, "jarvis",
+                                         "Here is the answer.")
+            self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
+                             "silent")
+
+    def test_should_confirm_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Default Jarvis: only Jarvis confirms a bare settings command.
+            self.assertTrue(botchat.should_confirm_settings(base, -100, "jarvis"))
+            self.assertFalse(botchat.should_confirm_settings(base, -100, "otherbot"))
+            botchat.set_priority(base, -100, "otherbot")
+            self.assertFalse(botchat.should_confirm_settings(base, -100, "jarvis"))
+            self.assertTrue(botchat.should_confirm_settings(base, -100, "otherbot"))
+            botchat.set_priority(base, -100, "both")
+            self.assertTrue(botchat.should_confirm_settings(base, -100, "jarvis"))
+            self.assertTrue(botchat.should_confirm_settings(base, -100, "otherbot"))
+
+    def test_claims_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.claim_reply(base, -100, 1, "jarvis")
+            state = botchat._load_state(base)
+            state["chats"]["-100"]["claims"]["1"]["at"] = time.time() - 120
+            botchat._save_state(base, state)
+            botchat.claim_reply(base, -100, 2, "jarvis")
+            state = botchat._load_state(base)
+            self.assertNotIn("1", state["chats"]["-100"]["claims"])
+            self.assertIn("2", state["chats"]["-100"]["claims"])
+
+
 class PendingMediaTests(unittest.TestCase):
     """Pending media: a bare media request is remembered per chat
     (kind + which bot asked), taken by that bot's next message, and
@@ -317,23 +545,23 @@ class PendingMediaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             self.assertIsNone(botchat.pending_media(base, "123"))
-            botchat.set_pending_media(base, "123", "both", "jarvis")
+            botchat.set_pending_media(base, "123", "both", "otherbot")
             entry = botchat.pending_media(base, "123")
             self.assertEqual(entry["kind"], "both")
-            self.assertEqual(entry["by"], "jarvis")
+            self.assertEqual(entry["by"], "otherbot")
             botchat.clear_pending_media(base, "123")
             self.assertIsNone(botchat.pending_media(base, "123"))
 
     def test_invalid_kind_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.set_pending_media(base, "123", "song", "jarvis")
+            botchat.set_pending_media(base, "123", "song", "otherbot")
             self.assertIsNone(botchat.pending_media(base, "123"))
 
     def test_expires_after_an_hour(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.set_pending_media(base, "123", "image", "otherbot")
+            botchat.set_pending_media(base, "123", "image", "jarvis")
             # Backdate the entry past the TTL.
             state = botchat._load_state(base)
             state["chats"]["123"]["pending_media"]["at"] = (
@@ -344,7 +572,7 @@ class PendingMediaTests(unittest.TestCase):
     def test_per_chat_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            botchat.set_pending_media(base, "123", "video", "jarvis")
+            botchat.set_pending_media(base, "123", "video", "otherbot")
             self.assertIsNone(botchat.pending_media(base, "456"))
             self.assertEqual(
                 botchat.pending_media(base, "123")["kind"], "video")

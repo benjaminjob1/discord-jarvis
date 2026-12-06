@@ -63,6 +63,7 @@ import urllib.parse
 import urllib.request
 
 import media
+from gemini import VOICE_DELIVERY_INSTRUCTION
 from gemini import try_direct_reply as gemini_try_direct_reply
 from routing import (ARGON_MODEL, PAYGO_ONLY_MODELS, fable_note_for,
                      model_tag, route_model, should_send_fable_note)
@@ -329,7 +330,8 @@ async def try_direct_reply(bridge, text: str, model: str | None = None,
                            strict: bool = False,
                            annotate: bool = True,
                            suffix: str | None = None,
-                           extra_context: str | None = None) -> str | None:
+                           extra_context: str | None = None,
+                           voice_delivery: bool = False) -> str | None:
     """Direct-LLM answer for a bot bridge, OpenCode first (Haiku/Fable/
     Argon per the orchestrator or a /model override), Gemini second, or
     None if neither works (caller falls back to the inbox relay). The
@@ -352,18 +354,25 @@ async def try_direct_reply(bridge, text: str, model: str | None = None,
     no-credits note when the reply fell back from Fable to Argon for
     missing Console credits (throttled to once per hour per bot), and
     the model tag naming the model that actually produced the answer
-    (Haiku/Fable; Argon carries no tag)."""
+    (Haiku/Fable; Argon carries no tag). `voice_delivery` (6 Dec 2026):
+    the reply will ALSO be spoken aloud as a voice note — the instruction
+    is appended to the user message (and passed to the Gemini fallback)
+    so the model does not ask whether to send a voice note, does not
+    offer to speak, and writes as if already speaking."""
     if getattr(bridge, "opencode_key", ""):
         chosen = model or route_model(text)
         user_text = ((extra_context + "\n\n" + text) if extra_context
                      else text)
+        if voice_delivery:
+            user_text += "\n\n[" + VOICE_DELIVERY_INSTRUCTION + "]"
         reply, flag, actual = await opencode_chat(
             bridge.opencode_key, chosen,
             bridge.system_prompt, user_text, bridge.opencode_session,
             strict=strict)
         if reply:
-            bridge.log.info("Direct OpenCode reply via %s (no outbox wait)",
-                            actual or chosen)
+            bridge.log.info("Direct OpenCode reply via %s (no outbox wait%s)",
+                            actual or chosen,
+                            ", voice delivery" if voice_delivery else "")
             if suffix:
                 reply += suffix
             if annotate:
@@ -375,7 +384,8 @@ async def try_direct_reply(bridge, text: str, model: str | None = None,
             return reply
         bridge.log.warning("OpenCode direct reply failed; trying Gemini")
     reply = await gemini_try_direct_reply(
-        bridge, ((extra_context + "\n\n" + text) if extra_context else text))
+        bridge, ((extra_context + "\n\n" + text) if extra_context else text),
+        voice_delivery=voice_delivery)
     if reply is not None and suffix:
         reply += suffix
     return reply
