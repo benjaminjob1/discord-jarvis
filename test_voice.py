@@ -469,9 +469,90 @@ def test_join_intent():
           voice.author_voice_channel(SimpleNamespace()) is None)
 
 
+def test_both_bots_addressing():
+    """Voice join/leave addressed to BOTH bots (6 Dec 2026 retest:
+    "Bots join voice channel pls" joined only the first-priority
+    bot, and "OtherBot and Jarvis !leave" left neither). Pure
+    functions in voice.py. The strings are name-independent where
+    it matters — after the per-bot scrub renames the names, the
+    assertions still hold (the embedded-command check only cares
+    about the !leave token)."""
+    both = voice.addresses_both_bots
+    # The incident itself: plural "bots" is both-addressing.
+    check("both-bots: 'Bots join voice channel pls' is both",
+          both("Bots join voice channel pls"))
+    check("both-bots: 'Bots leave voice channel pls' is both",
+          both("Bots leave voice channel pls"))
+    check("both-bots: 'both join voice channel pls' is both",
+          both("both join voice channel pls"))
+    check("both-bots: 'both leave voice channel pls' is both",
+          both("both leave voice channel pls"))
+    check("both-bots: 'both of you join voice' is both",
+          both("both of you join voice"))
+    check("both-bots: 'you two join voice channel pls' is both",
+          both("you two join voice channel pls"))
+    check("both-bots: 'you guys leave voice' is both",
+          both("you guys leave voice"))
+    check("both-bots: 'bots, can you join voice pls' is both",
+          both("bots, can you join voice pls"))
+    # One bot named, or neither — not both.
+    check("both-bots: single name is not both",
+          not both("OtherBot join voice channel pls"))
+    check("both-bots: single name leave is not both",
+          not both("Jarvis leave voice channel pls"))
+    check("both-bots: bare join with no both marker is not both",
+          not both("join voice channel pls"))
+    check("both-bots: 'one of you join voice' is not both",
+          not both("one of you join voice"))
+    check("both-bots: 'one of you leave voice' is not both",
+          not both("one of you leave voice"))
+    # No voice intent at all — not both, whatever the words.
+    check("both-bots: 'I like both' is not both",
+          not both("I like both"))
+    check("both-bots: 'Bots join voice later' is not both (future)",
+          not both("Bots join voice later"))
+    check("both-bots: plain chat is not both",
+          not both("hello, how are you?"))
+    check("both-bots: empty is not both",
+          not both("  "))
+    # "both join the VR poll" is not a voice intent at all (the
+    # detector only produces join-maybe for a message STARTING with
+    # join), so it is not both-addressed at the voice level — it
+    # takes the normal chat path instead.
+    check("both-bots: 'both join the VR poll' is not both (no voice intent)",
+          not both("both join the VR poll"))
+
+    cmd = voice.detect_embedded_voice_command
+    check("embedded-cmd: named !leave fires",
+          cmd("OtherBot and Jarvis !leave") == "!leave")
+    check("embedded-cmd: !leave glued to a name fires",
+          cmd("OtherBot and Jarvis!leave") == "!leave")
+    check("embedded-cmd: mention + !leave fires",
+          cmd("<@1578782262445609020> !leave") == "!leave")
+    check("embedded-cmd: bare !leave fires",
+          cmd("!leave") == "!leave")
+    check("embedded-cmd: bare !join fires",
+          cmd("!join") == "!join")
+    check("embedded-cmd: '!join the channel pls' fires",
+          cmd("please !join the channel") == "!join")
+    check("embedded-cmd: '!LEAVE' is case-insensitive",
+          cmd("OtherBot and Jarvis !LEAVE") == "!leave")
+    check("embedded-cmd: plain 'leave voice' has no token",
+          cmd("leave voice") is None)
+    check("embedded-cmd: plain 'join voice' has no token",
+          cmd("join voice") is None)
+    check("embedded-cmd: '!leaveing' is not a command",
+          cmd("I don't like !leaveing") is None)
+    check("embedded-cmd: plain chat has no token",
+          cmd("hello there") is None)
+    check("embedded-cmd: empty has no token",
+          cmd("  ") is None)
+
+
 async def main() -> int:
     test_chunker()
     test_join_intent()
+    test_both_bots_addressing()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         await test_full_loop(tmp)

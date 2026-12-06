@@ -382,7 +382,8 @@ def _default_chat_state() -> dict:
     return {"on": True, "turns": 0, "one_off": None,
             "last_control": None, "voicereply": None,
             "pending_media": None, "subagents": None,
-            "priority": None, "claims": None}
+            "priority": None, "claims": None, "voicechat": True,
+            "last_voicechat": None}
 
 
 def _default_state() -> dict:
@@ -551,6 +552,57 @@ def claim_bot_turn(base_dir: Path, chat_id, my_bot: str) -> bool:
         chat["turns"] = int(chat.get("turns", 0)) + 1
         if via_one_off:
             chat["one_off"] = None
+        return True
+    return bool(_update_state(base_dir, _fn))
+
+
+# --- bot-to-bot voice chat (per chat) --------------------------------------
+# /voicechat on|off|status (6 Dec 2026, Ben: the bots would not stop
+# talking to each other in voice). Per chat, persisted like botchat
+# state; default ON (the bots speaking to each other is the current
+# behaviour — the switch is the off-ramp, not the default). When off,
+# a bot never responds to a peer turn in voice — it only ever
+# responds to Ben; the peer audio is still transcribed into context.
+# Independent of text botchat: the two switches do not touch each
+# other. The loop guard stays the runaway backstop either way.
+
+def voicechat_on(base_dir: Path, chat_id) -> bool:
+    """True when bot-to-bot voice chat is on for this chat (default
+    True when never set)."""
+    return bool(get_chat_state(base_dir, chat_id).get("voicechat", True))
+
+
+def set_voicechat(base_dir: Path, chat_id, on: bool) -> None:
+    """Set bot-to-bot voice chat on/off for this chat, with no dedup
+    claim — the caller decides who confirms. Used for a bare
+    /voicechat command, which both bots apply; only the
+    first-priority bot confirms."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["voicechat"] = bool(on)
+        chat["last_voicechat"] = {"action": "on" if on else "off",
+                                  "by": None, "at": time.time()}
+        return None
+    _update_state(base_dir, _fn)
+
+
+def claim_voicechat_control(base_dir: Path, chat_id, action: str,
+                            by_bot: str,
+                            window: float = CONTROL_DEDUP_SECONDS
+                            ) -> bool:
+    """Atomically set voicechat on/off for this chat and record who
+    claimed the control — the voicechat mirror of claim_control.
+    Returns False when the OTHER bot already claimed this same
+    action within `window` seconds (the caller then stays silent)."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        last = chat.get("last_voicechat") or {}
+        if (last.get("action") == action and last.get("by") not in (None, by_bot)
+                and time.time() - float(last.get("at", 0) or 0) < window):
+            return False
+        chat["voicechat"] = (action == "on")
+        chat["last_voicechat"] = {"action": action, "by": by_bot,
+                                  "at": time.time()}
         return True
     return bool(_update_state(base_dir, _fn))
 
@@ -895,6 +947,12 @@ def parse_botchat_command(text: str) -> tuple[str, str]:
     return _parse_command(text, "botchat", ("on", "off", "status"))
 
 
+def parse_voicechat_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /voicechat; ("on"/"off"/"status", "");
+    ("unknown", verb) — anything else."""
+    return _parse_command(text, "voicechat", ("on", "off", "status"))
+
+
 def parse_voicereply_command(text: str) -> tuple[str, str]:
     """("show", "") — bare /voicereply; ("voice"/"text"/"both"/
     "default"/"status", ""); ("unknown", verb) — anything else.
@@ -959,6 +1017,28 @@ def detect_botchat_on(text: str) -> bool:
     """True if `text` tells the bots they may talk to each other.
     Check detect_botchat_off first — off phrases contain on phrases."""
     return any(_contains_phrase(text, p) for p in _BOTCHAT_ON_PHRASES)
+
+
+# Plain-word stop phrases for voice chat (6 Dec 2026): typed, not
+# spoken — "stop talking to each other" / "you two stop" turns
+# bot-to-bot VOICE chat off for the chat when a voice session is
+# live. Note "stop talking to each other" and "don't talk to each
+# other" are also bot-chat-off phrases (see _BOTCHAT_OFF_PHRASES):
+# the caller checks voicechat first when a session is live, and the
+# bot-chat meaning applies when none is.
+_VOICECHAT_OFF_PHRASES = (
+    "stop talking to each other",
+    "don't talk to each other",
+    "do not talk to each other",
+    "you two stop",
+    "stop chatting to each other",
+)
+
+
+def detect_voicechat_off(text: str) -> bool:
+    """True if `text` tells the bots to stop talking to each other
+    in voice."""
+    return any(_contains_phrase(text, p) for p in _VOICECHAT_OFF_PHRASES)
 
 
 # --- "ask the other bot" (one-off) -------------------------------------------
@@ -1046,6 +1126,15 @@ def botchat_status_text(on: bool, turns: int) -> str:
                 "messages).")
     return ("Bot chat is OFF for this chat — we only talk to you, not to "
             "each other.")
+
+
+def voicechat_status_text(on: bool) -> str:
+    """The /voicechat status line."""
+    if on:
+        return ("Voice chat is ON for this chat — in voice we can talk "
+                "to each other as well as to you.")
+    return ("Voice chat is OFF for this chat — in voice we only talk "
+            "to you, not to each other.")
 
 
 def voicereply_status_text(mode: str | None) -> str:

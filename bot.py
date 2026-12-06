@@ -162,9 +162,11 @@ from addressing import (addresses_only_other, contains_bot_name,
                         detect_tell_muse, is_addressed_to_both,
                         strip_leading_name)
 from botchat import (detect_ask_other, detect_botchat_off,
-                     detect_botchat_on, parse_botchat_command,
+                     detect_botchat_on, detect_voicechat_off,
+                     parse_botchat_command,
                      parse_greetings_command, parse_priority_command,
-                     parse_subagents_command, parse_voicereply_command)
+                     parse_subagents_command, parse_voicechat_command,
+                     parse_voicereply_command)
 from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
 from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
@@ -281,8 +283,8 @@ def bridge_dir() -> Path:
 # first-priority bot confirms it — so the priority gate in on_message
 # must let these through untouched. Any other command is an action
 # command (only the first-priority bot acts on a bare one).
-_SETTINGS_COMMANDS = ("botchat", "voicereply", "greetings", "subagents",
-                      "priority")
+_SETTINGS_COMMANDS = ("botchat", "voicechat", "voicereply", "greetings",
+                      "subagents", "priority")
 
 
 def _is_settings_command(text: str) -> bool:
@@ -334,6 +336,20 @@ BOTCHAT_CONFIRM = {
     "jarvis": {
         "on": "Very good, sir — we may talk to each other here now.",
         "off": "Very good, sir — we shall only address you here.",
+    },
+}
+
+# /voicechat confirmations (per channel), per bot. Same rule as
+# BOTCHAT_CONFIRM: this bot speaking as itself, never naming the
+# other bot.
+VOICECHAT_CONFIRM = {
+    "otherbot": {
+        "on": "Got it — in voice we can chat to each other again.",
+        "off": "Got it — in voice I'll only talk to you, not to the other bot.",
+    },
+    "jarvis": {
+        "on": "Very good, sir — we may speak to each other in voice again.",
+        "off": "Very good, sir — in voice I shall address only you.",
     },
 }
 
@@ -403,7 +419,7 @@ WELCOME_BACK_LINES = {
     "jarvis": "Welcome back, sir.",
 }
 
-# /help text (per bot — each notes its own name). The same thirteen
+# /help text (per bot — each notes its own name). The same fourteen
 # commands as the Telegram bots, plus !join / !leave; Discord has no
 # setMyCommands equivalent for prefix commands, so /help itself is the
 # menu.
@@ -411,6 +427,7 @@ _HELP_BODY = (
     "/voice <message> — answer with a voice note and text\n"
     "/model <haiku|argon|fable|auto> <message> — answer with one model, just this once\n"
     "/botchat on|off|status — let us talk to each other in this server, or not\n"
+    "/voicechat on|off|status — let us talk to each other in voice, or not\n"
     "/voicereply voice|text|both|default|status — how voice replies come back\n"
     "!join / !leave \u2014 talk live in a voice channel (or leave it); or just ask in plain words, e.g. \"join voice\"\n"
     "/greetings on|off|status — welcome-back lines and presence greetings\n"
@@ -710,6 +727,7 @@ class BridgeBot(discord.Client):
         self.address_names = tuple(
             ADDRESS_NAMES.get(bot_name, (bot_name,)))
         self.botchat_confirm = BOTCHAT_CONFIRM.get(bot_name, {})
+        self.voicechat_confirm = VOICECHAT_CONFIRM.get(bot_name, {})
         self.voicereply_confirm = VOICEREPLY_CONFIRM.get(bot_name, {})
         self.greetings_confirm = GREETINGS_CONFIRM.get(bot_name, {})
         self.subagents_confirm = SUBAGENTS_CONFIRM.get(bot_name, {})
@@ -1177,6 +1195,15 @@ class BridgeBot(discord.Client):
                                                      asked=True)
             # Not a channel answer: the question lapses, and the
             # message takes its normal path below.
+        # A !join/!leave command embedded in a longer message
+        # ("OtherBot and Jarvis !leave", "<@id> !join"): the
+        # exact-match check in on_message only catches a bare
+        # command, so a named command fell through to the LLM
+        # instead of acting (6 Dec 2026).
+        cmd = voice_mod.detect_embedded_voice_command(low)
+        if cmd is not None:
+            await self._handle_voice_command(message, cmd)
+            return True
         intent = voice_mod.detect_voice_join_intent(low)
         if intent is None:
             return False
@@ -1873,6 +1900,65 @@ class BridgeBot(discord.Client):
             self.append_reply_block(where, reply)
             await self._send_text(message.channel, reply)
 
+    async def _handle_voicechat_control(self, message: discord.Message,
+                                        text: str, where: str,
+                                        action: str | None = None) -> None:
+        """Apply a voice-chat control instruction (command or plain
+        words) from Ben in a server: /voicechat on|off (or the
+        plain-word stop phrases) turns bot-to-bot VOICE chat on/off
+        for this channel. The setting is shared, so the first bot to
+        claim the action applies it and confirms; the other bot stays
+        silent (the claim dedups the two bots processing the same
+        message). Mirrors _handle_botchat_control; `action` is the
+        already-parsed verb when the caller is the /voicechat command
+        handler — it must be used as-is, because
+        detect_voicechat_off("off") is False (the bare verb matches
+        no plain-words off-phrase), so deriving the action from the
+        verb would turn "/voicechat off" ON."""
+        if action is None:
+            action = "off" if detect_voicechat_off(text) else "on"
+        applied = botchat.claim_voicechat_control(
+            bridge_dir(), message.channel.id, action, self.bot_name)
+        if not applied:
+            # The other bot already claimed this action (same message,
+            # both bots processing it) — stay silent, one confirmation.
+            self.log.info("Voice-chat %s already claimed by the other bot — silent",
+                          action)
+            return
+        self.log.info("Voice-chat turned %s in channel %s by Ben",
+                      action, message.channel.id)
+        reply = self.voicechat_confirm.get(action, "")
+        if reply:
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+
+    def _live_convai_in_channel(self, channel_id) -> bool:
+        """True when this bot has a live ConvAI session whose text
+        channel is `channel_id` — the voice session the plain-words
+        voicechat stop applies to."""
+        session = getattr(self, "convai_session", None)
+        if session is None or not getattr(session, "live", False):
+            return False
+        text_channel = getattr(session, "text_channel", None)
+        return (text_channel is not None
+                and getattr(text_channel, "id", None) == channel_id)
+
+    async def _notify_voicechat_toggle(self, channel_id, on: bool) -> None:
+        """Tell this bot's live voice agent (if any, in this channel)
+        that Ben flipped the voicechat switch — so it stops (or
+        resumes) answering the other bot without a rejoin. Best
+        effort; no-op when no session is live here."""
+        session = getattr(self, "convai_session", None)
+        if session is None or not getattr(session, "live", False):
+            return
+        text_channel = getattr(session, "text_channel", None)
+        if text_channel is None or getattr(text_channel, "id", None) != channel_id:
+            return
+        try:
+            await session.notify_voicechat(on)
+        except Exception as exc:  # noqa: BLE001 - notice is best effort
+            self.log.debug("Voicechat toggle notice failed: %s", exc)
+
     async def _handle_ask_other(self, message: discord.Message,
                                 ask: dict, where: str) -> None:
         """Ben asked this bot to ask the other bot something: set the
@@ -2065,11 +2151,16 @@ class BridgeBot(discord.Client):
             # messages. Exception: a message addressed to BOTH bots
             # ("both of you", "you two", "you guys", "you all", "you
             # both", or naming both bots) is addressed to both, so both
-            # answer. DMs are always addressed.
+            # answer. A voice join/leave request addressed to both
+            # ("Bots join voice channel pls", "both leave voice") is
+            # addressed to both too — see voice.addresses_both_bots
+            # (6 Dec 2026: "Bots join voice channel pls" joined only
+            # the first-priority bot). DMs are always addressed.
             addressed = (
                 is_mention
                 or contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
                 or contains_both_phrase(raw_text)
+                or voice_mod.addresses_both_bots(raw_text)
                 or await self._is_reply_to_me(message)
             )
         else:
@@ -2096,6 +2187,19 @@ class BridgeBot(discord.Client):
             # addressing: the strong model judges whether the message
             # is directed at the bots at all.
             low_raw = raw_text.lower()
+            # Voice-chat stop in plain words (6 Dec 2026, Ben: the
+            # bots would not stop talking to each other in voice):
+            # with a live voice session in this channel, "stop
+            # talking to each other" / "you two stop" turns bot-to-bot
+            # VOICE chat off — not text bot-chat, which keeps its
+            # existing meaning below when no session is live.
+            if (detect_voicechat_off(raw_text)
+                    and self._live_convai_in_channel(message.channel.id)):
+                where = (f"#{message.channel.name} in {message.guild.name} "
+                         f"(channel {message.channel.id})")
+                self.relay_ben(str(message.author), author_id, where, raw_text)
+                await self._handle_voicechat_control(message, raw_text, where)
+                return
             if detect_botchat_off(raw_text) or detect_botchat_on(raw_text):
                 if self.bot_name == "otherbot":
                     where = (f"#{message.channel.name} in {message.guild.name} "
@@ -2395,6 +2499,57 @@ class BridgeBot(discord.Client):
                 await self._send_text(message.channel, reply)
             return
 
+        # /voicechat on|off|status (Ben only, per channel): let the
+        # bots talk to each other in voice, or not. Mirrors /botchat
+        # — a bare command in a server is applied by BOTH bots; only
+        # the first-priority bot confirms it. The switch takes effect
+        # immediately in a live voice session (no rejoin): the bridge
+        # reads it on every peer turn, and the live agent is told
+        # about the flip.
+        low = text.lower()
+        if low == "/voicechat" or low.startswith("/voicechat "):
+            if is_dm:
+                self.relay_ben(str(message.author), author_id, where, text)
+                reply = self.botchat_group_only_reply()
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            action, _rest = parse_voicechat_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            # A bare settings command in a server is applied by BOTH
+            # bots; only the first-priority bot confirms it.
+            confirm = self._settings_confirm(message.channel.id, via_general)
+            if action in ("status", "show"):
+                on = botchat.voicechat_on(bridge_dir(), message.channel.id)
+                reply = botchat.voicechat_status_text(on)
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action in ("on", "off"):
+                self.relay_ben(str(message.author), author_id, where, text)
+                if via_general:
+                    botchat.set_voicechat(bridge_dir(), message.channel.id,
+                                          action == "on")
+                    self.log.info("Voice-chat turned %s in channel %s by Ben "
+                                  "(bare command)", action, message.channel.id)
+                    if confirm:
+                        reply = self.voicechat_confirm.get(action, "")
+                        if reply:
+                            self.append_reply_block(where, reply)
+                            await self._send_text(message.channel, reply)
+                else:
+                    await self._handle_voicechat_control(message, action, where,
+                                                         action=action)
+                await self._notify_voicechat_toggle(message.channel.id,
+                                                    action == "on")
+                return
+            reply = "Usage: /voicechat on | /voicechat off | /voicechat status"
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+            return
+
         # /voicereply voice|text|both|default|status (Ben only, per
         # channel). "default" clears the explicit mode back to the
         # smart default (voice notes get voice + text; typed messages
@@ -2588,6 +2743,14 @@ class BridgeBot(discord.Client):
             await self._handle_help(message, where)
             return
 
+        # Voice-chat stop in plain words — addressed, live session in
+        # this channel (see the not-addressed branch above for the
+        # same check when no name is given).
+        if (not is_dm and detect_voicechat_off(text)
+                and self._live_convai_in_channel(message.channel.id)):
+            self.relay_ben(str(message.author), author_id, where, text)
+            await self._handle_voicechat_control(message, text, where)
+            return
         # Bot-chat control (plain words) — addressed, so this bot handles it.
         if not is_dm and (detect_botchat_off(text) or detect_botchat_on(text)):
             self.relay_ben(str(message.author), author_id, where, text)

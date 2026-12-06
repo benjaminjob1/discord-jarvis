@@ -273,6 +273,84 @@ class DetectorTests(unittest.TestCase):
             "Jarvis, Ben asked me to ask you: what do you think?")
 
 
+class VoicechatTests(unittest.TestCase):
+    """The /voicechat switch (6 Dec 2026, Ben: the bots would not
+    stop talking to each other in voice). Per chat, persisted like
+    botchat state; default ON; independent of text botchat."""
+
+    def test_default_is_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertTrue(botchat.voicechat_on(base, -100))
+
+    def test_set_get_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_voicechat(base, -100, False)
+            self.assertFalse(botchat.voicechat_on(base, -100))
+            botchat.set_voicechat(base, -100, True)
+            self.assertTrue(botchat.voicechat_on(base, -100))
+            # Per chat: another chat is unaffected.
+            self.assertTrue(botchat.voicechat_on(base, -200))
+
+    def test_parse_voicechat_command(self):
+        self.assertEqual(botchat.parse_voicechat_command("/voicechat"),
+                         ("show", ""))
+        self.assertEqual(botchat.parse_voicechat_command("/voicechat on"),
+                         ("on", ""))
+        self.assertEqual(botchat.parse_voicechat_command("/voicechat off"),
+                         ("off", ""))
+        self.assertEqual(
+            botchat.parse_voicechat_command("/voicechat status"),
+            ("status", ""))
+        self.assertEqual(
+            botchat.parse_voicechat_command("/voicechat maybe")[0],
+            "unknown")
+        self.assertEqual(botchat.parse_voicechat_command("hello")[0],
+                         "not-a-command")
+
+    def test_status_text(self):
+        self.assertIn("ON", botchat.voicechat_status_text(True))
+        self.assertIn("OFF", botchat.voicechat_status_text(False))
+        self.assertIn("only talk",
+                      botchat.voicechat_status_text(False))
+
+    def test_detect_voicechat_off(self):
+        for phrase in ("stop talking to each other",
+                       "don't talk to each other",
+                       "do not talk to each other",
+                       "you two stop",
+                       "stop chatting to each other"):
+            self.assertTrue(botchat.detect_voicechat_off(phrase), phrase)
+        # "talk to each other" alone is an ON phrase, not a stop.
+        self.assertFalse(botchat.detect_voicechat_off("talk to each other"))
+        self.assertFalse(botchat.detect_voicechat_off("hello there"))
+        self.assertFalse(botchat.detect_voicechat_off(""))
+
+    def test_claim_dedups_the_other_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertTrue(botchat.claim_voicechat_control(
+                base, -100, "off", "otherbot"))
+            self.assertFalse(botchat.voicechat_on(base, -100))
+            # The other bot claiming the same action stays silent.
+            self.assertFalse(botchat.claim_voicechat_control(
+                base, -100, "off", "jarvis"))
+            # A different action claims fine.
+            self.assertTrue(botchat.claim_voicechat_control(
+                base, -100, "on", "jarvis"))
+            self.assertTrue(botchat.voicechat_on(base, -100))
+
+    def test_voicechat_independent_of_botchat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.set_voicechat(base, -100, False)
+            self.assertTrue(botchat.botchat_on(base, -100))
+            botchat.set_voicechat(base, -100, True)
+            botchat.set_botchat(base, -100, False)
+            self.assertTrue(botchat.voicechat_on(base, -100))
+
+
 class VoicereplyTests(unittest.TestCase):
     def test_default_is_unset_smart_default(self):
         with tempfile.TemporaryDirectory() as tmp:

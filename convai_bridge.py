@@ -1119,6 +1119,13 @@ class ConvaiSession:
         # loop-guard fix): garbled peer audio transcribes as "..." or
         # a word or two, and noise must not burn the loop-guard cap.
         self._turn_is_fragment = False
+        # Voicechat off (6 Dec 2026, /voicechat): True when the turn
+        # just transcribed was a peer turn and bot-to-bot voice chat
+        # is OFF for this chat — the agent was told at toggle time,
+        # and voice_output_action must drop its response silently
+        # (no "Ben was addressing the other bot" correction, which
+        # would itself prompt another response).
+        self._turn_voicechat_off = False
         # The voice floor (voice_state.py): True while this session
         # holds it. Released by the floor task when output drains +
         # the session has been quiet; also released on stop().
@@ -1206,6 +1213,22 @@ class ConvaiSession:
         if not others:
             return ""
         other = getattr(self.bot, "other_display", "the other bot")
+        # Voicechat off (6 Dec 2026, /voicechat): Ben turned bot-to-bot
+        # voice chat off — the agent must not respond to the other
+        # bot at all. A read failure fails OPEN to today's behaviour.
+        try:
+            voicechat = botchat.voicechat_on(
+                self._bridge_dir(), self.text_channel.id)
+        except Exception:  # noqa: BLE001 - fail open to current behaviour
+            voicechat = True
+        if not voicechat:
+            return (
+                f"You are in a Discord voice channel with Ben and {other}. "
+                f"Ben turned off bot-to-bot voice chat: do not respond to "
+                f"{other}'s voice — only respond to Ben. If you hear a "
+                f"second voice, that is {other}, not Ben; stay silent and "
+                f"wait for Ben."
+            )
         return (
             f"You are in a Discord voice channel with Ben and {other}. "
             f"{other} is the other bot here — when you hear a second voice, "
@@ -1232,6 +1255,28 @@ class ConvaiSession:
             await self.conversation.send_contextual_update(text)
         except Exception as exc:  # noqa: BLE001 - correction is best effort
             log.debug("ConvAI voice correction failed: %s", exc)
+
+    async def notify_voicechat(self, on: bool) -> None:
+        """Tell the live agent Ben flipped the bot-to-bot voice-chat
+        switch, so it stops (or resumes) answering the other bot
+        without a rejoin. Best effort — a failed send is ignored."""
+        if self.conversation is None or not self.live:
+            return
+        if on:
+            text = ("Ben turned bot-to-bot voice chat back ON: you may "
+                    "answer the other bot's voice again, taking turns "
+                    "as before.")
+        else:
+            text = ("Ben turned bot-to-bot voice chat OFF: from now on, "
+                    "only respond to Ben's voice. If you hear the other "
+                    "bot speaking, do not reply to it — just stay silent "
+                    "and wait for Ben.")
+        try:
+            await self.conversation.send_contextual_update(text)
+            log.info("ConvAI voicechat %s notice sent",
+                     "on" if on else "off")
+        except Exception as exc:  # noqa: BLE001 - notice is best effort
+            log.debug("ConvAI voicechat notice failed: %s", exc)
 
     def _release_floor(self) -> None:
         """Give the voice floor back (idempotent)."""
@@ -1287,6 +1332,13 @@ class ConvaiSession:
         # burn the cap.
         disposition = self._turn_disposition
         if disposition == "silent":
+            # Voicechat off: the agent was already told at toggle
+            # time — drop silently, no per-response correction (the
+            # "Ben was addressing the other bot" line would be wrong
+            # here, and the correction itself prompts another
+            # response).
+            if getattr(self, "_turn_voicechat_off", False):
+                return "drop"
             if not self._correction_sent_for_response:
                 self._correction_sent_for_response = True
                 await self._send_voice_correction(
@@ -1498,6 +1550,10 @@ class ConvaiSession:
         self._turn_is_fragment = (
             speaker == "peer"
             and voice_state.is_fragment_transcript(text))
+        # Voicechat off (6 Dec 2026, /voicechat): a peer turn while
+        # bot-to-bot voice chat is off for this chat is never
+        # answered — reset per turn, set below in the peer branch.
+        self._turn_voicechat_off = False
         # The cap resets on ANY Ben frames in the turn (6 Dec 2026,
         # loop-guard fix), not just a Ben-majority turn: a Ben turn
         # spoken over peer audio is attributed "peer" by majority,
@@ -1561,10 +1617,22 @@ class ConvaiSession:
             # "both" (both bots addressed). Anything else, this bot
             # stays silent — the peer is talking to the other bot, or
             # to Ben while this bot is not the active partner.
+            # Voicechat off (6 Dec 2026, /voicechat): Ben turned
+            # bot-to-bot voice chat off for this chat — never answer
+            # a peer turn, only Ben. The peer turn is still recorded
+            # into context below, so this bot knows what the other
+            # bot said if Ben asks. A read failure fails OPEN to
+            # today's behaviour (voicechat on).
             partner = voice_state.get_active_partner(
                 self._bridge_dir(), self.channel.id)
+            try:
+                voicechat = botchat.voicechat_on(
+                    self._bridge_dir(), self.text_channel.id)
+            except Exception:  # noqa: BLE001 - fail open to current behaviour
+                voicechat = True
+            self._turn_voicechat_off = not voicechat
             self._turn_disposition = (
-                "answer_both" if partner == "both" else "silent")
+                "answer_both" if (partner == "both" and voicechat) else "silent")
             self._turn_decided_at = time.monotonic()
             other = getattr(self.bot, "other_display", "the other bot")
             try:

@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import botchat  # noqa: E402
 import convai_bridge as cb  # noqa: E402
 import voice_state  # noqa: E402
 
@@ -875,6 +876,130 @@ class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "live")
         self.assertEqual(
             voice_state.peer_exchange_count(self.base, self.channel), 0)
+        await session.stop()
+
+
+class TestVoicechatToggle(unittest.IsolatedAsyncioTestCase):
+    """The /voicechat switch (6 Dec 2026, Ben: the bots would not
+    stop talking to each other in voice). Off: a peer turn is never
+    answered, only Ben — but the peer turn is still recorded into
+    context, and no per-response correction is sent. On: peer turns
+    are answered as before. Drives the real gate with a live peer
+    session, like TestLoopGuardFix."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670  # BXR voice channel
+        self.text_channel_id = 820169450070343720
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(),
+                                self.state), bot
+
+    async def _live_with_peer(self, partner="both"):
+        session, bot = self._session()
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        voice_state.register_voice_session(self.base, self.channel,
+                                           "jarvis")
+        voice_state.set_active_partner(self.base, self.channel, partner)
+        session._peer_live_cache = (0.0, False)
+        return session, bot
+
+    async def _peer_turn(self, session, text, ben_frames=0,
+                         peer_frames=10):
+        session.interface._turn_frames = {"ben": ben_frames,
+                                          "peer": peer_frames}
+        await session._on_user_transcript(text)
+
+    async def _ben_turn(self, session, text):
+        session.interface._turn_frames = {"ben": 10, "peer": 0}
+        await session._on_user_transcript(text)
+
+    async def test_peer_turn_silent_when_off(self):
+        botchat.set_voicechat(self.base, self.text_channel_id, False)
+        session, bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        self.assertEqual(session._turn_disposition, "silent")
+        self.assertTrue(session._turn_voicechat_off)
+        # The response is dropped by the gate...
+        await session._on_agent_response("VR is great")
+        await session.interface.output(sine_16k_mono(seconds=0.5))
+        self.assertEqual(session.interface.gated_dropped_chunks, 1)
+        # ...with no "Ben was addressing the other bot" correction
+        # (the agent was already told at toggle time; the correction
+        # itself would prompt another response).
+        self.assertFalse(any(
+            "addressing the other bot" in update
+            for update in session.conversation.context_updates))
+        # ...but the peer turn is still recorded into context, so
+        # this bot knows what the other bot said if Ben asks.
+        self.assertTrue(any(
+            speaker == "Jarvis" and "virtual reality" in text
+            for _where, text, speaker in bot.transcripts))
+        await session.stop()
+
+    async def test_ben_turn_still_answered_when_off(self):
+        botchat.set_voicechat(self.base, self.text_channel_id, False)
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._ben_turn(session, "hello, what is the time")
+        self.assertIn(session._turn_disposition, ("answer", "answer_both"))
+        self.assertFalse(session._turn_voicechat_off)
+        await session.stop()
+
+    async def test_peer_turn_answered_when_on(self):
+        # Default (never set) is on: peer turns are answered as
+        # before.
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        self.assertEqual(session._turn_disposition, "answer_both")
+        self.assertFalse(session._turn_voicechat_off)
+        # Flipping off then on again restores peer replies.
+        botchat.set_voicechat(self.base, self.text_channel_id, False)
+        await self._peer_turn(session, "are you still there")
+        self.assertEqual(session._turn_disposition, "silent")
+        botchat.set_voicechat(self.base, self.text_channel_id, True)
+        await self._peer_turn(session, "what do you think now")
+        self.assertEqual(session._turn_disposition, "answer_both")
+        await session.stop()
+
+    async def test_peer_context_line_off_variant(self):
+        session, _bot = await self._live_with_peer(partner="both")
+        line = session._peer_context_line()
+        self.assertIn("take turns", line)
+        botchat.set_voicechat(self.base, self.text_channel_id, False)
+        line = session._peer_context_line()
+        self.assertIn("turned off bot-to-bot voice chat", line)
+        self.assertIn("only respond to Ben", line)
+        await session.stop()
+
+    async def test_notify_voicechat(self):
+        session, _bot = await self._live_with_peer(partner="both")
+        await session.notify_voicechat(False)
+        self.assertTrue(any(
+            "turned bot-to-bot voice chat OFF" in update
+            for update in session.conversation.context_updates))
+        await session.notify_voicechat(True)
+        self.assertTrue(any(
+            "turned bot-to-bot voice chat back ON" in update
+            for update in session.conversation.context_updates))
         await session.stop()
 
 

@@ -96,7 +96,9 @@ def main() -> int:
         client = bot.BridgeBot(cfg, "otherbot")
         client.gemini_key = ""  # relay-only: no network in tests
         # Fake the logged-in bot user so @mentions can be detected.
-        fake_self = SimpleNamespace(id=12345)
+        # It needs a name too: the command dispatch strips an
+        # @username suffix with self.user.name.
+        fake_self = SimpleNamespace(id=12345, name="OtherBot")
         client._connection.user = fake_self
 
         def inbox_text():
@@ -1495,6 +1497,99 @@ def main() -> int:
             asyncio.run(client.on_message(msg))
             assert sent == ["Ben - VR and more Group Admin is online."], sent
             print("ok: 'am I online?' answered about the author, no name search")
+
+            # 12m. "Bots join voice channel pls" is addressed to BOTH
+            # bots (6 Dec 2026 retest): this bot joins too, not just
+            # the first-priority bot. A single-name join for the OTHER
+            # bot is still ignored by this bot.
+            import botchat as botchat12  # noqa: E402
+            start_calls12.clear()
+            msg, sent = msg12("Bots join voice channel pls", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Joined voice #General — I'm live in the channel now."], sent
+            assert start_calls12 == ["General"], start_calls12
+            print("ok: 'Bots join voice channel pls' joins this bot too")
+            start_calls12.clear()
+            msg, sent = msg12("Jarvis join voice channel pls", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == [], sent
+            assert start_calls12 == [], start_calls12
+            print("ok: single-name join for the other bot is ignored")
+
+            # 12n. "OtherBot and Jarvis !leave" leaves THIS bot's own
+            # session (6 Dec 2026 retest: it fell through to the LLM
+            # and OtherBot answered about Jarvis instead). With no
+            # session it says so plainly.
+            class FakeSession12:
+                def __init__(self, live=True):
+                    self.live = live
+                    self.stopped = False
+                    self.text_channel = SimpleNamespace(id=123)
+
+                def reset_peer_guard(self):
+                    return None
+
+                async def stop(self):
+                    self.stopped = True
+                    return "Left the voice channel."
+
+            fake_session12 = FakeSession12(live=True)
+            client.convai_session = fake_session12
+            try:
+                msg, sent = msg12("OtherBot and Jarvis !leave", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert fake_session12.stopped is True
+                assert sent == ["Left the voice channel."], sent
+                print("ok: 'OtherBot and Jarvis !leave' leaves this bot's own session")
+            finally:
+                client.convai_session = None
+            msg, sent = msg12("OtherBot and Jarvis !leave", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["I'm not in a voice channel right now."], sent
+            print("ok: embedded !leave with no session — plain reply")
+
+            # 12o. /voicechat on|off|status (6 Dec 2026, Ben's toggle
+            # request): a named command confirms and flips the shared
+            # switch; a bare one applies it with no confirmation from
+            # the non-priority bot; status reports it.
+            msg, sent = msg12("OtherBot, /voicechat off", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Got it — in voice I'll only talk to you, not to the other bot."], sent
+            assert botchat12.voicechat_on(bot.bridge_dir(), 123) is False
+            msg, sent = msg12("OtherBot, /voicechat status", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent and "Voice chat is OFF" in sent[0], sent
+            print("ok: named /voicechat off + status — confirms, switch off")
+            orig_judge12 = bot.judge_addressed
+
+            async def _fake_judge12(_bridge, text):
+                return {"directed": True, "confidence": 0.9}
+
+            bot.judge_addressed = _fake_judge12
+            try:
+                msg, sent = msg12("/voicechat on", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert sent == [], sent
+                assert botchat12.voicechat_on(bot.bridge_dir(), 123) is True
+                print("ok: bare /voicechat on — applied, no confirmation from non-priority bot")
+            finally:
+                bot.judge_addressed = orig_judge12
+
+            # 12p. Plain-words voicechat stop ("you two stop") with a
+            # live voice session in the channel turns voicechat off
+            # with one short confirmation — no name needed.
+            fake_session12 = FakeSession12(live=True)
+            client.convai_session = fake_session12
+            try:
+                botchat12.set_voicechat(bot.bridge_dir(), 123, True)
+                msg, sent = msg12("you two stop", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert sent == ["Got it — in voice I'll only talk to you, not to the other bot."], sent
+                assert botchat12.voicechat_on(bot.bridge_dir(), 123) is False
+                print("ok: 'you two stop' with live session — voicechat off, one confirmation")
+            finally:
+                client.convai_session = None
+                botchat12.set_voicechat(bot.bridge_dir(), 123, True)
         finally:
             bot.convai_bridge.start_convai_session = orig_start12
 

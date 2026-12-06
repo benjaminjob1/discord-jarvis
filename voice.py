@@ -50,6 +50,8 @@ from pathlib import Path
 
 import discord
 
+from addressing import contains_both_phrase, contains_one_of_you_phrase
+
 log = logging.getLogger("voice")
 
 # Discord voice is 48 kHz, 2-channel, 16-bit PCM (discord.opus.Decoder).
@@ -756,6 +758,62 @@ def _clean_channel_name(raw: str) -> str:
 
 def _has_self_ref(text: str) -> bool:
     return any(rx.search(text) for rx in _SELF_REF_RES)
+
+
+# Voice join/leave addressed to BOTH bots (6 Dec 2026): "Bots join
+# voice channel pls" joined only the first-priority bot — "bots"
+# names neither bot, so the message fell into the "neither named"
+# case and only one bot acted. A voice join/leave request is
+# both-addressed when it carries a both-phrase ("you two", "both of
+# you") or the plural word "bots" / "both" ("Bots join voice",
+# "both leave voice channel pls"). Scoped to voice intents on
+# purpose: bare "both" in ordinary chat is not both-addressing.
+# A "one of you" request is never both-addressing.
+_BOTH_BOTS_WORD_RE = re.compile(r"(?<!\w)(?:bots|both)(?!\w)", re.IGNORECASE)
+
+
+def addresses_both_bots(text) -> bool:
+    """True when `text` is a voice join/leave request addressed to
+    BOTH bots (see _BOTH_BOTS_WORD_RE). Never raises."""
+    try:
+        low = (text or "").strip()
+        if not low:
+            return False
+        if detect_voice_join_intent(low) is None:
+            return False
+        if contains_one_of_you_phrase(low):
+            return False
+        if contains_both_phrase(low):
+            return True
+        return bool(_BOTH_BOTS_WORD_RE.search(low))
+    except Exception:  # noqa: BLE001 - a detection failure is "not both"
+        return False
+
+
+# A !join/!leave command embedded in a longer message (6 Dec 2026):
+# "OtherBot and Jarvis !leave" fell through to the LLM instead of
+# leaving — the exact-match check in bot.py only catches a bare
+# command. A standalone !join/!leave token anywhere in the text is
+# the command. No lookbehind on the "!": the command is often glued
+# to a name ("Jarvis!leave"), and "!leaveing" is still excluded by
+# the trailing word boundary.
+_EMBEDDED_VOICE_CMD_RE = re.compile(r"!(join|leave)\b", re.IGNORECASE)
+
+
+def detect_embedded_voice_command(text):
+    """("!join" / "!leave") when `text` contains a standalone
+    !join/!leave command anywhere ("OtherBot and Jarvis !leave",
+    "<@id> !join"), else None. Never raises."""
+    try:
+        low = (text or "").strip()
+        if not low:
+            return None
+        m = _EMBEDDED_VOICE_CMD_RE.search(low)
+        if m is None:
+            return None
+        return "!" + m.group(1).lower()
+    except Exception:  # noqa: BLE001 - a detection failure is "no command"
+        return None
 
 
 def detect_voice_join_intent(text):
