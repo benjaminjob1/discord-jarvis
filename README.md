@@ -1,18 +1,19 @@
 # Discord bot — Jarvis
 
-> **Status: not live yet.** The bot has not completed a successful
-> login yet — see the main chat for the current state. The Telegram
-> pair (`telegram-bots` repo) is live.
+> **Status: not live yet.** The token is in the Secure Vault, but
+> the bot has not been invited to a server yet and Ben's Discord user
+> id is not set — no live Discord testing is possible until then. The
+> Telegram pair (`telegram-bots` repo) is live.
 
 Talk to Jarvis on Discord. This bot has its own token and its own bridge files.
 
-## The Jarvis bots
+## The set — two Jarvis bots
 
 There is a matching Jarvis bot on Telegram too:
 
 | Bot | Platform | Code | Token env var |
 | --- | --- | --- | --- |
-| Jarvis | Discord | `~/workspace/discord-jarvis/` (this project) | `DISCORD_TOKEN_JARVIS` |
+| Jarvis | Discord | `~/workspace/discord-bot-jarvis/` (this project) | `DISCORD_TOKEN_JARVIS` |
 | Jarvis | Telegram | `~/workspace/telegram-bot/` | `TELEGRAM_TOKEN_JARVIS` |
 
 This README covers this Discord bot in full. The Telegram bot lives
@@ -28,7 +29,7 @@ BotFather instead of the Developer Portal).
   or by replying to one of its messages, and it answers. Anything else
   gets silence — even from Ben, and even when the message names another
   bot. That is the fix for 6 Dec 2026, when both bots answered a
-  question meant for one of them only. Exception: a message addressed to
+  question meant for Jarvis only. Exception: a message addressed to
   both bots ("both of you", "you two", "you guys", "you all", "you
   both", or naming both bots) is answered by both. It reacts ✅ to a message it picked
   up but could not answer directly, so Ben knows it was seen.
@@ -43,11 +44,11 @@ BotFather instead of the Developer Portal).
   its real capabilities: VR worlds and avatars (Unity, Blender, Udon),
   image and video generation, voice notes and voice replies, web search,
   general chat and coding help. No generic capability dumps.
-- **Knows the other bot** — the bot knows NeonOtter, Ben's other AI
-  assistant, a playful dark navy cyber-otter. Both run Gemini 4 Argon
-  via OpenCode Go on Telegram and Discord, and the bot will answer for
-  both when Ben asks about "both of you" — it never pretends not to
-  know NeonOtter.
+- **Knows the other bot** — the bot knows OtherBot, Ben's other AI
+  assistant. Both run on OpenCode Go, Haiku for quick answers, Fable
+  for the hard stuff, with Argon as the fallback, and the bot will
+  answer for both when Ben asks about "both of you" — it never
+  pretends not to know OtherBot.
 - **Server questions (phase 3)** — ask "how many people are on the
   server", "who's online", "is Gareth online" or "what is Gareth
   playing" and the bot answers from real guild data (Server Members
@@ -86,18 +87,20 @@ Hello, Ben.
 
 `to: dm` sends a DM to Ben; `to: <channel id>` posts in that server
 channel. Anything outside a `## reply` block is ignored. Muse replies as
-Jarvis — in character (polite, dry-witted, calls Ben "sir").
+the right persona — Jarvis in character (polite,
+dry-witted, calls Ben "sir").
 
 ## Setup — what Ben needs to do
 
-This bot needs its own application and its own token.
+The bot needs its own application and its own token.
 
 ### 1. Create the applications (Discord Developer Portal)
 
 1. Go to https://discord.com/developers/applications and sign in.
 2. **New Application** → name it `Jarvis` → Create.
 3. In the application, go to **Bot** in the left menu → **Reset Token** →
-   copy the token. (Tokens are secret — see "Handing over the tokens" below.)
+   copy the token. (Tokens are secret — see "Handing
+   over the tokens" below.)
 4. On the same **Bot** page, under **Privileged Gateway Intents**, turn ON
    **Message Content Intent**, **Presence Intent** and **Server Members
    Intent**. The bot cannot read message text without Message Content
@@ -121,7 +124,7 @@ Application ID from the application's **General Information** page):
 https://discord.com/oauth2/authorize?client_id=APP_ID&scope=bot&permissions=3247168
 ```
 
-Permissions `3247168` = View Channel + Send Messages + Add Reactions + Read Message History + Attach Files + Connect + Speak. That is all the bots need — no admin, no moderation, no
+Permissions `3247168` = View Channel + Send Messages + Add Reactions + Read Message History + Attach Files + Connect + Speak. That is all the bot needs — no admin, no moderation, no
 message deletion. Pick the server, authorise, done.
 
 ### 3. Ben's Discord user id
@@ -139,31 +142,32 @@ The bot only talks to Ben, matched by user id. To find it:
 
 Never paste a bot token in chat, and never write one into a file. Ben
 hands the token to Muse through the **Secure Vault** capture flow, and
-Muse places it in the service environment as `DISCORD_TOKEN_JARVIS`. The code only ever reads tokens from the
+Muse places it in the service environment as `DISCORD_TOKEN_JARVIS`.
+The code only ever reads tokens from the
 environment (`os.environ`); there is no token anywhere on disk.
 
 ## Running the bots
 
 ```bash
-cd ~/workspace/discord-jarvis
-./run.sh --check    # validate setup without connecting
-./run.sh            # start Jarvis (needs its token set)
-./supervise.sh      # keep it running, restart on crash
+cd ~/workspace/discord-bot-jarvis
+./run.sh jarvis --check       # validate setup without connecting
+./run.sh jarvis               # start Jarvis
+./supervise.sh jarvis         # keep it running, restart on crash
 ```
 
 `supervise.sh` refuses to loop if the token is missing — it logs why and
-exits. Stop a supervised bot with `touch STOP-<bot>` (e.g. `STOP-jarvis`).
+exits. Stop a supervised bot with `touch STOP-jarvis`.
 
 ### As a service
 
-`discord-jarvis.service` is the systemd unit for this bot.
+`discord-bot@.service` is a systemd template unit (one instance per bot).
 Install it and enable it:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp ~/workspace/discord-jarvis/discord-jarvis.service ~/.config/systemd/user/
+cp ~/workspace/discord-bot-jarvis/discord-bot@.service ~/.config/systemd/user/
 systemctl --user set-environment DISCORD_TOKEN_JARVIS=... BEN_DISCORD_ID=...
-systemctl --user enable --now discord-jarvis.service
+systemctl --user enable --now discord-bot@jarvis.service
 ```
 
 Note: the user systemd bus is not reachable from the shell on this VM
@@ -174,7 +178,7 @@ the unit file itself.)
 
 ## Safety
 
-- This bot only responds to Ben (by Discord user id). Everyone else is
+- The bot only responds to Ben (by Discord user id). Everyone else is
   ignored and logged — the log line includes their user id, which is how
   Ben finds his own id if it is not set yet.
 - No admin/mod powers, no message deletion, no reading channels it was
@@ -231,7 +235,7 @@ the outbox as before.
   environment.
 - `GEMINI_MODEL` — optional, default `gemini-2.5-flash` (free tier). A
   `gemini_model` key in `config.json` also works; the env var wins.
-  `run.sh` and `discord-jarvis.service` pin `gemini-3.5-flash-lite`
+  `run.sh` and `discord-bot@.service` pin `gemini-3.5-flash-lite`
   (free tier, verified working live 4 Dec 2026), matching the Telegram
   launchers.
 - `./run.sh <bot> --check` reports whether each key is set and which model
@@ -276,7 +280,7 @@ also works, via Go). If a Fable call fails for lack of Console credits
 Go, then to Gemini, then to the relay — never leaving a message
 unanswered, never retrying Fable in a loop. A no-credits fallback
 appends one short note to the reply, at most once per hour per bot:
-"A note, sir: Fable needs Console credits, so Argon answered instead." Ben has not bought Console credits yet, so Fable calls fail and
+Jarvis "A note, sir: Fable needs Console credits, so Argon answered instead." Ben has not bought Console credits yet, so Fable calls fail and
 Argon answers until he does; do not buy credits here.
 
 **Model indicator:** Argon replies carry no tag (it is the default).
@@ -355,10 +359,10 @@ visibility. The outbox poller and relay fallback are untouched.
   well as the text; a typed message gets text only; `/voice <message>`
   forces a voice reply too (e.g. `/voice tell me a joke`).
 - **Voice-channel speak** — address the bot in a server channel and type
-  `!join` (e.g. `Jarvis !join`) and the bot joins the voice channel Ben is currently in (stays until `!leave`).
+  `!join` (e.g. `Jarvis !join`) and the bot joins the voice channel
+  Ben is currently in (stays until `!leave`).
   While joined, direct-LLM replies are ALSO spoken via ElevenLabs TTS
-  (voice `wDsJlOXPqcvIUKdLXjDs`, matching the Jarvis
-  phone agent) in addition to being sent as text. Needs PyNaCl (in
+  (Jarvis as `wDsJlOXPqcvIUKdLXjDs`) in addition to being sent as text. Needs PyNaCl (in
   `requirements.txt`) and FFmpeg (`/usr/bin/ffmpeg`). Join/leave errors
   are logged and answered with a plain message.
 - **Live voice receive — BUILT, EXPERIMENTAL, never live-tested**
@@ -413,7 +417,7 @@ them the member cache stays empty and no presence events arrive.
   is logged in the inbox as `[presence] …`. Other members' presence
   changes are ignored entirely.
 - **Status line** — on connect (`on_ready` → `change_presence`) the
-  bot sets its status from `status_activity` in `config.json`:
+  bot sets its own status from `status_activity` in `config.json`:
   Jarvis `{"type": "listening", "name": "sir"}` →
   "Listening to sir". Playing / listening / watching / streaming /
   competing / custom are supported; unknown type or empty name means

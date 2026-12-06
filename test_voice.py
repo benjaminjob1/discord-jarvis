@@ -35,7 +35,7 @@ class FakeMedia:
     def __init__(self, stt="hello there", tts=b"FAKE-MP3"):
         self.stt_text_result = stt
         self.tts_result = tts
-        self.VOICE_IDS = {"jarvis": "v-jar"}
+        self.VOICE_IDS = {"jarvis": "v-neo", "otherbot": "v-jar"}
         self.stt_calls = []
         self.tts_calls = []
 
@@ -157,7 +157,7 @@ async def test_full_loop(tmp):
     check("inbox has [voice call] transcript", "[voice call] hello there" in inbox)
     check("inbox has [voice call] reply", "[voice call] reply to: hello there" in inbox)
     check("STT got WAV bytes", media.stt_calls and media.stt_calls[0][1] == "audio/wav")
-    check("TTS called with bot voice", media.tts_calls == [("reply to: hello there", "v-jar")])
+    check("TTS called with bot voice", media.tts_calls == [("reply to: hello there", "v-neo")])
     check("TTS audio played into vc", len(vc.played) == 1)
 
 

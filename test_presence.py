@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import discord  # noqa: E402
 
 import bot  # noqa: E402
+import botchat  # noqa: E402
 import presence  # noqa: E402
 
 
@@ -156,10 +157,61 @@ def main() -> int:
           greeter.check(other_off, other_on, "999", now=2000.0) is None)
     check("greeter: going offline never greets",
           greeter.check(ben_on, ben_off, "999", now=2000.0) is None)
-    check("greeter: Jarvis line calls Ben sir",
-          "sir" in presence.PresenceGreeter.greet_line("jarvis", "game", "playing Green Hell VR"))
+    check("greeter: OtherBot line calls Ben sir",
+          "sir" in presence.PresenceGreeter.greet_line("otherbot", "game", "playing Green Hell VR"))
 
-    # --- 6. intents on in code ----------------------------------------------
+    # --- 5b. game_description: only a REAL game counts ------------------
+    # (Custom Status is never a game, however it arrives; neither is
+    # listening / watching / streaming / competing.)
+    check("game_description: Game", presence.game_description(
+        fake_member(1, "Ben", activities=[discord.Game(name="Green Hell VR")]))
+        == "playing Green Hell VR")
+    check("game_description: generic playing", presence.game_description(
+        fake_member(1, "Ben", activities=[discord.Activity(name="Chess", type=discord.ActivityType.playing)]))
+        == "playing Chess")
+    check("game_description: CustomActivity with state is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.CustomActivity(name="Custom Status", state="vibing")])) is None)
+    check("game_description: CustomActivity without state is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.CustomActivity(name="Custom Status")])) is None)
+    check("game_description: activity NAMED Custom Status is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.Activity(name="Custom Status", type=discord.ActivityType.playing)])) is None)
+    check("game_description: activity named custom status (lowercase) is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.Game(name="custom status")])) is None)
+    check("game_description: listening is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.Activity(name="Chess", type=discord.ActivityType.listening)])) is None)
+    check("game_description: streaming is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[discord.Streaming(name="My Stream", url="https://x")])) is None)
+    check("game_description: Spotify is not a game",
+          presence.game_description(
+              fake_member(1, "Ben", activities=[FakeSpotify("Song", "Artist")])) is None)
+    check("game_description: none", presence.game_description(
+        fake_member(1, "Ben")) is None)
+
+    # --- 5c. greeter: Custom Status / non-games never greet; coming
+    # online with a game active gets ONE greeting, not two.
+    greeter2 = presence.PresenceGreeter(cooldown_seconds=3600)
+    ben_custom = fake_member(999, "Ben", "online",
+                             [discord.CustomActivity(name="Custom Status", state="vibing")])
+    ben_listening = fake_member(999, "Ben", "online",
+                                [discord.Activity(name="Music", type=discord.ActivityType.listening)])
+    ben_on_game = fake_member(999, "Ben", "online", [discord.Game(name="Green Hell VR")])
+    check("greeter: Custom Status never greets",
+          greeter2.check(ben_on, ben_custom, "999", now=3000.0) is None)
+    check("greeter: listening never greets",
+          greeter2.check(ben_on, ben_listening, "999", now=3100.0) is None)
+    check("greeter: online with a game active greets once (online)",
+          greeter2.check(ben_off, ben_on_game, "999", now=3200.0) == ("online", None))
+    check("greeter: same arrival's game update does not greet again",
+          greeter2.check(ben_on, ben_on_game, "999", now=3230.0) is None)
+    check("greeter: a different game later still greets",
+          greeter2.check(ben_on_game, ben_game2, "999", now=3400.0)
+          == ("game", "playing Beat Saber"))
     cfg = bot.load_config()
     cfg["ben_discord_id"] = "999"
     client = bot.BridgeBot(cfg, "jarvis")
@@ -167,7 +219,9 @@ def main() -> int:
     check("intents: members on", client.intents.members is True)
     check("intents: message_content on", client.intents.message_content is True)
 
-    # --- 7. on_message answers a server question (no Gemini) -----------------
+    # --- 7. on_message answers a server question (no Gemini). Server
+    # questions need addressing too (6 Dec 2026 rule): "Jarvis, how
+    # many ..." works, the bare question is ignored.
     with tempfile.TemporaryDirectory() as tmp:
         bot.init_paths("jarvis")
         bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
@@ -210,6 +264,8 @@ def main() -> int:
               sent == [] and inbox == before, repr(sent))
 
     # --- 8. on_presence_update greets Ben by DM, once ------------------------
+    # Greetings are OFF by default: nothing is sent until /greetings
+    # turns them on (botchat state, per bot).
     with tempfile.TemporaryDirectory() as tmp:
         bot.init_paths("jarvis")
         bot.PATHS["inbox"] = Path(tmp) / "inbox-jarvis.md"
@@ -228,8 +284,19 @@ def main() -> int:
 
         client.fetch_user = _fetch_user
         asyncio.run(client.on_presence_update(ben_off, ben_on))
+        check("presence_update: greetings off by default -> no DM", len(dms) == 0, repr(dms))
+        botchat.set_greetings(bot.bridge_dir(), True)
+        asyncio.run(client.on_presence_update(ben_off, ben_on))
         check("presence_update: Ben back online -> DM greeting, Jarvis in character",
               len(dms) == 1 and "sir" in dms[0], repr(dms))
+        # The game update arriving moments after coming online is the
+        # SAME arrival — one greeting, not two.
+        asyncio.run(client.on_presence_update(ben_on, ben_game))
+        check("presence_update: game with the same arrival -> no second DM",
+              len(dms) == 1, repr(dms))
+        # A game started later (fresh greeter, so the arrival window
+        # is past) still greets about the game.
+        client.presence_greeter = presence.PresenceGreeter()
         asyncio.run(client.on_presence_update(ben_on, ben_game))
         check("presence_update: Ben starts game -> DM greeting about the game",
               len(dms) == 2 and "Green Hell VR" in dms[1], repr(dms))

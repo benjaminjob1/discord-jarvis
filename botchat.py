@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Bot-to-bot visibility and talk control, shared by the bridge bots
+(Telegram and Discord).
+
+Two bots run in separate processes (one per bot) but share one
+directory per platform on the VM, so the shared state lives in files
+there — the same file-bridge idea as the inbox/outbox pair:
+
+  group-context-<chat-id>.jsonl  — one JSON object per line, every
+      group/server reply this bot sends in that chat (bot name, text,
+      timestamp). The OTHER bot reads the last few lines before
+      answering in the same chat, so it answers about the other bot
+      from what the other bot actually said, not from its prompt.
+      DMs are never written here: DM content stays private.
+  botchat-state.json  — per-chat talk control plus per-bot flags:
+      {"chats": {chat_id: {"on": bool, "turns": int,
+                           "one_off": {"for", "asked_by", "at"} | None,
+                           "last_control": {"action", "by", "at"} | None,
+                           "voicereply": "both" | "voice" | "text" | None}},
+       "bot": {"greetings": bool, "last_ben_ts": float}}
+      "on" is bot-chat (may the bots reply to each other in this
+      chat); "turns" counts bot-to-bot turns since Ben's last message
+      in the chat (loop guard, max 3); "one_off" is a single-exchange
+      permission for the other bot, set when Ben asks one bot to ask
+      the other something; "voicereply" is the voice-reply mode for
+      that chat — None (unset) is the smart default: voice notes get
+      voice + text, typed messages get voice only when Ben asks to
+      hear it (the smart voice trigger); an explicit "both"/"voice"/
+      "text" overrides that for every reply in the chat; "greetings"
+      is the per-bot presence/welcome-back flag (default off);
+      "last_ben_ts" is when Ben last messaged this bot (any chat).
+
+State updates are read-modify-write under an exclusive flock on
+botchat-state.lock, so the two processes cannot lose each other's
+turn counts or control claims. Plain reads take no lock (the state
+file is replaced atomically, so a reader always sees a complete
+version). Context appends are O_APPEND JSON lines (atomic per
+write); pruning rewrites via temp file + os.replace.
+
+No bot names are hardcoded here: callers pass their own bot name,
+the other bot's names and the other bot's display name. The same file
+is used by every bot on a platform.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+# Loop guard: at most this many bot-to-bot turns since Ben's last
+# message in a chat, then silence until Ben speaks again.
+BOTCHAT_MAX_TURNS = 3
+# How many of the other bot's recent group messages go into the
+# answering context.
+CONTEXT_KEEP = 10
+# Context file pruning: rewrite keeping the last N lines once the
+# file grows past M lines (best effort; losing a few context lines
+# is harmless).
+CONTEXT_MAX_LINES = 200
+CONTEXT_PRUNE_KEEP = 100
+# Welcome-back gap: Ben's first message after this long with no
+# messages from him to this bot gets the welcome-back line.
+WELCOME_BACK_GAP_SECONDS = 6 * 3600
+# Dedup window for a bot-chat control action claimed by the other bot
+# (two bots processing the same "talk to each other" message).
+CONTROL_DEDUP_SECONDS = 10.0
+
+VOICEREPLY_MODES = ("both", "voice", "text")
+VOICEREPLY_DEFAULT = "both"
+
+# --- file paths ---------------------------------------------------------
+
+def context_path(base_dir: Path, chat_id) -> Path:
+    return Path(base_dir) / f"group-context-{chat_id}.jsonl"
+
+
+def state_path(base_dir: Path) -> Path:
+    return Path(base_dir) / "botchat-state.json"
+
+
+def _lock_path(base_dir: Path) -> Path:
+    return Path(base_dir) / "botchat-state.lock"
+
+
+# --- shared group context (visibility) ----------------------------------
+
+def record_group_message(base_dir: Path, chat_id, bot_name: str,
+                         text: str) -> None:
+    """Append one of this bot's group replies to the shared context
+    file for the chat. Never raises (a failed write must never break
+    a reply). DMs are never recorded — the caller checks that."""
+    if not text:
+        return
+    path = context_path(base_dir, chat_id)
+    entry = {"bot": bot_name, "text": text,
+             "ts": time.time()}
+    try:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _prune_context(path)
+    except Exception:  # noqa: BLE001 - context is best effort
+        pass
+
+
+def _prune_context(path: Path) -> None:
+    """Keep the context file bounded: rewrite keeping the last
+    CONTEXT_PRUNE_KEEP lines once it passes CONTEXT_MAX_LINES.
+    Best effort; a race that loses a few lines is harmless."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) <= CONTEXT_MAX_LINES:
+            return
+        keep = lines[-CONTEXT_PRUNE_KEEP:]
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - pruning is best effort
+        pass
+
+
+def read_peer_messages(base_dir: Path, chat_id, my_bot: str,
+                       limit: int = CONTEXT_KEEP) -> list[dict]:
+    """The other bot's recent messages in this chat (oldest first),
+    at most `limit`. Unparsable lines are skipped. Never raises."""
+    path = context_path(base_dir, chat_id)
+    entries: list[dict] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return entries
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(entry, dict) or entry.get("bot") == my_bot:
+            continue
+        if not entry.get("text"):
+            continue
+        entries.append({"bot": entry["bot"], "text": entry["text"],
+                        "ts": entry.get("ts", 0)})
+    return entries[-limit:] if limit else entries
+
+
+def peer_context_text(base_dir: Path, chat_id, my_bot: str,
+                      peer_display_name: str,
+                      limit: int = CONTEXT_KEEP) -> str | None:
+    """The other bot's recent group messages as one context block for
+    the answering LLM, or None when the other bot has said nothing in
+    this chat yet. The block is prepended to the user's message (not
+    to the system prompt), so it only applies to that one answer."""
+    entries = read_peer_messages(base_dir, chat_id, my_bot, limit)
+    if not entries:
+        return None
+    lines = [f"Recent messages from {peer_display_name} in this group chat:"]
+    for entry in entries:
+        lines.append(f"- {entry['text']}")
+    lines.append(f"Use these when Ben asks about {peer_display_name}; "
+                 "they are what he actually said.")
+    return "\n".join(lines)
+
+
+# --- state file ----------------------------------------------------------
+
+def _default_chat_state() -> dict:
+    return {"on": False, "turns": 0, "one_off": None,
+            "last_control": None, "voicereply": None,
+            "pending_media": None}
+
+
+def _default_state() -> dict:
+    return {"chats": {}, "bot": {"greetings": False, "last_ben_ts": 0.0}}
+
+
+def _load_state(base_dir: Path) -> dict:
+    path = state_path(base_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _default_state()
+    except (OSError, json.JSONDecodeError):
+        return _default_state()
+    data.setdefault("chats", {})
+    data.setdefault("bot", {"greetings": False, "last_ben_ts": 0.0})
+    if not isinstance(data["chats"], dict):
+        data["chats"] = {}
+    if not isinstance(data["bot"], dict):
+        data["bot"] = {"greetings": False, "last_ben_ts": 0.0}
+    return data
+
+
+def _save_state(base_dir: Path, state: dict) -> None:
+    path = state_path(base_dir)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _state_lock(base_dir: Path):
+    """Exclusive flock on the state lock file for one read-modify-
+    write. Yields the loaded state dict; the caller saves it."""
+    lock = _lock_path(base_dir)
+    with lock.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield _load_state(base_dir)
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _update_state(base_dir: Path, fn):
+    """Run fn(state) under the state lock and save. Returns fn's
+    return value."""
+    with _state_lock(base_dir) as state:
+        result = fn(state)
+        _save_state(base_dir, state)
+        return result
+
+
+def _chat_state(state: dict, chat_id) -> dict:
+    key = str(chat_id)
+    chat = state["chats"].get(key)
+    if not isinstance(chat, dict):
+        chat = _default_chat_state()
+        state["chats"][key] = chat
+    for field, default in _default_chat_state().items():
+        chat.setdefault(field, default)
+    return chat
+
+
+def get_chat_state(base_dir: Path, chat_id) -> dict:
+    """A copy of one chat's state (defaults when never seen)."""
+    state = _load_state(base_dir)
+    return dict(_chat_state(state, chat_id))
+
+
+def note_ben_message(base_dir: Path, chat_id) -> None:
+    """Ben spoke in this chat: the bot-to-bot turn count resets. A
+    pending one-off permission is cleared only when it is stale
+    (older than a minute) — a fresh one may have just been set by the
+    other bot for this very message (Ben asked it to ask this bot
+    something), and both bots process Ben's message at the same time,
+    so clearing unconditionally would race with setting it."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["turns"] = 0
+        one_off = chat.get("one_off") or {}
+        if one_off and time.time() - float(one_off.get("at", 0) or 0) > 60:
+            chat["one_off"] = None
+        return None
+    _update_state(base_dir, _fn)
+
+
+def botchat_on(base_dir: Path, chat_id) -> bool:
+    return bool(get_chat_state(base_dir, chat_id).get("on", False))
+
+
+def turns_since_ben(base_dir: Path, chat_id) -> int:
+    try:
+        return int(get_chat_state(base_dir, chat_id).get("turns", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def claim_control(base_dir: Path, chat_id, action: str,
+                  by_bot: str, window: float = CONTROL_DEDUP_SECONDS
+                  ) -> bool:
+    """Atomically set bot-chat on/off for this chat and record who
+    claimed the control. Returns False when the OTHER bot already
+    claimed this same action within `window` seconds — the caller
+    then stays silent (the state is already set, so only the
+    confirmation reply is deduped). True means this bot claimed it
+    and should confirm the change to Ben."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        last = chat.get("last_control") or {}
+        if (last.get("action") == action and last.get("by") not in (None, by_bot)
+                and time.time() - float(last.get("at", 0) or 0) < window):
+            return False
+        chat["on"] = (action == "on")
+        chat["last_control"] = {"action": action, "by": by_bot,
+                                "at": time.time()}
+        return True
+    return bool(_update_state(base_dir, _fn))
+
+
+def set_one_off(base_dir: Path, chat_id, for_bot: str,
+                asked_by: str) -> None:
+    """A one-off permission: `for_bot` may answer one message from
+    `asked_by` in this chat (Ben asked one bot to ask the other).
+    Consumed by the first answer; cleared when Ben speaks again."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["one_off"] = {"for": for_bot, "asked_by": asked_by,
+                           "at": time.time()}
+        return None
+    _update_state(base_dir, _fn)
+
+
+def claim_bot_turn(base_dir: Path, chat_id, my_bot: str) -> bool:
+    """Claim one bot-to-bot turn in this chat. Allowed when bot-chat
+    is on for the chat, or a one-off permission covers this bot — and
+    the loop guard (fewer than BOTCHAT_MAX_TURNS turns since Ben's
+    last message) still has room. A claimed turn increments the
+    counter; a one-off permission is consumed by the claim. Returns
+    False when this bot must stay silent."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        if int(chat.get("turns", 0)) >= BOTCHAT_MAX_TURNS:
+            return False
+        one_off = chat.get("one_off") or {}
+        # A one-off permission older than ten minutes is stale (Ben
+        # moved on long ago) — it no longer counts.
+        if one_off and time.time() - float(one_off.get("at", 0) or 0) > 600:
+            chat["one_off"] = None
+            one_off = {}
+        via_one_off = one_off.get("for") in (my_bot, "both")
+        if not chat.get("on") and not via_one_off:
+            return False
+        chat["turns"] = int(chat.get("turns", 0)) + 1
+        if via_one_off:
+            chat["one_off"] = None
+        return True
+    return bool(_update_state(base_dir, _fn))
+
+
+# --- voice-reply mode (per chat) -----------------------------------------
+# None (unset) is the smart default: voice notes get voice + text,
+# typed messages get voice only when the smart voice trigger fires.
+# An explicit mode overrides the default for every reply in the
+# chat: "both" = voice + text, "voice" = voice only, "text" = text
+# only (the smart trigger is suppressed).
+
+def voicereply_setting(base_dir: Path, chat_id) -> str | None:
+    """This chat's explicitly set voice-reply mode, or None when Ben
+    never set one (smart default)."""
+    mode = get_chat_state(base_dir, chat_id).get("voicereply")
+    return mode if mode in VOICEREPLY_MODES else None
+
+
+def voicereply_mode(base_dir: Path, chat_id) -> str:
+    mode = voicereply_setting(base_dir, chat_id)
+    return mode if mode is not None else VOICEREPLY_DEFAULT
+
+
+def set_voicereply(base_dir: Path, chat_id, mode: str | None) -> None:
+    """Set this chat's voice-reply mode; None clears it back to the
+    smart default (/voicereply default)."""
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["voicereply"] = mode if mode in VOICEREPLY_MODES else None
+        return None
+    _update_state(base_dir, _fn)
+
+
+# --- pending media (per chat) ------------------------------------------
+# When the bot asks Ben for a prompt (a bare /image, /video, or media
+# request with no prompt subject), the open request is remembered
+# here: {"kind": "image"|"video"|"both", "by": bot_name, "at": ts}.
+# Ben's next message is the prompt ("whatever you want" / "random"
+# means the bot invents one). Only the bot that asked takes it — the
+# other bot leaves it alone. Expires after an hour.
+PENDING_MEDIA_TTL_SECONDS = 3600
+
+
+def set_pending_media(base_dir: Path, chat_id, kind: str, by: str) -> None:
+    """Remember an open media request for this chat (the bot asked
+    Ben for a prompt). `kind` is "image", "video" or "both"."""
+    if kind not in ("image", "video", "both"):
+        return
+
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["pending_media"] = {"kind": kind, "by": by,
+                                 "at": time.time()}
+        return None
+    _update_state(base_dir, _fn)
+
+
+def pending_media(base_dir: Path, chat_id) -> dict | None:
+    """The open media request for this chat, or None (none, or
+    expired). A peek — it does not clear the entry."""
+    entry = get_chat_state(base_dir, chat_id).get("pending_media")
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("kind") not in ("image", "video", "both"):
+        return None
+    at = entry.get("at") or 0
+    if time.time() - float(at) > PENDING_MEDIA_TTL_SECONDS:
+        return None
+    return entry
+
+
+def clear_pending_media(base_dir: Path, chat_id) -> None:
+    """Drop this chat's open media request (answered or cancelled)."""
+
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["pending_media"] = None
+        return None
+    _update_state(base_dir, _fn)
+
+
+# --- greetings / welcome-back (per bot) -----------------------------------
+
+def greetings_on(base_dir: Path) -> bool:
+    state = _load_state(base_dir)
+    return bool(state.get("bot", {}).get("greetings", False))
+
+
+def set_greetings(base_dir: Path, on: bool) -> None:
+    def _fn(state):
+        state.setdefault("bot", {"greetings": False, "last_ben_ts": 0.0})
+        state["bot"]["greetings"] = bool(on)
+        return None
+    _update_state(base_dir, _fn)
+
+
+def note_ben_activity(base_dir: Path) -> None:
+    """Ben messaged this bot (any chat): remember when, for the
+    welcome-back gap. Called from the relay path, which every
+    accepted Ben message passes through."""
+    def _fn(state):
+        state.setdefault("bot", {"greetings": False, "last_ben_ts": 0.0})
+        state["bot"]["last_ben_ts"] = time.time()
+        return None
+    _update_state(base_dir, _fn)
+
+
+def seconds_since_ben(base_dir: Path) -> float | None:
+    state = _load_state(base_dir)
+    last = float(state.get("bot", {}).get("last_ben_ts", 0.0) or 0.0)
+    if last <= 0:
+        return None
+    return max(0.0, time.time() - last)
+
+
+def should_welcome_back(base_dir: Path,
+                        gap_seconds: float = WELCOME_BACK_GAP_SECONDS
+                        ) -> bool:
+    """True when greetings are on for this bot and Ben's last message
+    to it was at least `gap_seconds` ago (or never — a first message
+    after a long silence also counts, but a bot that has never heard
+    from Ben has no gap to measure, so that is False)."""
+    if not greetings_on(base_dir):
+        return False
+    gap = seconds_since_ben(base_dir)
+    return gap is not None and gap >= gap_seconds
+
+
+# --- command parsing -------------------------------------------------------
+# /botchat on|off|status, /voicereply voice|text|both|default|status,
+# /greetings on|off|status. A @username suffix on the command must
+# already be stripped by the caller.
+
+def _parse_command(text: str, command: str, verbs: tuple[str, ...]
+                   ) -> tuple[str, str]:
+    stripped = (text or "").strip()
+    if not stripped.lower().startswith("/" + command):
+        return ("not-a-command", stripped)
+    rest = stripped[len(command) + 1:].strip()
+    if not rest:
+        return ("show", "")
+    parts = rest.split(None, 1)
+    verb = parts[0].lower()
+    if verb in verbs:
+        return (verb, parts[1].strip() if len(parts) > 1 else "")
+    return ("unknown", verb)
+
+
+def parse_botchat_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /botchat; ("on"/"off"/"status", "");
+    ("unknown", verb) — anything else."""
+    return _parse_command(text, "botchat", ("on", "off", "status"))
+
+
+def parse_voicereply_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /voicereply; ("voice"/"text"/"both"/
+    "default"/"status", ""); ("unknown", verb) — anything else.
+    "default" clears the explicit mode back to the smart default."""
+    return _parse_command(text, "voicereply",
+                          ("voice", "text", "both", "default", "status"))
+
+
+def parse_greetings_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /greetings; ("on"/"off"/"status", "");
+    ("unknown", verb) — anything else."""
+    return _parse_command(text, "greetings", ("on", "off", "status"))
+
+
+# --- plain-word triggers ----------------------------------------------------
+# Whole-phrase matches (like addressing.contains_bot_name). Off phrases
+# are checked FIRST: "don't talk to each other" contains the on phrase
+# "talk to each other", so the order matters.
+
+_BOTCHAT_ON_PHRASES = (
+    "talk to each other",
+    "you two can talk",
+    "chat amongst yourselves",
+    "discuss it together",
+)
+_BOTCHAT_OFF_PHRASES = (
+    "don't talk to each other",
+    "stop talking to each other",
+    "only talk to me",
+    "don't chat amongst yourselves",
+)
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    if not text:
+        return False
+    return bool(re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)",
+                          text, re.IGNORECASE))
+
+
+def detect_botchat_off(text: str) -> bool:
+    """True if `text` tells the bots to stop talking to each other."""
+    return any(_contains_phrase(text, p) for p in _BOTCHAT_OFF_PHRASES)
+
+
+def detect_botchat_on(text: str) -> bool:
+    """True if `text` tells the bots they may talk to each other.
+    Check detect_botchat_off first — off phrases contain on phrases."""
+    return any(_contains_phrase(text, p) for p in _BOTCHAT_ON_PHRASES)
+
+
+# --- "ask the other bot" (one-off) -------------------------------------------
+# Ben: "<this bot>, ask <other bot> what he thinks" — an instruction to
+# ASK the other bot, not a question this bot should answer from
+# context. "What does <other bot> think?" (no "ask") is different:
+# this bot answers it from the shared group context instead. The
+# patterns are built from the other bot's names at call time, so no
+# bot names are hardcoded here (the same file ships in both bots'
+# repos, and the Discord repos must not name the other bot).
+
+_THINKS_RE = re.compile(
+    r"^(what (?:he|she|you|they) thinks?)\s*", re.IGNORECASE)
+
+
+def _ask_patterns(other_names):
+    """The "ask the other bot" patterns for one bot's names."""
+    names = sorted((n for n in (other_names or []) if n),
+                   key=len, reverse=True)
+    if not names:
+        return ()
+    alt = "|".join(re.escape(n) for n in names)
+    return (
+        re.compile(r"\bask\s+(?P<other>" + alt + r")\b", re.IGNORECASE),
+        re.compile(r"\bget\s+(?P<other>" + alt + r")['\u2019]s\s+"
+                   r"(take|opinion|thoughts)\b", re.IGNORECASE),
+        re.compile(r"\bcheck with\s+(?P<other>" + alt + r")\b",
+                   re.IGNORECASE),
+    )
+
+
+def detect_ask_other(text: str, other_names) -> dict | None:
+    """{"other": bot name, "question": the question to pass on} when
+    Ben's message asks this bot to ask the other bot something, else
+    None. `other_names` are the other bot's addressing names. The
+    matched name is normalised to the single-word bot name (a
+    two-word name becomes one word)."""
+    if not text:
+        return None
+    for pattern in _ask_patterns(other_names):
+        match = pattern.search(text)
+        if match is None:
+            continue
+        other = match.group("other").lower().replace(" ", "")
+        remainder = text[match.end():].strip(" ,")
+        return {"other": other, "question": _ask_question(remainder)}
+    return None
+
+
+def _ask_question(remainder: str) -> str:
+    """Turn the text after "ask <other>" into a question for the other
+    bot: "what he thinks about X" -> "what do you think about X?";
+    "to review my code" -> "could you review my code?"; empty ->
+    "what do you think?"."""
+    q = (remainder or "").strip().strip(",")
+    m = re.match(r"what (?:he|she|you|they) thinks?"
+                 r"(?:\s+about\s+(.+))?$", q,
+                 re.IGNORECASE | re.DOTALL)
+    if m:
+        topic = (m.group(1) or "").strip().rstrip("?.!")
+        q = ("what do you think about " + topic) if topic \
+            else "what do you think"
+    else:
+        q = _THINKS_RE.sub("", q).strip()
+        if q.lower().startswith("to "):
+            q = "could you " + q[3:].strip()
+    if not q:
+        q = "what do you think"
+    elif not q.endswith(("?", ".", "!")):
+        q += "?"
+    return q
+
+
+def format_ask_message(other_display: str, question: str) -> str:
+    """The message this bot posts to the group for the other bot."""
+    return f"{other_display}, Ben asked me to ask you: {question}"
+
+
+# --- status texts (neutral; bots add their own voice when confirming) -----
+
+def botchat_status_text(on: bool, turns: int) -> str:
+    if on:
+        return ("Bot chat is ON for this chat — we can talk to each other "
+                f"here (up to {BOTCHAT_MAX_TURNS} turns between your "
+                "messages).")
+    return ("Bot chat is OFF for this chat — we only talk to you, not to "
+            "each other.")
+
+
+def voicereply_status_text(mode: str | None) -> str:
+    """The /voicereply status line. `mode` is the explicit setting
+    (None = smart default)."""
+    if mode == "voice":
+        return "Voice replies here are voice only (no text)."
+    if mode == "text":
+        return "Voice replies here are text only (no voice note)."
+    if mode == "both":
+        return "Voice replies here are voice and text."
+    return ("Voice replies here are on the smart default — voice notes "
+            "get voice and text; typed messages get voice only when "
+            "you ask to hear it.")
+
+
+def greetings_status_text(on: bool) -> str:
+    if on:
+        return ("Greetings are ON — I'll greet you when you come online "
+                "or start a game, and say welcome back after a long gap.")
+    return ("Greetings are OFF — no presence greetings and no "
+            "welcome-back lines.")

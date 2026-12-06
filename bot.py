@@ -18,12 +18,44 @@ replies — the bot itself only relays.
 
 Scope (phase 1): 1:1 DMs with Ben, and Ben's messages in any server
 channel the bot has been added to — but only when addressed to IT
-specifically: by name ("Jarvis"), by @mention, or as a reply to one of
-its own messages (see addressing.py). A message naming another bot, or
-neither bot, gets silence — even from Ben. Commands (/image, /search,
-/video, /voice, !join, !leave) need the same addressing in a server
-channel. Group DMs are NOT supported — Discord does not let bots join
-group DMs at all (platform limit, see README).
+specifically: by name ("Jarvis" / "OtherBot"), by
+@mention, or as a reply to one of its own messages (see addressing.py).
+A message naming the other bot gets silence — even from Ben. A message
+naming NEITHER bot is judged by the strong model (smart addressing, see
+orchestrator.judge_addressed): the bot answers when the message is
+clearly directed at the bots, and stays silent when it clearly is not
+or when unsure. Commands (/image, /search, /video, /voice, /model,
+/botchat, /voicereply, /greetings, /help, /start, !join, !leave) need the
+same addressing in a server channel, except a bare /help, which both
+bots answer. Group DMs are NOT supported — Discord does not let bots
+join group DMs at all (platform limit, see README).
+
+Bot-to-bot (see botchat.py): in a server channel each bot's replies are
+written to a shared group-context file, so the other bot can see them
+(DMs are never shared). Before answering in a server, a bot reads the
+other bot's recent messages there and includes them in its LLM context.
+Speaking to each other is OFF by default (/botchat on|off|status, or
+plain words — "talk to each other", "don't talk to each other" — and a
+one-off "ask the other bot what he thinks"); at most 3 bot-to-bot turns
+since Ben's last message, then silence until Ben speaks again.
+
+Voice replies (see media.py): a voice note gets a voice reply + text by
+default; /voicereply voice|text|both|default|status sets the mode per
+channel. A typed message asking the bot to say something ("say hello")
+gets voice + text too (smart voice trigger, judged by the strong
+model); a normal typed message stays text-only. A bare voice note from
+Ben in a server is answered by BOTH bots (it cannot carry a name);
+replying to one bot's message with a voice note addresses only that
+bot. Voice RECEIVE (hearing people in a voice channel) is not
+supported — !join is for speaking replies aloud only.
+
+Presence greetings (see presence.py): OFF by default; /greetings
+on|off|status controls them. When on, the bot DMs Ben when he comes
+online or starts a REAL game (never for a custom status or a
+listening/watching/streaming/competing activity, and never two
+greetings for one arrival). Telegram has no presence API, so there the
+equivalent is a one-line welcome-back prepended to the reply on Ben's
+first message after a 6+ hour gap, also gated by /greetings.
 
 "tell Muse": when Ben says "tell Muse ...", "ask Muse ...", "pass this
 on to Muse ..." (or the same with "main" / "the main one"), the bot does
@@ -103,19 +135,26 @@ from pathlib import Path
 import aiohttp
 import discord
 
+import botchat
 import media
 import presence as presence_mod
 import search
 import voice as voice_mod
 from addressing import (contains_bot_name, contains_both_phrase,
                         detect_tell_muse, strip_leading_name)
+from botchat import (detect_ask_other, detect_botchat_off,
+                     detect_botchat_on, parse_botchat_command,
+                     parse_greetings_command, parse_voicereply_command)
 from gemini import SYSTEM_PROMPTS, gemini_api_key, gemini_model
 from opencode import (
     describe_image, opencode_api_key, opencode_model, opencode_session_id,
     try_direct_reply,
 )
-from orchestrator import (INTERIM_SUFFIX, format_fanout_confirmation,
-                          format_fanout_tree, orchestrate,
+from orchestrator import (INTERIM_SUFFIX, detect_media_intent,
+                          format_fanout_confirmation, format_fanout_tree,
+                          invent_media_prompt, is_cancel_prompt,
+                          is_capability_question, is_open_prompt,
+                          judge_addressed, orchestrate,
                           parse_confirmation, pending_fanout_entry,
                           resume_fan_out, run_fan_out)
 from routing import (FABLE_REPLY, fable_note_for, model_mode_text,
@@ -128,10 +167,20 @@ LOG_PATH = BASE_DIR / "bot.log"
 
 BOT_NAMES = ("jarvis",)
 
-# Names Ben uses to address this bot in a server channel (see
+# Names Ben uses to address each bot in a server channel (see
 # addressing.py).
 ADDRESS_NAMES = {
     "jarvis": ("jarvis",),
+}
+
+# The other bot's Discord user id, keyed by THIS bot's name (the value
+# is the other bot's id). Config ("other_bot_id" in the per-bot block)
+# wins when set; this is the fallback. The other bot's display name
+# and address names come from config too ("other_name" /
+# "other_address_names") — no other-bot name is a code literal here,
+# so the per-bot repo copies stay clean of the other bot.
+OTHER_BOT_IDS = {
+    "jarvis": 1578782262445609020,  # OtherBot
 }
 
 # Phase 2 media limits (see media.py).
@@ -139,13 +188,20 @@ MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # ~5 MB per attachment
 AUDIO_EXTS = {"ogg", "mp3", "wav", "m4a", "opus"}
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
 # "pic" triggers also match "picture" ("generate a pic" is a substring of
-# "generate a picture"), same as the Telegram bots.
+# "generate a picture"), same as the Telegram bots. These are the common
+# phrasings; orchestrator.detect_media_intent is the real detector
+# (meaning, not exact phrases).
 IMAGE_GEN_TRIGGERS = (
-    "generate an image", "make an image of", "draw me", "create an image of",
-    "generate a pic", "make a pic", "create a pic", "draw a pic",
+    "generate an image", "generate a picture", "generate a pic",
+    "generate a random image", "make an image of", "make an image",
+    "make a pic", "create an image of", "create a picture",
+    "create a pic", "draw me", "draw a pic", "image generation",
+    "an image please", "a picture please",
 )
 VIDEO_GEN_TRIGGERS = (
-    "generate a video", "make a video of", "create a video of", "make me a video",
+    "generate a video", "generate a random video", "make a video of",
+    "make a video", "make me a video", "create a video of",
+    "create a video", "video generation", "a video please",
 )
 FFMPEG_PATH = "/usr/bin/ffmpeg"
 
@@ -169,6 +225,81 @@ def init_paths(bot_name: str) -> dict[str, Path]:
     return PATHS
 
 
+def bridge_dir() -> Path:
+    """Directory holding the botchat shared files (state + group
+    context). Follows PATHS when the tests point them elsewhere."""
+    return PATHS["inbox"].parent if PATHS.get("inbox") else BASE_DIR
+
+
+def strip_command_username(text: str, username: str) -> str:
+    """Strip a @username suffix from a command ("/botchat@Jarvis on"
+    -> "/botchat on") so the command parsers (botchat.py) see the bare
+    command. Discord @mentions normally arrive as <@id>, so this only
+    matters for a literally typed @name."""
+    if not username:
+        return text
+    return re.sub(rf"@{re.escape(username)}\b", "", text,
+                  flags=re.IGNORECASE).strip()
+
+
+# Bot-chat control confirmations, per bot (see botchat.py). No bot
+# names needed: "we" is both bots.
+BOTCHAT_CONFIRM = {
+    "jarvis": {
+        "on": "Very good, sir — we may talk to each other here now.",
+        "off": "Very good, sir — we shall only address you here.",
+    },
+}
+
+# /voicereply confirmations (per channel), per bot.
+VOICEREPLY_CONFIRM = {
+    "jarvis": {
+        "voice": "Very good, sir — voice-note replies here will be voice only.",
+        "text": "Very good, sir — voice-note replies here will be text only.",
+        "both": "Very good, sir — voice-note replies here will be voice and text.",
+    },
+}
+
+# /greetings confirmations (per bot), per bot.
+GREETINGS_CONFIRM = {
+    "jarvis": {
+        "on": "Very good, sir — greetings are on.",
+        "off": "Very good, sir — greetings are off.",
+    },
+}
+
+# Welcome-back lines (one line, prepended to the reply when Ben's
+# first message after a 6+ hour gap arrives and greetings are on —
+# see botchat.should_welcome_back). Discord has presence greetings
+# too; this is the same flag, the text/voice equivalent.
+WELCOME_BACK_LINES = {
+    "jarvis": "Welcome back, sir.",
+}
+
+# /help text (per bot — each notes its own name). The same ten
+# commands as the Telegram bots; Discord has no setMyCommands
+# equivalent for prefix commands, so /help itself is the menu.
+_HELP_BODY = (
+    "/voice <message> — answer with a voice note and text\n"
+    "/model <haiku|argon|fable|auto> <message> — answer with one model, just this once\n"
+    "/botchat on|off|status — let us talk to each other in this server, or not\n"
+    "/voicereply voice|text|both|default|status — how voice replies come back\n"
+    "/greetings on|off|status — welcome-back lines and presence greetings\n"
+    "/image <prompt> — generate an image\n"
+    "/video <prompt> — generate a short video\n"
+    "/search <question> — search the web\n"
+    "/start — say hello\n"
+    "/help — this list"
+)
+_HELP_FOOTER = (
+    "\n\nIn a server, address me by name, @mention, or reply to one of "
+    "my messages. \"Both of you\" gets us both."
+)
+HELP_TEXTS = {
+    "jarvis": "I'm Jarvis, sir — here is what I can do:\n" + _HELP_BODY + _HELP_FOOTER.replace("gets us both.", "gets us both, sir."),
+}
+
+
 # ---------------------------------------------------------------- config
 
 def load_config() -> dict:
@@ -182,6 +313,9 @@ def load_config() -> dict:
                 "token_env": "DISCORD_TOKEN_JARVIS",
                 "ack_dm": "Very good, sir — passing that on.",
                 "status_activity": {"type": "listening", "name": "sir"},
+                "other_bot_id": OTHER_BOT_IDS["jarvis"],
+                "other_name": "OtherBot",
+                "other_address_names": ["otherbot"],
                 "fable_note": "A note, sir: Fable needs Console credits, so Argon answered instead.",
                 "fanout_confirm_template": ("{reason} I could split this into {n} parts — {titles} — "
                                             "and run them in parallel, then combine the answers. It "
@@ -191,9 +325,24 @@ def load_config() -> dict:
     }
     if CONFIG_PATH.exists():
         try:
-            cfg.update(json.loads(CONFIG_PATH.read_text()))
+            file_cfg = json.loads(CONFIG_PATH.read_text())
         except Exception as exc:  # noqa: BLE001 - config must never kill the bot
             logging.getLogger("config").warning("Could not read %s: %s", CONFIG_PATH, exc)
+        else:
+            # Per-bot blocks merge into the defaults (a config file
+            # that only sets a name or token must not wipe the other
+            # defaults — other_bot_id / other_name / the per-bot
+            # fable note and fan-out template included).
+            for key, val in file_cfg.items():
+                if key == "bots" and isinstance(val, dict):
+                    for bname, bblock in val.items():
+                        if (bname in cfg["bots"]
+                                and isinstance(bblock, dict)):
+                            cfg["bots"][bname].update(bblock)
+                        else:
+                            cfg["bots"][bname] = bblock
+                else:
+                    cfg[key] = val
     if os.environ.get("BEN_DISCORD_ID"):
         cfg["ben_discord_id"] = os.environ["BEN_DISCORD_ID"]
     if os.environ.get("POLL_SECONDS"):
@@ -212,6 +361,7 @@ def status_activity(bot_cfg: dict):
     """Per-bot status line shown when the bot comes online, from
     config.json ("status_activity": {"type", "name"}).
 
+    {"type": "playing", "name": "in VR worlds"} -> Playing in VR worlds.
     {"type": "listening", "name": "sir"} -> Listening to sir.
     Also supports watching / streaming / competing / custom. Unknown type
     or missing/empty name -> None (no status set).
@@ -391,6 +541,20 @@ class BridgeBot(discord.Client):
         self.log.info("Egress proxy: %s%s", proxy_label,
                       " (auth set)" if proxy_auth else "")
         self.ben_id = str(cfg.get("ben_discord_id") or "")
+        # The other bot (for bot-to-bot visibility and talk control):
+        # its Discord user id, display name and the names Ben uses
+        # for it — all from this bot's config block, never literals,
+        # so the per-bot repo copies stay clean of the other bot.
+        self.other_bot_id = int(self.bot_cfg.get("other_bot_id")
+                                or OTHER_BOT_IDS[bot_name])
+        self.other_display = (self.bot_cfg.get("other_name")
+                              or "the other bot")
+        self.other_address_names = tuple(
+            self.bot_cfg.get("other_address_names") or ())
+        self.botchat_confirm = BOTCHAT_CONFIRM.get(bot_name, {})
+        self.voicereply_confirm = VOICEREPLY_CONFIRM.get(bot_name, {})
+        self.greetings_confirm = GREETINGS_CONFIRM.get(bot_name, {})
+        self.welcome_back_line = WELCOME_BACK_LINES.get(bot_name, "")
         # Direct-LLM mode (phase 2): OpenCode Go first, Gemini fallback;
         # no keys at all = relay-only mode.
         self.gemini_key = gemini_api_key()
@@ -438,19 +602,140 @@ class BridgeBot(discord.Client):
 
     def append_reply_block(self, where: str, text: str) -> str:
         """Append the bot's own direct-LLM reply to the inbox, so Muse can
-        see the full conversation and step in."""
+        see the full conversation and step in. Server replies are also
+        recorded in the shared group context, so the other bot can see
+        them (DM replies are never recorded — DMs stay private). The
+        channel id is parsed out of `where` ("#name in Guild (channel
+        123)"), which this file formats itself."""
         msg_id = new_msg_id()
         author = f"{self.bot_cfg['name']} (direct reply)"
         author_id = self.user.id if self.user else "bot"
         append_inbox(format_inbox_block(msg_id, author, author_id, where, text))
+        if where != "dm":
+            match = re.search(r"\(channel (\d+)\)", where)
+            if match:
+                botchat.record_group_message(bridge_dir(), match.group(1),
+                                             self.bot_name, text)
         return msg_id
+
+    def relay_ben(self, author_name: str, author_id, where: str,
+                  text: str) -> str:
+        """Append one accepted message from Ben to the inbox. Every
+        accepted message counts as activity for the welcome-back gap
+        (any chat); other authors never reach here."""
+        msg_id = new_msg_id()
+        append_inbox(format_inbox_block(msg_id, author_name, author_id, where, text))
+        self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+        botchat.note_ben_activity(bridge_dir())
+        return msg_id
+
+    def peer_context(self, chat_id) -> str | None:
+        """The other bot's recent messages in this server channel, as
+        one context block for the answering LLM (None when it has said
+        nothing there yet)."""
+        return botchat.peer_context_text(bridge_dir(), chat_id,
+                                         self.bot_name, self.other_display)
+
+    def voice_mode(self, chat_id) -> str:
+        """This channel's voice-note reply mode: "both" (default),
+        "voice" or "text" (see /voicereply)."""
+        return botchat.voicereply_mode(bridge_dir(), chat_id)
+
+    def voicereply_setting(self, chat_id) -> str | None:
+        """This channel's explicitly set voice-reply mode, or None when
+        Ben never set one (the smart default: voice notes get
+        voice + text, typed messages get voice only when the smart
+        voice trigger fires)."""
+        return botchat.voicereply_setting(bridge_dir(), chat_id)
+
+    def welcome_prefix(self) -> str | None:
+        """The welcome-back line for Ben's first message after a 6+
+        hour gap (greetings must be on for this bot), else None.
+        Checked BEFORE the message is relayed (relaying updates the
+        gap), so the caller computes it first."""
+        if botchat.should_welcome_back(bridge_dir()):
+            return self.welcome_back_line or None
+        return None
+
+    @staticmethod
+    def botchat_group_only_reply() -> str:
+        """What to say when Ben tries bot-chat control in a DM: it
+        only applies in server channels, where both bots can see each
+        other's messages."""
+        return ("Bot chat only works in server channels — that's where we "
+                "can see each other's messages. Say it in the server, "
+                "addressed to one of us.")
+
+    async def _reply_to_user_id(self, message: discord.Message):
+        """The user id of the message this one replies to, or None.
+        Uses the resolved reference when cached, else fetches it."""
+        ref = getattr(message, "reference", None)
+        if ref is None:
+            return None
+        resolved = getattr(ref, "resolved", None)
+        if resolved is None and getattr(ref, "message_id", None):
+            try:
+                resolved = await message.channel.fetch_message(ref.message_id)
+            except Exception as exc:  # noqa: BLE001 - unresolvable reference
+                self.log.debug("Could not resolve reply reference: %s", exc)
+                return None
+        if resolved is None:
+            return None
+        author = getattr(resolved, "author", None)
+        return getattr(author, "id", None) if author is not None else None
+
+    async def _is_reply_to_other(self, message: discord.Message) -> bool:
+        """True if `message` replies to one of the OTHER bot's messages."""
+        reply_id = await self._reply_to_user_id(message)
+        return (reply_id is not None and self.other_bot_id is not None
+                and str(reply_id) == str(self.other_bot_id))
+
+    async def _addressed_to_other(self, message: discord.Message,
+                                  raw_text: str) -> bool:
+        """True if the message is addressed to the OTHER bot (by name,
+        @mention or reply) and NOT to this bot and not to both bots —
+        i.e. the other bot handles it and this one stays silent."""
+        if contains_both_phrase(raw_text):
+            return False
+        if (contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
+                or (self.user is not None
+                    and self.user in (message.mentions or []))
+                or await self._is_reply_to_me(message)):
+            return False
+        if contains_bot_name(raw_text, self.other_address_names):
+            return True
+        if (self.other_bot_id is not None
+                and (f"<@{self.other_bot_id}>" in raw_text
+                     or f"<@!{self.other_bot_id}>" in raw_text)):
+            return True
+        if any(getattr(u, "id", None) == self.other_bot_id
+               for u in (message.mentions or [])):
+            return True
+        return await self._is_reply_to_other(message)
+
+    async def _send_voice_and_text(self, message: discord.Message,
+                                   reply: str, chat_id=None,
+                                   force_both: bool = False) -> None:
+        """Send a reply as a voice note AND/OR as text, per this
+        channel's voice-reply mode (/voicereply: both/voice/text;
+        unset = the smart default, which for a voice note is both).
+        `force_both` is the /voice command: voice AND text for that
+        one typed message, whatever the mode says. The voice file is
+        best-effort — if TTS or the voice send fails, the text still
+        lands and the failure is logged, not shown to Ben twice."""
+        mode = "both" if force_both else (
+            self.voice_mode(chat_id) if chat_id is not None else "both")
+        if mode in ("both", "text"):
+            await self._send_text(message.channel, reply)
+        if mode in ("both", "voice"):
+            await self._send_voice_file(message.channel, reply)
 
     async def setup_hook(self) -> None:
         self.loop.create_task(self._outbox_poller())
 
     async def on_ready(self) -> None:
         self.log.info("Logged in as %s (id %s)", self.user, self.user.id)
-        # Status line (config-driven): Jarvis "Listening to sir".
+        # Per-bot status line (config-driven): Jarvis "Listening to sir".
         # Never fatal if it fails.
         activity = status_activity(self.bot_cfg)
         if activity is not None:
@@ -650,17 +935,16 @@ class BridgeBot(discord.Client):
 
     @staticmethod
     def _is_image_request(text: str) -> bool:
-        low = text.lower().strip()
-        if low.startswith("/image"):
-            return True
-        return any(trigger in low for trigger in IMAGE_GEN_TRIGGERS)
+        """True when the text asks for an image (by meaning — see
+        orchestrator.detect_media_intent)."""
+        intent = detect_media_intent(text)
+        return intent is not None and intent["kind"] in ("image", "both")
 
     @staticmethod
     def _is_video_request(text: str) -> bool:
-        low = text.lower().strip()
-        if low.startswith("/video"):
-            return True
-        return any(trigger in low for trigger in VIDEO_GEN_TRIGGERS)
+        """True when the text asks for a video (by meaning)."""
+        intent = detect_media_intent(text)
+        return intent is not None and intent["kind"] in ("video", "both")
 
     @staticmethod
     def _video_prompt(text: str) -> str:
@@ -669,28 +953,13 @@ class BridgeBot(discord.Client):
             prompt = prompt[len("/video"):].strip()
         return prompt
 
-    async def _handle_image_generation(self, message: discord.Message,
-                                       where: str, text: str) -> None:
-        """Generate an image and send it as a file attachment.
-        The request and the outcome are appended to the inbox like any
-        other exchange.
-
-        Order: the free Pollinations tier first — Gemini's image model has
-        no free tier, so without billing it just fails; if Pollinations
-        fails, fall back to Gemini when a key is set.
-        """
-        prompt = text.strip()
-        if prompt.lower().startswith("/image"):
-            prompt = prompt[len("/image"):].strip()
-        author_id = str(message.author.id)
-        msg_id = new_msg_id()
-        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-        self.log.info("Image request %s from Ben (%s): %.80s", msg_id, where, prompt)
-        if not prompt:
-            reply = "What should I draw? Send e.g. /image a dark navy cyber-otter on a beach."
-            self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
-            return
+    async def _send_generated_image(self, message: discord.Message,
+                                    where: str, prompt: str) -> None:
+        """Generate one image from `prompt` and send it as a file
+        attachment. The outcome is appended to the inbox. Order: the
+        free Pollinations tier first — Gemini's image model has no
+        free tier, so without billing it just fails; if Pollinations
+        fails, fall back to Gemini when a key is set."""
         image = None
         via = ""
         gemini_err = ""
@@ -720,23 +989,14 @@ class BridgeBot(discord.Client):
         except discord.DiscordException as exc:
             self.log.warning("Could not send generated image: %s", exc)
 
-    async def _handle_video_generation(self, message: discord.Message,
-                                       where: str, text: str) -> None:
-        """Generate a short video and send it as a file attachment.
-        Free first: Agnes AI free tier (AGNES_API_KEY, no card), then
-        Pollinations as the paid fallback. A clip takes a couple of
-        minutes on the free tier (queue + render); without any video
-        key the bot tells Ben how to get the free Agnes key."""
-        prompt = self._video_prompt(text)
-        author_id = str(message.author.id)
-        msg_id = new_msg_id()
-        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-        self.log.info("Video request %s from Ben (%s): %.80s", msg_id, where, prompt)
-        if not prompt:
-            reply = "What should the video show? Send e.g. /video a dark navy cyber-otter waving."
-            self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
-            return
+    async def _send_generated_video(self, message: discord.Message,
+                                    where: str, prompt: str) -> None:
+        """Generate one short video from `prompt` and send it as a file
+        attachment. The outcome is appended to the inbox. Free first:
+        Agnes AI free tier (AGNES_API_KEY, no card), then Pollinations
+        as the paid fallback. A clip takes a couple of minutes on the
+        free tier (queue + render); without any video key the bot tells
+        Ben how to get the free Agnes key."""
         await self._send_text(message.channel, "Rendering that video — it can take a couple of minutes on the free tier…")
         video = await asyncio.to_thread(media.generate_video, prompt)
         if video is None:
@@ -757,6 +1017,86 @@ class BridgeBot(discord.Client):
             await message.channel.send(file=discord.File(io.BytesIO(video), filename="video.mp4"))
         except discord.DiscordException as exc:
             self.log.warning("Could not send generated video: %s", exc)
+
+    async def _handle_media_request(self, message: discord.Message,
+                                    where: str, text: str,
+                                    intent: dict | None = None,
+                                    kind: str | None = None,
+                                    prompt: str | None = None) -> bool:
+        """Generate media for Ben's text. Returns True when the text
+        was a media request (handled here). Three ways in: `intent`
+        (a detect_media_intent result), `kind` + `prompt` (a
+        pending-media follow-up, or a route the orchestrator's media
+        judgment chose), or nothing (detect it here). A bare request
+        asks Ben for a prompt and remembers the open request (pending
+        media, per channel); "random" invents a prompt and generates.
+        "both" generates one image AND one video (same prompt). The
+        request itself is relayed to the inbox once, here."""
+        if intent is None and kind is None:
+            intent = detect_media_intent(text)
+            if intent is None:
+                return False
+            kind = intent["kind"]
+        if kind is None:
+            kind = intent["kind"]
+        self.relay_ben(str(message.author), str(message.author.id), where, text)
+        if intent is not None and intent["bare"]:
+            if kind == "both":
+                reply = ("What should I make? Send a description for the image "
+                         "and the video — or just say 'whatever you want' and "
+                         "I'll pick something fun.")
+            elif kind == "image":
+                reply = ("What should I draw? Send a description, e.g. /image a "
+                         "dark navy cyber-otter in a VR world — or just say "
+                         "'whatever you want' and I'll pick something fun.")
+            else:
+                reply = ("What should the video show? Send a description, e.g. "
+                         "/video a dark navy cyber-otter waving — or just say "
+                         "'whatever you want' and I'll pick something fun.")
+            botchat.set_pending_media(bridge_dir(), message.channel.id,
+                                      kind, self.bot_name)
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return True
+        if prompt is None:
+            if intent is not None and intent["random"]:
+                prompt = invent_media_prompt()
+            elif intent is not None:
+                prompt = intent["prompt"]
+            else:
+                prompt = text
+        self.log.info("Media request (%s) from Ben (%s): %.80s",
+                      kind, where, prompt)
+        if kind == "both":
+            await self._send_generated_image(message, where, prompt)
+            await self._send_generated_video(message, where, prompt)
+            return True
+        if kind == "image":
+            await self._send_generated_image(message, where, prompt)
+            return True
+        await self._send_generated_video(message, where, prompt)
+        return True
+
+    async def _handle_image_generation(self, message: discord.Message,
+                                       where: str, text: str) -> bool:
+        """Generate an image if Ben's text asks for one. Returns True
+        when handled. Delegates to _handle_media_request (which also
+        covers "both")."""
+        intent = detect_media_intent(text)
+        if intent is None or intent["kind"] not in ("image", "both"):
+            return False
+        return await self._handle_media_request(message, where, text,
+                                                intent=intent)
+
+    async def _handle_video_generation(self, message: discord.Message,
+                                       where: str, text: str) -> bool:
+        """Generate a short video if Ben's text asks for one. Returns
+        True when handled. Delegates to _handle_media_request."""
+        intent = detect_media_intent(text)
+        if intent is None or intent["kind"] not in ("video", "both"):
+            return False
+        return await self._handle_media_request(message, where, text,
+                                                intent=intent)
 
     async def _handle_search(self, message: discord.Message,
                              where: str, text: str) -> bool:
@@ -824,8 +1164,11 @@ class BridgeBot(discord.Client):
         """Phase 3: greet Ben (only Ben) when he comes online or starts a
         game/activity. Rate-limited in presence.PresenceGreeter (once per
         hour per game). The greeting goes to Ben by DM, falling back to
-        the last channel he spoke in, and is logged in the inbox."""
+        the last channel he spoke in, and is logged in the inbox.
+        Greetings are OFF by default (/greetings controls them)."""
         if not self.ben_id:
+            return
+        if not botchat.greetings_on(bridge_dir()):
             return
         result = self.presence_greeter.check(before, after, self.ben_id)
         if result is None:
@@ -873,11 +1216,13 @@ class BridgeBot(discord.Client):
         return (author is not None and self.user is not None
                 and author.id == self.user.id)
 
-    async def _fanout_final_text(self, result: dict, where: str) -> str:
+    async def _fanout_final_text(self, result: dict, where: str,
+                                 reply_prefix: str | None = None) -> str:
         """Build the final fan-out reply text (combined answer, plus
         the no-credits note, the worker tree and the combiner tag)
         and append it to the inbox. `result` is a run_fan_out /
-        resume_fan_out return dict with text set."""
+        resume_fan_out return dict with text set. `reply_prefix`
+        (the welcome-back line) goes first when given."""
         reply = result["text"]
         if result["no_credits"] and should_send_fable_note(self):
             reply += "\n" + fable_note_for(self)
@@ -885,6 +1230,8 @@ class BridgeBot(discord.Client):
         tag = model_tag(result["combiner"])
         if tag:
             reply += "\n" + tag
+        if reply_prefix:
+            reply = reply_prefix + "\n" + reply
         self.append_reply_block(where, reply)
         return reply
 
@@ -908,14 +1255,18 @@ class BridgeBot(discord.Client):
 
     async def _run_fanout_reply(self, message: discord.Message, text: str,
                                 where: str, parts: list[dict],
-                                sent=None) -> bool:
+                                sent=None,
+                                peer_context: str | None = None,
+                                reply_prefix: str | None = None) -> bool:
         """Run a fan-out and deliver it as ONE message: sent with the
         first tree level, edited as nested lines land, ending with the
         combined answer + full tree. `sent` resumes editing an
-        existing message (a confirmation question). Returns True when
-        delivered (or when a nested confirmation question is shown and
-        pending), False when every part failed (caller falls back to a
-        single direct answer) or the question never reached Ben."""
+        existing message (a confirmation question). `peer_context`
+        (the other bot's recent server messages) goes to the combiner.
+        Returns True when delivered (or when a nested confirmation
+        question is shown and pending), False when every part failed
+        (caller falls back to a single direct answer) or the question
+        never reached Ben."""
         chat_key = message.channel.id
 
         async def show(body: str) -> bool:
@@ -941,7 +1292,8 @@ class BridgeBot(discord.Client):
             await show(format_fanout_tree(nodes) + INTERIM_SUFFIX)
 
         result = await run_fan_out(self, text, parts,
-                                   on_progress=on_progress)
+                                   on_progress=on_progress,
+                                   peer_context=peer_context)
         if result.get("needs_confirmation") is not None:
             nc = result["needs_confirmation"]
             question = format_fanout_confirmation(
@@ -973,7 +1325,7 @@ class BridgeBot(discord.Client):
             return False
         if result["text"] is None:
             return False  # every part failed
-        final = await self._fanout_final_text(result, where)
+        final = await self._fanout_final_text(result, where, reply_prefix)
         if not await show(final):
             # Edit/send failed: one fresh reply so the answer arrives.
             try:
@@ -982,8 +1334,127 @@ class BridgeBot(discord.Client):
                 self.log.warning("Could not send fan-out reply: %s", exc)
         return True
 
+    async def _on_other_bot_message(self, message: discord.Message,
+                                    where: str) -> None:
+        """A server message from the OTHER bot: reply only when
+        bot-chat is on for this channel (or a one-off permission covers
+        it) and the loop guard allows it — and only when the message
+        addresses this bot by name/mention or as a reply to one of
+        its messages. Otherwise stay silent (bot-chat off is the
+        default). The other bot's messages are already in the shared
+        group context; this handler never relays them to the inbox
+        (they are not Ben's words)."""
+        text = (message.content or "").strip()
+        if not text:
+            return
+        names = ADDRESS_NAMES[self.bot_name]
+        is_mention = self.user in message.mentions if self.user else False
+        addressed = (
+            is_mention
+            or contains_bot_name(text, names)
+            or contains_both_phrase(text)
+            or await self._is_reply_to_me(message)
+        )
+        if not addressed:
+            self.log.info("Server message from %s not addressed to @%s — ignoring",
+                          self.other_display, self.bot_cfg["name"])
+            return
+        if not botchat.claim_bot_turn(bridge_dir(), message.channel.id,
+                                      self.bot_name):
+            self.log.info("Bot-chat turn not available in channel %s (off or "
+                          "loop guard) — ignoring %s's message",
+                          message.channel.id, self.other_display)
+            return
+        self.log.info("Replying to %s in channel %s (bot-chat turn)",
+                      self.other_display, message.channel.id)
+        clean = text
+        if is_mention and self.user:
+            clean = re.sub(rf"<@!?{self.user.id}>", "", clean).strip()
+        clean = strip_leading_name(clean, names)
+        if not clean:
+            return
+        # The other bot's message is the prompt: answer it directly
+        # (peer context is this bot's own recent messages plus the
+        # question itself, so the combiner/direct path sees it).
+        peer_context = self.peer_context(message.channel.id)
+        reply = await try_direct_reply(self, clean, annotate=False,
+                                       extra_context=peer_context)
+        if reply is None:
+            return
+        self.append_reply_block(where, reply)
+        await self._send_text(message.channel, reply)
+
+    async def _handle_botchat_control(self, message: discord.Message,
+                                      text: str, where: str,
+                                      action: str | None = None) -> None:
+        """Apply a bot-chat control instruction (command or plain
+        words) from Ben in a server: /botchat on|off (or the plain-word
+        equivalents) turns bot-to-bot talk on/off for this channel. The
+        setting is shared, so the first bot to claim the action
+        applies it and confirms; the other bot stays silent (the
+        claim dedups the two bots processing the same message).
+        `action` is the already-parsed verb when the caller is the
+        /botchat command handler — it must be used as-is, because
+        detect_botchat_off("off") is False (the bare verb matches no
+        plain-words off-phrase), so deriving the action from the verb
+        would turn "/botchat off" ON. When `action` is None the action
+        is derived from the plain-words text."""
+        if action is None:
+            action = "off" if detect_botchat_off(text) else "on"
+        applied = botchat.claim_control(
+            bridge_dir(), message.channel.id, action, self.bot_name)
+        if not applied:
+            # The other bot already claimed this action (same message,
+            # both bots processing it) — stay silent, one confirmation.
+            self.log.info("Bot-chat %s already claimed by the other bot — silent",
+                          action)
+            return
+        self.log.info("Bot-chat turned %s in channel %s by Ben",
+                      action, message.channel.id)
+        reply = self.botchat_confirm.get(action, "")
+        if reply:
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+
+    async def _handle_ask_other(self, message: discord.Message,
+                                ask: dict, where: str) -> None:
+        """Ben asked this bot to ask the other bot something: set the
+        one-off permission, then post the question to the server
+        addressed to the other bot. The other bot answers the posted
+        question (one turn); this bot does not answer Ben's question
+        itself."""
+        botchat.set_one_off(bridge_dir(), message.channel.id, ask["other"],
+                            self.bot_name)
+        question = botchat.format_ask_message(self.other_display,
+                                              ask["question"])
+        self.log.info("Asking %s (one-off): %s", self.other_display,
+                      ask["question"])
+        self.append_reply_block(where, question)
+        await self._send_text(message.channel, question)
+
+    async def _handle_help(self, message: discord.Message,
+                           where: str) -> None:
+        """Handle /help (Ben only). Lists every command, plus how to
+        address the bot in a server. DMs always answer. In a server a
+        BARE /help is answered by BOTH bots (it is a request to the
+        server, consistent with smart addressing); /help addressed to
+        one bot (@mention, name, or reply) gets only that bot; /help
+        addressed to the other bot gets silence from this bot."""
+        reply = HELP_TEXTS.get(self.bot_name, HELP_TEXTS["jarvis"])
+        self.append_reply_block(where, reply)
+        await self._send_text(message.channel, reply)
+
     async def on_message(self, message: discord.Message) -> None:
+        # A message from a bot: only the OTHER bot's messages take the
+        # bot-to-bot path (and only when bot-chat allows it); every
+        # other bot is ignored.
         if message.author.bot:
+            if (self.other_bot_id is not None
+                    and str(message.author.id) == str(self.other_bot_id)
+                    and message.guild is not None):
+                where = (f"#{message.channel.name} in {message.guild.name} "
+                         f"(channel {message.channel.id})")
+                await self._on_other_bot_message(message, where)
             return
         is_dm = message.guild is None
         is_mention = self.user in message.mentions if self.user else False
@@ -1001,27 +1472,107 @@ class BridgeBot(discord.Client):
             self.log.info("Ignoring message from non-Ben user %s (id %s)", message.author, author_id)
             return
 
-        # Server channels: reply ONLY when addressed to THIS bot — by
-        # @mention, by name, or as a reply to one of its own messages.
-        # Exception: a message addressed to BOTH bots ("both of you",
-        # "you two", "you guys", "you all", "you both", or naming both
-        # bots) is addressed to both, so both answer. DMs are always
-        # addressed.
+        # Ben spoke in this server: the bot-to-bot turn count resets
+        # (and a stale one-off permission lapses).
         if not is_dm:
+            botchat.note_ben_message(bridge_dir(), message.channel.id)
+
+        # A voice-message attachment with no text cannot carry a name,
+        # so addressing is impossible: a BARE voice note in a server is
+        # answered by BOTH bots; replying to one bot's message with a
+        # voice note addresses it to that bot only. (A voice note WITH
+        # a caption is a normal text message — the caption decides.)
+        has_audio = any(
+            (a.content_type or "").startswith("audio/")
+            or (a.filename or "").lower().endswith(
+                (".ogg", ".mp3", ".wav", ".m4a", ".opus"))
+            for a in message.attachments)
+        audio_only = has_audio and not raw_text
+        if not is_dm and audio_only:
+            if await self._is_reply_to_other(message):
+                self.log.info("Server voice note from Ben replies to %s — ignoring",
+                              self.other_display)
+                return
+            # Bare voice note, or a reply to this bot: both / this bot
+            # answer. Fall through as addressed.
+            addressed = True
+        elif not is_dm:
+            # Server channels: reply ONLY when addressed to THIS bot —
+            # by @mention, by name, or as a reply to one of its own
+            # messages. Exception: a message addressed to BOTH bots
+            # ("both of you", "you two", "you guys", "you all", "you
+            # both", or naming both bots) is addressed to both, so both
+            # answer. DMs are always addressed.
             addressed = (
                 is_mention
                 or contains_bot_name(raw_text, ADDRESS_NAMES[self.bot_name])
                 or contains_both_phrase(raw_text)
                 or await self._is_reply_to_me(message)
             )
-            if not addressed:
-                self.log.info("Server message from Ben not addressed to %s — ignoring",
-                              self.bot_cfg["name"])
+        else:
+            addressed = True
+
+        if not addressed:
+            # Not addressed to this bot. Exceptions, in order, before
+            # silence: (1) a bot-chat control phrase with no name —
+            # only OtherBot acts on it (the setting is shared, so
+            # one confirmation is enough; this bot stays silent, and
+            # neither bot runs the judgment on a control phrase);
+            # (2) a bare /help — both bots answer it; /help addressed
+            # to the other bot stays silent; (3) a pending fan-out
+            # confirmation this bot is waiting on ("yes"/"no"); (4) a
+            # message naming the OTHER bot but not this one — the other
+            # bot handles it; (5) smart addressing: the strong model
+            # judges whether the message is directed at the bots at all.
+            low_raw = raw_text.lower()
+            if detect_botchat_off(raw_text) or detect_botchat_on(raw_text):
+                if self.bot_name == "otherbot":
+                    where = (f"#{message.channel.name} in {message.guild.name} "
+                             f"(channel {message.channel.id})")
+                    self.relay_ben(str(message.author), author_id, where, raw_text)
+                    await self._handle_botchat_control(message, raw_text, where)
+                else:
+                    self.log.info("Bot-chat control phrase in server, not "
+                                  "addressed — OtherBot handles it, ignoring")
                 return
+            if low_raw == "/help" or low_raw.startswith("/help "):
+                if await self._addressed_to_other(message, raw_text):
+                    self.log.info("Ignoring /help from Ben in server — addressed to %s",
+                                  self.other_display)
+                    return
+                where = (f"#{message.channel.name} in {message.guild.name} "
+                         f"(channel {message.channel.id})")
+                self.relay_ben(str(message.author), author_id, where, raw_text)
+                await self._handle_help(message, where)
+                return
+            if (self.pending_fanout.get(message.channel.id) is not None
+                    and parse_confirmation(raw_text) is not None):
+                # Fall through to the main flow, which answers the
+                # pending confirmation below.
+                pass
+            elif await self._addressed_to_other(message, raw_text):
+                self.log.info("Server message names %s, not @%s — ignoring",
+                              self.other_display, self.bot_cfg["name"])
+                return
+            else:
+                verdict = await judge_addressed(self, raw_text)
+                if verdict and verdict["directed"] and verdict["confidence"] >= 0.5:
+                    self.log.info("Smart addressing: directed (confidence %.2f) "
+                                  "for %r — answering", verdict["confidence"],
+                                  raw_text[:60])
+                else:
+                    self.log.info("Smart addressing: not directed/unsure (%s) — "
+                                  "ignoring", verdict if verdict else "no verdict")
+                    return
 
         # Remember where Ben last spoke — fallback destination for
         # presence greetings (phase 3) if his DMs are closed.
         self._last_channel = message.channel
+
+        # The welcome-back line is computed BEFORE the message is
+        # relayed (relaying updates the gap), and only once per
+        # message; the accepted paths below share it.
+        prefix = self.welcome_prefix()
 
         # Strip the addressing itself before routing, so "@Bot !join",
         # "Jarvis !join" and "!join" all reach the voice handler, and
@@ -1046,15 +1597,56 @@ class BridgeBot(discord.Client):
         else:
             where = f"#{message.channel.name} in {message.guild.name} (channel {message.channel.id})"
 
+        # Addressed to this bot. One more exception: "<other bot>, ask
+        # ME ..." is an instruction to the other bot, not to me — even
+        # though my name appears in it. Stay silent; the other bot
+        # relays the question and I answer that (the other bot is
+        # named in the text, or the message replies to its message).
+        if not is_dm and text:
+            asked = detect_ask_other(text, ADDRESS_NAMES[self.bot_name])
+            asker_named = contains_bot_name(text, self.other_address_names)
+            asker_replied = await self._is_reply_to_other(message)
+            if asked is not None and (asker_named or asker_replied):
+                self.log.info("Ask-%s instruction addressed to %s — waiting for "
+                              "the relayed question, ignoring",
+                              self.bot_name, self.other_display)
+                return
+
         # "tell Muse ..." — forwarded to main Muse via the inbox relay;
         # ack only, no generated reply and no image/video/search handling.
         if text and detect_tell_muse(text):
-            msg_id = new_msg_id()
-            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-            self.log.info("Tell-Muse request from Ben (%s) — relayed %s, ack only",
-                          where, msg_id)
+            self.relay_ben(str(message.author), author_id, where, text)
             await self._send_text(message.channel,
                                   self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            return
+
+        # Bot-chat control in a DM: it only applies in server channels,
+        # where both bots can see each other's messages.
+        if is_dm and (detect_botchat_off(text) or detect_botchat_on(text)):
+            self.relay_ben(str(message.author), author_id, where, text)
+            reply = self.botchat_group_only_reply()
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+        # "Ask the other bot" in a DM: this bot cannot reach the other
+        # bot from a DM (DMs stay private), so say so briefly instead
+        # of silently answering from group context.
+        if is_dm and detect_ask_other(text, self.other_address_names) is not None:
+            self.relay_ben(str(message.author), author_id, where, text)
+            reply = (f"I can only ask {self.other_display} in the "
+                     "server — say it there and I'll pass it on.")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        # /start — say hello (Ben only; addressed in a server).
+        low = text.lower()
+        if low == "/start" or low.startswith("/start "):
+            self.relay_ben(str(message.author), author_id, where, text)
+            reply = (f"Hello, Ben — {self.bot_cfg['name']} here. DM me, or address "
+                     "me by name in a server.")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
             return
 
         # /voice <message> forces a voice reply (voice note + text), like
@@ -1079,9 +1671,7 @@ class BridgeBot(discord.Client):
         # waits for Ben's next conversational message).
         low = text.lower()
         if low == "/model" or low.startswith("/model "):
-            msg_id = new_msg_id()
-            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            self.relay_ben(str(message.author), author_id, where, text)
             action, model_text = parse_model_command(text)
             if action == "show":
                 reply = model_mode_text()
@@ -1092,9 +1682,11 @@ class BridgeBot(discord.Client):
                 # Strict: Fable only, no silent fallback to Argon. If
                 # it is unavailable, say briefly that it needs Console
                 # credits first.
+                peer_context = (None if is_dm
+                                else self.peer_context(message.channel.id))
                 reply = await try_direct_reply(
                     self, model_text, model=resolve_model("fable"),
-                    strict=True)
+                    strict=True, extra_context=peer_context)
                 if reply is None:
                     self.append_reply_block(where, FABLE_REPLY)
                     await self._send_text(message.channel, FABLE_REPLY)
@@ -1118,8 +1710,11 @@ class BridgeBot(discord.Client):
                 await self._send_text(message.channel,
                                       self.bot_cfg.get("ack_dm", "Noted — passing that on."))
                 return
+            peer_context = (None if is_dm
+                            else self.peer_context(message.channel.id))
             reply = await try_direct_reply(self, model_text,
-                                           model=resolve_model(action))
+                                           model=resolve_model(action),
+                                           extra_context=peer_context)
             if reply is None:
                 await self._send_text(message.channel,
                                       self.bot_cfg.get("ack_dm", "Noted — passing that on."))
@@ -1127,6 +1722,131 @@ class BridgeBot(discord.Client):
             self.append_reply_block(where, reply)
             await self._send_text(message.channel, reply)
             return
+
+        # /botchat on|off|status (Ben only). In a server it controls
+        # bot-to-bot talk for that channel; in a DM it explains that
+        # bot chat only works in servers. Bare /botchat shows the status.
+        low = text.lower()
+        if low == "/botchat" or low.startswith("/botchat "):
+            if is_dm:
+                self.relay_ben(str(message.author), author_id, where, text)
+                reply = self.botchat_group_only_reply()
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            action, _rest = parse_botchat_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            if action in ("status", "show"):
+                on = botchat.botchat_on(bridge_dir(), message.channel.id)
+                turns = botchat.turns_since_ben(bridge_dir(), message.channel.id)
+                reply = botchat.botchat_status_text(on, turns)
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action in ("on", "off"):
+                self.relay_ben(str(message.author), author_id, where, text)
+                await self._handle_botchat_control(message, action, where,
+                                                   action=action)
+                return
+            reply = "Usage: /botchat on | /botchat off | /botchat status"
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        # /voicereply voice|text|both|default|status (Ben only, per
+        # channel). "default" clears the explicit mode back to the
+        # smart default (voice notes get voice + text; typed messages
+        # get voice only when you ask to hear it).
+        low = text.lower()
+        if low == "/voicereply" or low.startswith("/voicereply "):
+            self.relay_ben(str(message.author), author_id, where, text)
+            action, _rest = parse_voicereply_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            if action in ("status", "show"):
+                setting = self.voicereply_setting(message.channel.id)
+                reply = botchat.voicereply_status_text(setting)
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action == "default":
+                botchat.set_voicereply(bridge_dir(), message.channel.id, None)
+                reply = ("Got it — voice replies here are back to the smart "
+                         "default." if self.bot_name == "otherbot" else
+                         "Very good, sir — voice replies here are back to the "
+                         "smart default.")
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action in ("voice", "text", "both"):
+                botchat.set_voicereply(bridge_dir(), message.channel.id, action)
+                reply = self.voicereply_confirm.get(action, "")
+                if reply:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            reply = ("Usage: /voicereply voice | /voicereply text | /voicereply both | "
+                     "/voicereply default | /voicereply status")
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        # /greetings on|off|status (Ben only). The flag is per bot, not
+        # per channel (the presence greeting is always a DM to Ben and
+        # the welcome-back is per bot), so the command works in any
+        # channel or DM and toggles this bot's flag.
+        low = text.lower()
+        if low == "/greetings" or low.startswith("/greetings "):
+            self.relay_ben(str(message.author), author_id, where, text)
+            action, _rest = parse_greetings_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            if action in ("status", "show"):
+                reply = botchat.greetings_status_text(
+                    botchat.greetings_on(bridge_dir()))
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            if action in ("on", "off"):
+                botchat.set_greetings(bridge_dir(), action == "on")
+                reply = self.greetings_confirm.get(action, "")
+                if reply:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            reply = "Usage: /greetings on | /greetings off | /greetings status"
+            self.append_reply_block(where, reply)
+            await self._send_text(message.channel, reply)
+            return
+
+        # /help (Ben only). DMs always answer. In a server a BARE /help
+        # is answered by BOTH bots; /help addressed to the other bot
+        # gets silence from this bot (the addressed path above already
+        # let addressed-to-me /help through).
+        low = text.lower()
+        if low == "/help" or low.startswith("/help "):
+            if not is_dm and await self._addressed_to_other(message, raw_text):
+                self.log.info("Ignoring /help from Ben in server — addressed to %s",
+                              self.other_display)
+                return
+            self.relay_ben(str(message.author), author_id, where, raw_text)
+            await self._handle_help(message, where)
+            return
+
+        # Bot-chat control (plain words) — addressed, so this bot handles it.
+        if not is_dm and (detect_botchat_off(text) or detect_botchat_on(text)):
+            self.relay_ben(str(message.author), author_id, where, text)
+            await self._handle_botchat_control(message, text, where)
+            return
+        # "Ask the other bot" — a one-off exchange, not a permanent switch.
+        if not is_dm:
+            ask = detect_ask_other(text, self.other_address_names)
+            if ask is not None:
+                self.relay_ben(str(message.author), author_id, where, text)
+                await self._handle_ask_other(message, ask, where)
+                return
+
+        # Peer context (servers only — DMs stay private).
+        peer_context = (None if is_dm
+                        else self.peer_context(message.channel.id))
 
         # Pending fan-out confirmation (one per channel): Ben's next
         # conversational message confirms ("yes") or declines ("no")
@@ -1139,24 +1859,27 @@ class BridgeBot(discord.Client):
             answer = parse_confirmation(text)
             if answer in ("yes", "no"):
                 del self.pending_fanout[message.channel.id]
-                msg_id = new_msg_id()
-                append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
+                self.relay_ben(str(message.author), author_id, where, text)
                 ref_msg = pending.get("message")
                 if pending.get("nested") is not None:
                     # Nested split: resume the held fan-out.
                     self.log.info("Nested fan-out %s by Ben — resuming",
                                   "confirmed" if answer == "yes" else "declined")
                     result = await resume_fan_out(self, pending,
-                                                  answer == "yes")
+                                                  answer == "yes",
+                                                  peer_context=peer_context)
                     if result["text"] is not None:
-                        final = await self._fanout_final_text(result, where)
+                        final = await self._fanout_final_text(result, where, prefix)
                         await self._deliver_text(message, final, ref_msg)
                         return
                     self.log.warning("Resumed fan-out produced nothing — "
                                      "single direct answer")
                     reply = await try_direct_reply(
-                        self, pending["text"], model=pending["model"])
+                        self, pending["text"], model=pending["model"],
+                        extra_context=peer_context)
                     if reply is not None:
+                        if prefix:
+                            reply = prefix + "\n" + reply
                         self.append_reply_block(where, reply)
                         await self._deliver_text(message, reply, ref_msg)
                     elif is_dm:
@@ -1170,14 +1893,19 @@ class BridgeBot(discord.Client):
                                   len(pending["parts"]))
                     if await self._run_fanout_reply(
                             message, pending["text"], where,
-                            pending["parts"], sent=ref_msg):
+                            pending["parts"], sent=ref_msg,
+                            peer_context=peer_context,
+                            reply_prefix=prefix):
                         return
                     self.log.warning("Fan-out parts all failed — single direct answer")
                 else:
                     self.log.info("Fan-out declined by Ben — single direct answer")
                 reply = await try_direct_reply(self, pending["text"],
-                                               model=pending["model"])
+                                               model=pending["model"],
+                                               extra_context=peer_context)
                 if reply is not None:
+                    if prefix:
+                        reply = prefix + "\n" + reply
                     self.append_reply_block(where, reply)
                     await self._deliver_text(message, reply, ref_msg)
                 elif is_dm:
@@ -1195,6 +1923,30 @@ class BridgeBot(discord.Client):
             del self.pending_fanout[message.channel.id]
             self.log.info("Pending fan-out dropped — Ben moved on to a new message")
 
+        # Pending media: Ben's next message is the prompt for the open
+        # request this bot asked about ("whatever you want" / "random"
+        # means the bot invents one; "cancel" / "never mind" drops it
+        # and the message is answered normally). Only the bot that
+        # asked takes it — the other bot leaves it alone.
+        pending_media = botchat.pending_media(bridge_dir(), message.channel.id)
+        if pending_media is not None and pending_media.get("by") == self.bot_name:
+            botchat.clear_pending_media(bridge_dir(), message.channel.id)
+            if not is_cancel_prompt(text):
+                prompt = (invent_media_prompt() if is_open_prompt(text)
+                          else text)
+                if await self._handle_media_request(
+                        message, where, text,
+                        kind=pending_media["kind"], prompt=prompt):
+                    return
+        # Media intent (deterministic, by meaning): a generation
+        # request goes straight to generation — no triage, no Haiku
+        # chat. This is what the exact-phrase triggers missed.
+        intent = detect_media_intent(text)
+        if intent is not None:
+            if await self._handle_media_request(message, where, text,
+                                                intent=intent):
+                return
+
         # Orchestrator: tier-1 classification (Haiku) + tier-2 planning
         # (strong model) for hard messages. The decided handler runs
         # first, then the rest in the original order.
@@ -1204,7 +1956,7 @@ class BridgeBot(discord.Client):
                 (".png", ".jpg", ".jpeg", ".gif", ".webp"))
             for a in message.attachments)
         context = {"is_reply": await self._is_reply_to_me(message),
-                   "has_voice": False, "has_photo": has_photo,
+                   "has_voice": has_audio, "has_photo": has_photo,
                    "command": None}
         decision = await orchestrate(self, text, context)
         route = decision["route"]
@@ -1213,19 +1965,17 @@ class BridgeBot(discord.Client):
             decision = {"action": "answer", "route": route,
                         "model": decision["model"]}
         if decision["action"] == "fan_out":
-            msg_id = new_msg_id()
-            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            self.relay_ben(str(message.author), author_id, where, text)
             if await self._run_fanout_reply(message, text, where,
-                                            decision["parts"]):
+                                            decision["parts"],
+                                            peer_context=peer_context,
+                                            reply_prefix=prefix):
                 return
             self.log.warning("Fan-out parts all failed — single direct answer")
             decision = {"action": "answer", "route": route,
                         "model": decision["model"]}
         elif decision["action"] == "confirm_fan_out":
-            msg_id = new_msg_id()
-            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-            self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+            self.relay_ben(str(message.author), author_id, where, text)
             question = format_fanout_confirmation(
                 self, decision["reason"], decision["parts"],
                 decision.get("confirm_question", ""))
@@ -1240,31 +1990,30 @@ class BridgeBot(discord.Client):
         if route == "forward_to_muse":
             # Triage caught a "tell Muse ..." the regex missed —
             # relayed here; ack only, no generated reply.
-            msg_id = new_msg_id()
-            append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, text))
-            self.log.info("Tell-Muse request from Ben (%s) — relayed %s, ack only",
-                          where, msg_id)
-            await self._send_text(message.channel,
-                                  self.bot_cfg.get("ack_dm", "Noted — passing that on."))
+            self.relay_ben(str(message.author), author_id, where, text)
+            ack = self.bot_cfg.get("ack_dm", "Noted — passing that on.")
+            if prefix:
+                ack = prefix + "\n" + ack
+            await self._send_text(message.channel, ack)
             return
-        if route == "voice":
-            # Triage thinks Ben wants a voice reply to this text.
-            force_voice = True
+        # The smart voice trigger: triage thinks Ben wants a voice
+        # reply to this typed message ("say hello", not "say what you
+        # think about X"). An explicit /voicereply setting wins over
+        # it (see the direct-reply block below).
+        smart_voice = (route == "voice")
 
-        if not force_voice:
-            ordered = ["image", "video", "search"]
-            if route in ordered:
-                ordered.remove(route)
-                ordered.insert(0, route)
-            for name in ordered:
-                if name == "image" and self._is_image_request(text):
-                    await self._handle_image_generation(message, where, text)
-                    return
-                if name == "video" and self._is_video_request(text):
-                    await self._handle_video_generation(message, where, text)
-                    return
-                if name == "search" and await self._handle_search(message, where, text):
-                    return
+        if not force_voice and route in ("image", "video") \
+                and not is_capability_question(text):
+            # Triage or the strong-model media judgment routed this to
+            # generation (a phrasing the deterministic check missed).
+            kind = decision.get("media_kind") or route
+            if await self._handle_media_request(message, where, text,
+                                                kind=kind, prompt=text):
+                return
+
+        if not force_voice and not smart_voice:
+            if await self._handle_search(message, where, text):
+                return
             if await self._handle_server_question(message, where, text):
                 return
 
@@ -1279,9 +2028,7 @@ class BridgeBot(discord.Client):
         if problems:
             inbox_text = (inbox_text + "\n" if inbox_text else "") + "\n".join(problems)
 
-        msg_id = new_msg_id()
-        append_inbox(format_inbox_block(msg_id, str(message.author), author_id, where, inbox_text))
-        self.log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+        self.relay_ben(str(message.author), author_id, where, inbox_text)
 
         # A voice note asking to forward something to Muse: relayed above;
         # ack only, no generated or spoken reply.
@@ -1301,16 +2048,47 @@ class BridgeBot(discord.Client):
             return
 
         # Text replies carry the model tag; voice replies (a /voice
-        # command or a voice note) must not — nothing annotated is
-        # spoken or shown in the /voice output.
+        # command, a voice note, or the smart voice trigger) must not —
+        # nothing annotated is spoken or shown in the voice output.
         reply = await try_direct_reply(
             self, inbox_text, model=decision["model"],
-            annotate=not (force_voice or had_voice))
+            annotate=not (force_voice or smart_voice or had_voice),
+            extra_context=peer_context)
         if reply is not None:
+            if prefix:
+                reply = prefix + "\n" + reply
             self.append_reply_block(where, reply)
-            await self._send_text(message.channel, reply)
-            if force_voice or had_voice:
-                await self._send_voice_file(message.channel, reply)
+            setting = self.voicereply_setting(message.channel.id)
+            if had_voice:
+                self.log.info("Voice reply trigger: voice note (mode %s)",
+                              self.voice_mode(message.channel.id))
+                await self._send_voice_and_text(message, reply,
+                                                message.channel.id)
+            elif force_voice:
+                self.log.info("Voice reply trigger: /voice command")
+                await self._send_voice_and_text(message, reply,
+                                                message.channel.id,
+                                                force_both=True)
+            elif smart_voice:
+                if setting is not None:
+                    self.log.info("Voice reply trigger: /voicereply setting (%s) "
+                                  "for smart voice request", setting)
+                else:
+                    self.log.info("Voice reply trigger: smart voice request for %r",
+                                  text[:60])
+                await self._send_voice_and_text(message, reply,
+                                                message.channel.id)
+            elif setting in ("both", "voice"):
+                # Explicit /voicereply setting: typed replies are
+                # voice (+text) in this channel, even without the smart
+                # trigger. "text" (or the unset smart default) stays
+                # text-only here — the trigger decides the default.
+                self.log.info("Voice reply trigger: /voicereply setting (%s) "
+                              "for typed message", setting)
+                await self._send_voice_and_text(message, reply,
+                                                message.channel.id)
+            else:
+                await self._send_text(message.channel, reply)
             await self._speak_reply(reply)
             return
 
@@ -1324,7 +2102,6 @@ class BridgeBot(discord.Client):
                 await message.add_reaction("✅")
             except discord.DiscordException as exc:
                 self.log.warning("Could not add reaction: %s", exc)
-
     async def _outbox_poller(self) -> None:
         await self.wait_until_ready()
         poll = float(self.cfg.get("poll_seconds", 2))
@@ -1412,7 +2189,10 @@ def run_check(cfg: dict, bot_name: str) -> int:
     ffmpeg = shutil.which("ffmpeg")
     print(f"  ffmpeg (voice):   {ffmpeg or 'MISSING — TTS playback needs ffmpeg at /usr/bin/ffmpeg'}")
     print(f"  ElevenLabs TTS/STT: via custom.elevenlabs surrogate (no network call in --check)")
-    print(f"  voice id:         {media.VOICE_IDS['jarvis']}")
+    print("  Bot chat: /botchat on|off|status (default off, max 3 turns); "
+          "voice replies: /voicereply voice|text|both|default|status "
+          "(default smart); greetings: /greetings on|off|status (default off)")
+    print(f"  voice id:         jarvis -> {media.VOICE_IDS['jarvis']}")
     print(f"  image generation: model {media.IMAGE_GEN_MODEL} — Pollinations free tier first (no key); Gemini fallback when billing is on (~$0.034/image)")
     print("  web search: Brave Search HTML, no key — live results fed to the direct LLM with sources")
     print("  video generation: Pollinations, needs a free API key (POLLINATIONS_API_KEY) — free signup at enter.pollinations.ai, free Quest credits, then ~$0.05/video")

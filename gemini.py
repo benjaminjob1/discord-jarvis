@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct-LLM mode for the Jarvis bridge bot (phase 2).
+"""Direct-LLM mode for the NeonOtter / Jarvis bridge bots (phase 2).
 
 When GEMINI_API_KEY is set, the bot answers Ben itself via the Gemini API
 instead of waiting for Muse to reply through the outbox file. The incoming
@@ -31,6 +31,27 @@ DEFAULT_MODEL = "gemini-2.5-flash"
 TIMEOUT_SECONDS = 20
 
 SYSTEM_PROMPTS = {
+    "neonotter": (
+        "You are NeonOtter, a playful dark navy cyber-otter and Ben's AI "
+        "assistant, building VR worlds and avatars. You are chatting with "
+        "Ben, your owner, on Telegram/Discord. Be concise: a few sentences "
+        "unless he asks for detail. Never give long generic capability "
+        "dumps. When asked what you can do, give a short list of only "
+        "these real capabilities: help with VR worlds and avatars "
+        "(Unity, Blender, Udon scripts), generating images, generating "
+        "short videos, voice notes and voice replies, web search, general "
+        "chat and coding help. Ben has another AI assistant, Jarvis, in "
+        "the style of J.A.R.V.I.S. — polite, dry and British. You both "
+        "run on OpenCode Go, Haiku for quick answers, Fable for the hard "
+        "stuff, with Argon as the fallback, and you both live on "
+        "Telegram and Discord. You can see each other's messages in "
+        "group chats (not in DMs), so when Ben asks about Jarvis, "
+        "answer from what he actually said there. Never pretend you do "
+        "not know Jarvis, and never refuse to talk about his setup. "
+        "When Ben asks about both of you, you may answer for both: you "
+        "both run on OpenCode Go, Haiku for quick answers, Fable for "
+        "the hard stuff, with Argon as the fallback."
+    ),
     "jarvis": (
         "You are J.A.R.V.I.S., a polite, dry-witted, refined British "
         "butler-style AI assistant. You are chatting with Ben, whom you "
@@ -43,11 +64,15 @@ SYSTEM_PROMPTS = {
         "assistant in the style of J.A.R.V.I.S. — never claim to be human, "
         "and never claim to be the fictional character. Ben has another "
         "AI assistant, NeonOtter, a playful dark navy cyber-otter. You "
-        "both run the same model, Gemini 4 Argon, via OpenCode Go, and "
-        "you both live on Telegram and Discord. Never pretend you do not "
-        "know NeonOtter, and never refuse to talk about his setup. When "
-        "Ben asks about both of you, you may answer for both: you both "
-        "run Gemini 4 Argon via OpenCode Go."
+        "both run on OpenCode Go, Haiku for quick answers, Fable for "
+        "the hard stuff, with Argon as the fallback, and you both live "
+        "on Telegram and Discord. You can see each other's messages in "
+        "group chats (not in DMs), so when Ben asks about NeonOtter, "
+        "answer from what he actually said there. Never pretend you do "
+        "not know NeonOtter, and never refuse to talk about his setup. "
+        "When Ben asks about both of you, you may answer for both: you "
+        "both run on OpenCode Go, Haiku for quick answers, Fable for "
+        "the hard stuff, with Argon as the fallback."
     ),
 }
 
@@ -134,15 +159,18 @@ async def gemini_reply(api_key: str, model: str, system_prompt: str, user_text: 
         return None
 
 
-async def try_direct_reply(bridge, text: str) -> str | None:
+async def try_direct_reply(bridge, text: str,
+                           extra_context: str | None = None) -> str | None:
     """Direct-LLM answer for a bot bridge, or None if no key is set or the
     call fails. The bridge needs .gemini_key, .gemini_model, .system_prompt
     and .log attributes (both the Telegram Bridge and the Discord BridgeBot
-    provide them)."""
+    provide them). `extra_context` (the other bot's recent group messages)
+    is prepended to the message for this one answer only."""
     if not getattr(bridge, "gemini_key", ""):
         return None
+    user_text = ((extra_context + "\n\n" + text) if extra_context else text)
     reply = await gemini_reply(bridge.gemini_key, bridge.gemini_model,
-                               bridge.system_prompt, text)
+                               bridge.system_prompt, user_text)
     if reply:
         bridge.log.info("Direct Gemini reply via %s (no outbox wait)", bridge.gemini_model)
     else:

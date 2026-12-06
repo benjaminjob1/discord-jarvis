@@ -457,6 +457,117 @@ async def run_tests():
         check("oversize attachment: skipped with cap note",
               msg.channel.sent and "5 MB cap" in msg.channel.sent[0][0])
 
+        # --- 12b. Media fix (6 Dec 2026): the exact failing messages.
+        # "Image and video generation pls" used to fall through to
+        # Haiku chat; now the bot asks for a prompt, remembers the
+        # pending "both" request, and "whatever you want" invents a
+        # prompt and generates one image AND one video.
+        import botchat
+        import orchestrator
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        media.pollinations_generate_image = lambda *a, **k: b"\xff\xd8\xffJPEGFAKE"
+        media.gemini_generate_image = lambda *a, **k: b"\x89PNGFAKE"
+        media.generate_video = lambda *a, **k: b"\x00\x00\x00\x18ftypisomFAKEMP4"
+        orig_orch = bot.orchestrate
+        orig_direct_reply = bot.try_direct_reply
+
+        async def _fake_orch(*a, **k):
+            return {"action": "answer", "route": "chat_simple",
+                    "model": "claude-haiku-5-5", "via": "fast_path"}
+
+        async def _never_reached(bridge, text, **_kw):
+            return "This should never be reached."
+
+        bot.orchestrate = _fake_orch
+        bot.try_direct_reply = _never_reached
+        try:
+            msg = FakeMessage(FakeAuthor(), content="Jarvis, image and video generation pls",
+                              guild=FakeGuild())
+            await b.on_message(msg)
+            check("media 'Image and video generation pls' -> asks for a description, no chat",
+                  msg.channel.sent and "description" in (msg.channel.sent[0][0] or "").lower()
+                  and "This should never be reached" not in (msg.channel.sent[0][0] or ""))
+            pending = botchat.pending_media(bot.bridge_dir(), msg.channel.id)
+            check("media pending 'both' remembered",
+                  pending is not None and pending["kind"] == "both", str(pending))
+            msg2 = FakeMessage(FakeAuthor(), content="Jarvis, whatever you want, random even",
+                               guild=FakeGuild(), channel=msg.channel)
+            await b.on_message(msg2)
+            files = [f.filename for _, f in msg2.channel.sent if f is not None]
+            check("media pending 'both' + 'whatever you want' -> 1 image + 1 video",
+                  "image.jpg" in files and "video.mp4" in files, str(files))
+            check("media pending cleared after generation",
+                  botchat.pending_media(bot.bridge_dir(), msg.channel.id) is None)
+        finally:
+            bot.orchestrate = orig_orch
+            bot.try_direct_reply = orig_direct_reply
+            media.pollinations_generate_image = orig_poll
+            media.gemini_generate_image = orig_gen
+            media.generate_video = orig_vid
+
+        # --- 12c. Bare /image then a prompt; random image; video
+        # prompt; capability question (no generation); cancel.
+        b = make_bot(tmp)
+        b.gemini_key = "fake-key"
+        media.pollinations_generate_image = lambda *a, **k: b"\xff\xd8\xffJPEGFAKE"
+        media.gemini_generate_image = lambda *a, **k: b"\x89PNGFAKE"
+        media.generate_video = lambda *a, **k: b"\x00\x00\x00\x18ftypisomFAKEMP4"
+        bot.orchestrate = _fake_orch
+
+        async def _canned_yes(bridge, text, **_kw):
+            return "Yes, I can generate images and short videos — just ask!"
+        bot.try_direct_reply = _canned_yes
+        try:
+            msg = FakeMessage(FakeAuthor(), content="/image")
+            await b.on_message(msg)
+            check("media bare /image -> asks for a description",
+                  msg.channel.sent and "description" in (msg.channel.sent[0][0] or "").lower())
+            pending = botchat.pending_media(bot.bridge_dir(), msg.channel.id)
+            check("media pending 'image' remembered",
+                  pending is not None and pending["kind"] == "image", str(pending))
+            msg2 = FakeMessage(FakeAuthor(), content="a cyber-otter on the beach",
+                               channel=msg.channel)
+            await b.on_message(msg2)
+            check("media bare /image + prompt -> image file sent",
+                  any(f is not None and f.filename == "image.jpg" for _, f in msg2.channel.sent))
+            check("media pending cleared after prompt generation",
+                  botchat.pending_media(bot.bridge_dir(), msg.channel.id) is None)
+
+            msg3 = FakeMessage(FakeAuthor(), content="generate a random image")
+            await b.on_message(msg3)
+            check("media 'generate a random image' -> image file sent",
+                  any(f is not None and f.filename == "image.jpg" for _, f in msg3.channel.sent))
+            check("media random image used an invented prompt",
+                  any(p in inbox_text(tmp) for p in orchestrator.INVENTED_MEDIA_PROMPTS))
+
+            msg4 = FakeMessage(FakeAuthor(), content="make me a video of a cyber-otter surfing")
+            await b.on_message(msg4)
+            check("media 'make me a video of a cyber-otter surfing' -> video file sent",
+                  any(f is not None and f.filename == "video.mp4" for _, f in msg4.channel.sent))
+
+            msg5 = FakeMessage(FakeAuthor(), content="can you generate images?")
+            await b.on_message(msg5)
+            check("media capability question -> brief chat answer, no file",
+                  msg5.channel.sent and "Yes" in (msg5.channel.sent[0][0] or "")
+                  and all(f is None for _, f in msg5.channel.sent))
+
+            msg6 = FakeMessage(FakeAuthor(), content="/image")
+            await b.on_message(msg6)
+            check("media pending set again for cancel test",
+                  botchat.pending_media(bot.bridge_dir(), msg6.channel.id) is not None)
+            msg7 = FakeMessage(FakeAuthor(), content="never mind", channel=msg6.channel)
+            await b.on_message(msg7)
+            check("media cancel 'never mind' -> pending cleared, no file",
+                  botchat.pending_media(bot.bridge_dir(), msg6.channel.id) is None
+                  and all(f is None for _, f in msg7.channel.sent))
+        finally:
+            bot.orchestrate = orig_orch
+            bot.try_direct_reply = orig_direct_reply
+            media.pollinations_generate_image = orig_poll
+            media.gemini_generate_image = orig_gen
+            media.generate_video = orig_vid
+
     # --- 13. media.py pure bits: billing detection + parsers (no network) ---
     orig_urlopen = media.urllib.request.urlopen
 
@@ -477,8 +588,8 @@ async def run_tests():
     check("media: text parser joins parts",
           media._parse_text({"candidates": [{"content": {"parts": [
               {"text": "Hello "}, {"text": "there"}]}}]}) == "Hello there")
-    check("media: VOICE_IDS set",
-          media.VOICE_IDS["jarvis"] == "wDsJlOXPqcvIUKdLXjDs")
+    check("media: VOICE_IDS — Jarvis keeps the old voice",
+          media.VOICE_IDS == {"jarvis": "wDsJlOXPqcvIUKdLXjDs"})
     body, ctype = media._multipart_body({"model_id": "scribe_v2"}, "file",
                                         "audio.ogg", "audio/ogg", b"ABC")
     check("media: multipart body well-formed",

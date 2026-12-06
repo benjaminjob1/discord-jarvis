@@ -328,7 +328,8 @@ def describe_image(bridge, image_bytes: bytes, mime: str, prompt: str) -> str | 
 async def try_direct_reply(bridge, text: str, model: str | None = None,
                            strict: bool = False,
                            annotate: bool = True,
-                           suffix: str | None = None) -> str | None:
+                           suffix: str | None = None,
+                           extra_context: str | None = None) -> str | None:
     """Direct-LLM answer for a bot bridge, OpenCode first (Haiku/Fable/
     Argon per the orchestrator or a /model override), Gemini second, or
     None if neither works (caller falls back to the inbox relay). The
@@ -341,18 +342,24 @@ async def try_direct_reply(bridge, text: str, model: str | None = None,
     long, code-heavy or complex messages. `strict` disables the Fable
     -> Argon fallback (explicit /model fable). `suffix` is appended to
     the reply before the annotations (search results go here, so the
-    model tag stays the last line). When `annotate` is True (text
-    replies only — voice replies pass False so nothing is spoken or
-    shown in the /voice output), two one-line annotations may be
-    appended: the Fable no-credits note when the reply fell back from
-    Fable to Argon for missing Console credits (throttled to once per
-    hour per bot), and the model tag naming the model that actually
-    produced the answer (Haiku/Fable; Argon carries no tag)."""
+    model tag stays the last line). `extra_context` (the other bot's
+    recent group messages, from botchat.peer_context_text) is prepended
+    to the user's message for this one answer only — it never changes
+    routing (route_model still sees the raw text) and it never reaches
+    a DM answer. When `annotate` is True (text replies only — voice
+    replies pass False so nothing is spoken or shown in the /voice
+    output), two one-line annotations may be appended: the Fable
+    no-credits note when the reply fell back from Fable to Argon for
+    missing Console credits (throttled to once per hour per bot), and
+    the model tag naming the model that actually produced the answer
+    (Haiku/Fable; Argon carries no tag)."""
     if getattr(bridge, "opencode_key", ""):
         chosen = model or route_model(text)
+        user_text = ((extra_context + "\n\n" + text) if extra_context
+                     else text)
         reply, flag, actual = await opencode_chat(
             bridge.opencode_key, chosen,
-            bridge.system_prompt, text, bridge.opencode_session,
+            bridge.system_prompt, user_text, bridge.opencode_session,
             strict=strict)
         if reply:
             bridge.log.info("Direct OpenCode reply via %s (no outbox wait)",
@@ -367,7 +374,8 @@ async def try_direct_reply(bridge, text: str, model: str | None = None,
                     reply += "\n" + tag
             return reply
         bridge.log.warning("OpenCode direct reply failed; trying Gemini")
-    reply = await gemini_try_direct_reply(bridge, text)
+    reply = await gemini_try_direct_reply(
+        bridge, ((extra_context + "\n\n" + text) if extra_context else text))
     if reply is not None and suffix:
         reply += suffix
     return reply

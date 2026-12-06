@@ -103,6 +103,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 
 from routing import (ARGON_MODEL, CHEAP_MODEL, FABLE_MODEL,
@@ -200,6 +201,512 @@ def fast_path(text: str, context: dict | None) -> dict | None:
     return None
 
 
+# --- Smart addressing: unnamed group messages ---------------------------
+# Ben's rule (6 Dec 2026): naming neither bot no longer means silence.
+# A message that names one bot goes only to that bot, and "both of you"
+# goes to both — but a message naming neither is JUDGED (strong model,
+# Argon via Go — never Haiku for a judgment call, per the two-tier
+# rule): answer when it is clearly directed at the bots, stay silent
+# when it clearly is not, and when unsure stay silent. The judgment is
+# one short call, only for unnamed Ben group messages; messages that
+# name a bot, bot-chat control phrases, and pending fan-out
+# confirmations never reach it. A failed judgment (no key, call
+# failure, unparsable reply) means silence — fail closed.
+
+JUDGE_SYSTEM_PROMPT = (
+    "You decide whether Ben's message in a group chat is directed at "
+    "the AI assistant bots in the chat. Reply with ONLY a JSON object "
+    "(no other text): {\"directed\": true/false, \"confidence\": "
+    "0.0-1.0}. Directed (answer): a question to the group about the "
+    "bots or something they do (\"What are your usage btw\", \"what can "
+    "you do\"), a greeting to the group (\"I said hello\", \"hi guys\"), "
+    "a request for the bots (\"tell me a joke\", \"make me an image\"). "
+    "Not directed (stay silent): a message clearly about something "
+    "else, to another person, or needing no reply (\"I need to buy "
+    "milk\", \"ok\", \"lol\"). When unsure, directed false with low "
+    "confidence."
+)
+JUDGE_MIN_CONFIDENCE = 0.5
+
+
+def _extract_json(text: str) -> dict | None:
+    """Parse a JSON object out of a model reply (bare JSON, or JSON
+    embedded in prose / a fenced block). Returns the dict or None."""
+    if not text:
+        return None
+    raw = text.strip()
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        start = raw.find("{")
+        if start >= 0:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(raw[start:])
+            except (json.JSONDecodeError, ValueError):
+                data = None
+        else:
+            data = None
+    return data if isinstance(data, dict) else None
+
+
+def parse_judgment_response(text: str) -> dict | None:
+    """Parse a smart-addressing judgment reply into {"directed",
+    "confidence"}. Returns None when there is no usable JSON."""
+    data = _extract_json(text)
+    if data is None or "directed" not in data:
+        return None
+    try:
+        confidence = float(data.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "directed": bool(data.get("directed")),
+        "confidence": max(0.0, min(1.0, confidence)),
+    }
+
+
+async def judge_addressed(bridge, text: str) -> dict | None:
+    """Judge whether an unnamed Ben group message is directed at the
+    bots. Returns {"directed", "confidence"} or None (no key, call
+    failed, or unparsable — the caller stays silent). Never raises.
+    Uses Argon via Go directly: the judgment is tiny, Fable would
+    cost pay-as-you-go credits for it, and Haiku never makes judgment
+    calls."""
+    if not getattr(bridge, "opencode_key", ""):
+        return None
+    try:
+        reply, _flag, _actual = await opencode_chat(
+            bridge.opencode_key, ARGON_MODEL, JUDGE_SYSTEM_PROMPT,
+            f"Ben's message: {text}", bridge.opencode_session)
+    except Exception as exc:  # noqa: BLE001 - judgment failure -> silent
+        log.warning("Addressing judgment call failed: %s", exc)
+        return None
+    if not reply:
+        return None
+    verdict = parse_judgment_response(reply)
+    if verdict is None:
+        log.warning("Addressing judgment reply did not parse")
+    return verdict
+
+
+# --- Smart voice trigger: typed messages asking to hear it --------------
+# Ben's rule (6 Dec 2026): a typed message that asks the bot to SAY
+# something or TALK gets a voice reply + text by default; a normal
+# typed message stays text-only. The intent is JUDGED by the strong
+# model (Argon via Go — never Haiku for a judgment call, and never a
+# keyword list alone): "say hello" is asking to vocalise, "say what
+# you think about X" is asking for an opinion and stays text-only.
+# The keyword pre-screen below only decides whether the judgment call
+# is worth making; it never decides the answer. An explicit
+# /voicereply setting (voice/text/both) overrides the trigger in the
+# handler — the orchestrator only reports the intent. A failed
+# judgment (no key, call failure, unparsable reply) means text-only —
+# fail closed.
+
+VOICE_JUDGE_SYSTEM_PROMPT = (
+    "You decide whether Ben's typed message asks the AI assistant to "
+    "SPEAK out loud — to say something in its voice. Reply with ONLY "
+    "a JSON object (no other text): {\"wants_voice\": true/false, "
+    "\"confidence\": 0.0-1.0}. Wants voice (reply voice + text): he "
+    "asks the bot to say or speak something, or to talk — \"say "
+    "hello\", \"talk to me\", \"speak\", \"say that out loud\", \"use "
+    "your voice\", \"say it\". Text only: he asks for an opinion or "
+    "information that happens to use the word 'say' — \"say what you "
+    "think about VR\", \"tell me about the poll\" — or any normal "
+    "typed message. When unsure, wants_voice false with low "
+    "confidence."
+)
+VOICE_MIN_CONFIDENCE = 0.5
+
+# Cheap pre-screen for the voice judgment: words that plausibly ask
+# the bot to speak. Only gates whether the strong-model call runs.
+_VOICE_REQUEST_WORDS = (
+    "say", "speak", "talk", "voice", "aloud", "out loud", "sing",
+    "read it", "read this",
+)
+
+
+def looks_like_voice_request(text: str) -> bool:
+    """True when the message plausibly asks the bot to speak (so the
+    strong-model voice judgment is worth running). A keyword list
+    alone never decides — the judgment does."""
+    t = (text or "").lower()
+    return any(w in t for w in _VOICE_REQUEST_WORDS)
+
+
+def parse_voice_response(text: str) -> dict | None:
+    """Parse a smart-voice judgment reply into {"wants_voice",
+    "confidence"}. Returns None when there is no usable JSON."""
+    data = _extract_json(text)
+    if data is None or "wants_voice" not in data:
+        return None
+    try:
+        confidence = float(data.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "wants_voice": bool(data.get("wants_voice")),
+        "confidence": max(0.0, min(1.0, confidence)),
+    }
+
+
+async def judge_voice_intent(bridge, text: str) -> dict | None:
+    """Judge whether a typed message asks the bot to speak out loud.
+    Returns {"wants_voice", "confidence"} or None (no key, call
+    failed, or unparsable — the caller stays text-only). Never raises.
+    Uses Argon via Go directly: the judgment is tiny, Fable would
+    cost pay-as-you-go credits for it, and Haiku never makes judgment
+    calls."""
+    if not getattr(bridge, "opencode_key", ""):
+        return None
+    try:
+        reply, _flag, _actual = await opencode_chat(
+            bridge.opencode_key, ARGON_MODEL, VOICE_JUDGE_SYSTEM_PROMPT,
+            f"Ben's message: {text}", bridge.opencode_session)
+    except Exception as exc:  # noqa: BLE001 - judgment failure -> text
+        log.warning("Voice-intent judgment call failed: %s", exc)
+        return None
+    if not reply:
+        return None
+    verdict = parse_voice_response(reply)
+    if verdict is None:
+        log.warning("Voice-intent judgment reply did not parse")
+    return verdict
+
+
+async def apply_voice_intent(bridge, text: str, decision: dict) -> dict:
+    """Apply the smart voice trigger to a direct-answer decision
+    (route chat_simple / chat_hard / code, or "voice" from triage).
+    Handler routes (commands, forward_to_muse, voice notes) pass
+    through untouched. When the pre-screen matches, the strong model
+    judges the intent: wants_voice flips the route to "voice" (the
+    decision's model is kept — a cheap Haiku answer can still be
+    spoken). When triage said "voice" but the strong judge disagrees,
+    the route falls back to a strong direct answer (a hard question
+    never lands on Haiku by accident). Logs the verdict either way."""
+    route = decision.get("route")
+    if route not in ("chat_simple", "chat_hard", "code", "voice"):
+        return decision
+    if not looks_like_voice_request(text):
+        return decision
+    verdict = await judge_voice_intent(bridge, text)
+    if verdict is None:
+        return decision
+    if verdict["wants_voice"] and verdict["confidence"] >= VOICE_MIN_CONFIDENCE:
+        log.info("Smart voice trigger: wants voice (confidence %.2f) "
+                 "for %r — voice reply", verdict["confidence"], text[:60])
+        return {**decision, "route": "voice"}
+    log.info("Smart voice trigger: text only (confidence %.2f) for %r",
+             verdict["confidence"], text[:60])
+    if route == "voice":
+        return {**decision, "route": "chat_hard",
+                "model": strong_model()}
+    return decision
+
+
+# --- Media intent: image / video generation --------------------------
+# Ben's rule (6 Dec 2026): media requests were answered as chat
+# because IMAGE_TRIGGERS / VIDEO_TRIGGERS were exact phrases —
+# "Image and video generation pls" matched none of them, and the
+# fast path (<=60 chars -> Haiku) meant triage never even ran. Media
+# intent is now detected by MEANING, in two layers:
+#   1. detect_media_intent (deterministic, no model call): verbs +
+#      media nouns, "X generation", "/image" / "/video", "an image
+#      please". A capability QUESTION ("can you generate images?",
+#      no prompt subject) is NOT a request — it gets a chat answer.
+#      A bare request (no prompt subject) is "bare": the caller asks
+#      Ben for a prompt and remembers the pending request. A request
+#      whose only subject is "random" invents a prompt and generates.
+#   2. judge_media_intent (strong model, never Haiku): the safety net
+#      for phrasings the deterministic check misses. It runs inside
+#      orchestrate() when triage said chat_simple/chat_hard and the
+#      message contains a media word. A failed judgment means chat —
+#      fail closed.
+
+_MEDIA_IMAGE_RE = re.compile(
+    r"\b(images?|pics?|pictures?|photos?|drawings?|draw)\b")
+_MEDIA_VIDEO_RE = re.compile(r"\b(videos?|clips?|movies?|films?)\b")
+_MEDIA_VERB_RE = re.compile(
+    r"\b(generate|generating|make|making|create|creating|draw|drawing|"
+    r"render|rendering|produce|producing|paint|painting)\b")
+_MEDIA_WORD_RE = re.compile(
+    r"\b(images?|pics?|pictures?|photos?|videos?|clips?|movies?|"
+    r"films?|draw|paint|drawing)\b")
+# Words that carry no prompt subject: stripping them (and
+# punctuation) leaves the actual subject, if any.
+_MEDIA_RESIDUE_RE = re.compile(
+    r"\b(generate|generating|make|making|create|creating|draw|drawing|"
+    r"render|rendering|produce|producing|paint|painting|image|images|"
+    r"pic|pics|picture|pictures|photo|photos|video|videos|clip|clips|"
+    r"movie|movies|film|films|generation|please|pls|for|me|a|an|the|of|"
+    r"and|or|random|can|could|will|would|you|just|some|one|it|to|do|"
+    r"show|us)\b", re.IGNORECASE)
+_QUESTION_START_RE = re.compile(
+    r"^(can|could|do|does|is|are|will|would|should)\b")
+# Action verbs that mean the media word is NOT being generated
+# ("send me that image") — the "please" rule does not fire for them.
+_MEDIA_OTHER_VERB_RE = re.compile(
+    r"\b(send|show|find|get|open|share|post|upload|download|look)\b")
+
+
+def _media_residue(text: str) -> str:
+    """What is left of a media request once the request framing is
+    stripped: the prompt subject, if any ("" when there is none)."""
+    t = _MEDIA_RESIDUE_RE.sub(" ", text or "")
+    t = re.sub(r"[^\w\s-]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _media_kinds(low: str) -> tuple[bool, bool]:
+    """(mentions an image, mentions a video) in the lowercased text."""
+    return (bool(_MEDIA_IMAGE_RE.search(low)),
+            bool(_MEDIA_VIDEO_RE.search(low)))
+
+
+def _media_both(low: str) -> bool:
+    """True when the text asks for BOTH an image and a video: the two
+    media words joined by "and"/"or", or both "X generation" phrases.
+    (A media word inside the prompt subject — "an image of a video
+    game" — does not count.)"""
+    if ("image generation" in low and "video generation" in low):
+        return True
+    join = r"\b(and|or)\b"
+    return bool(
+        re.search(r"\bimages?\b.{0,14}" + join + r".{0,14}\bvideos?\b", low)
+        or re.search(r"\bvideos?\b.{0,14}" + join + r".{0,14}\bimages?\b",
+                     low))
+
+
+def is_capability_question(text: str) -> bool:
+    """True when the message asks ABOUT the capability ("can you
+    generate images?") rather than asking for a generation: no prompt
+    subject after the request framing, phrased as a question. Such a
+    message gets a chat answer, not a generation."""
+    if not text or not (text or "").strip():
+        return False
+    return (not _media_residue(text)
+            and bool(_QUESTION_START_RE.search(text.strip().lower())))
+
+
+def detect_media_intent(text: str) -> dict | None:
+    """Detect a media-generation request by meaning. Returns
+    {"kind": "image"|"video"|"both", "prompt": str|None,
+     "bare": bool, "random": bool} or None (not a request, or a
+    capability question). `prompt` is the text to generate from
+    (the whole message for plain-English requests, the rest of the
+    line for /image and /video); None when bare or random."""
+    if not text or not (text or "").strip():
+        return None
+    stripped = text.strip()
+    low = stripped.lower()
+    # /image and /video commands: the rest of the line is the prompt.
+    if low.startswith("/image"):
+        rest = stripped[len("/image"):].strip()
+        if not rest:
+            return {"kind": "image", "prompt": None, "bare": True,
+                    "random": False}
+        if is_open_prompt(rest):
+            return {"kind": "image", "prompt": None, "bare": False,
+                    "random": True}
+        return {"kind": "image", "prompt": rest, "bare": False,
+                "random": False}
+    if low.startswith("/video"):
+        rest = stripped[len("/video"):].strip()
+        if not rest:
+            return {"kind": "video", "prompt": None, "bare": True,
+                    "random": False}
+        if is_open_prompt(rest):
+            return {"kind": "video", "prompt": None, "bare": False,
+                    "random": True}
+        return {"kind": "video", "prompt": rest, "bare": False,
+                "random": False}
+    has_image, has_video = _media_kinds(low)
+    if not has_image and not has_video:
+        # "draw me a cat" / "paint me a cat": the verb alone carries it.
+        if low.startswith("draw me") or low.startswith("paint me"):
+            return {"kind": "image", "prompt": stripped, "bare": False,
+                    "random": False}
+        return None
+    has_verb = bool(_MEDIA_VERB_RE.search(low))
+    has_generation = "generation" in low
+    please = "please" in low or "pls" in low
+    please_request = (please and not _MEDIA_OTHER_VERB_RE.search(low))
+    is_request = ((has_verb or has_generation or please_request)
+                  and (has_image or has_video))
+    if not is_request:
+        return None
+    residue = _media_residue(stripped)
+    random = "random" in low.split()
+    if not residue:
+        # No prompt subject. A question about the capability ("can
+        # you generate images?") is a question, not a request.
+        if _QUESTION_START_RE.search(low):
+            return None
+        return {"kind": ("both" if _media_both(low)
+                         else "image" if has_image else "video"),
+                "prompt": None, "bare": not random, "random": random}
+    return {"kind": ("both" if _media_both(low)
+                     else "image" if has_image else "video"),
+            "prompt": stripped, "bare": False, "random": False}
+
+
+_OPEN_PROMPT_PHRASES = (
+    "whatever you want", "you pick", "you choose", "surprise me",
+    "up to you", "your choice", "i don't mind", "anything goes",
+    "dealer's choice", "dealers choice", "your call", "you decide",
+)
+_OPEN_PROMPT_WHOLE = {
+    "random", "anything", "whatever", "random even", "anything random",
+    "just random", "something random", "totally random",
+    "completely random",
+}
+
+
+def is_open_prompt(text: str) -> bool:
+    """True when Ben's message defers the prompt to the bot
+    ("whatever you want", "random", "anything", "you pick") — the
+    bot invents a prompt itself and generates. Only the whole
+    message counts: "a random cat" is a prompt, not a deferral."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"[^\w\s']", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if t in _OPEN_PROMPT_WHOLE:
+        return True
+    return any(p in t for p in _OPEN_PROMPT_PHRASES)
+
+
+_CANCEL_PROMPT_WORDS = {
+    "cancel", "never mind", "nevermind", "forget it", "don't bother",
+    "dont bother", "no thanks", "no thank you", "cancel that",
+    "forget about it", "no, never mind", "never mind that",
+}
+
+
+def is_cancel_prompt(text: str) -> bool:
+    """True when Ben's message cancels a pending request ("cancel",
+    "never mind", "forget it") instead of giving a prompt."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"[^\w\s']", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t in _CANCEL_PROMPT_WORDS or t.startswith("cancel ")
+
+
+# Fun prompts the bot invents when Ben says "whatever" / "random".
+# All dark-navy-cyber-otter flavoured (Ben's fursona), varied settings.
+INVENTED_MEDIA_PROMPTS = (
+    "a dark navy cyber-otter surfing a neon wave at sunset",
+    "a dark navy cyber-otter astronaut floating above a ringed planet",
+    "a dark navy cyber-otter DJ in a VR club, lasers and vinyl",
+    "a dark navy cyber-otter chef flipping pancakes in zero gravity",
+    "a dark navy cyber-otter riding a vintage motorcycle through Marseille",
+    "a dark navy cyber-otter wizard casting a glowing spell in a library",
+    "a dark navy cyber-otter in a tiny submarine exploring a coral reef",
+    "a dark navy cyber-otter snowboarding down a mountain of glowing powder",
+    "a dark navy cyber-otter detective in a rainy neon city",
+    "a dark navy cyber-otter gardener tending a garden of luminous mushrooms",
+)
+
+
+def invent_media_prompt() -> str:
+    """Pick one invented prompt for a "whatever" / "random" request."""
+    return random.choice(INVENTED_MEDIA_PROMPTS)
+
+
+MEDIA_JUDGE_SYSTEM_PROMPT = (
+    "You decide whether Ben's message mainly asks the AI assistant to "
+    "GENERATE an image or a video. Reply with ONLY a JSON object (no "
+    "other text): {\"kind\": \"image\"/\"video\"/\"both\"/\"none\", "
+    "\"confidence\": 0.0-1.0}. Generate (image/video/both): his main "
+    "ask is a new image or video — \"paint me a cyber-otter\", \"I "
+    "want a picture of the moon\", \"make something visual\". None: "
+    "he asks ABOUT the capability (\"can you generate images?\"), "
+    "mentions an image or video in passing, or wants an existing one "
+    "sent or shown (\"send me that photo\"). When unsure, kind none "
+    "with low confidence."
+)
+MEDIA_MIN_CONFIDENCE = 0.5
+
+
+def looks_like_media_request(text: str) -> bool:
+    """True when the message contains a media word (so the
+    strong-model media judgment is worth running). A keyword list
+    alone never decides — the judgment does."""
+    return bool(_MEDIA_WORD_RE.search((text or "").lower()))
+
+
+def parse_media_response(text: str) -> dict | None:
+    """Parse a media-intent judgment reply into {"kind",
+    "confidence"}. Returns None when there is no usable JSON."""
+    data = _extract_json(text)
+    if data is None or "kind" not in data:
+        return None
+    kind = str(data.get("kind") or "").strip().lower()
+    if kind not in ("image", "video", "both", "none"):
+        return None
+    try:
+        confidence = float(data.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "kind": kind,
+        "confidence": max(0.0, min(1.0, confidence)),
+    }
+
+
+async def judge_media_intent(bridge, text: str) -> dict | None:
+    """Judge whether a message mainly asks to GENERATE an image or
+    video. Returns {"kind", "confidence"} or None (no key, call
+    failed, or unparsable — the caller answers as chat). Never raises.
+    Uses Argon via Go directly: the judgment is tiny, Fable would
+    cost pay-as-you-go credits for it, and Haiku never makes judgment
+    calls."""
+    if not getattr(bridge, "opencode_key", ""):
+        return None
+    try:
+        reply, _flag, _actual = await opencode_chat(
+            bridge.opencode_key, ARGON_MODEL, MEDIA_JUDGE_SYSTEM_PROMPT,
+            f"Ben's message: {text}", bridge.opencode_session)
+    except Exception as exc:  # noqa: BLE001 - judgment failure -> chat
+        log.warning("Media-intent judgment call failed: %s", exc)
+        return None
+    if not reply:
+        return None
+    verdict = parse_media_response(reply)
+    if verdict is None:
+        log.warning("Media-intent judgment reply did not parse")
+    return verdict
+
+
+async def apply_media_intent(bridge, text: str, decision: dict) -> dict:
+    """Apply the media safety net to a direct-answer decision (route
+    chat_simple / chat_hard only). When the message contains a media
+    word, the strong model judges whether its main ask is to GENERATE
+    an image or video; a confident yes reroutes it to generation
+    ("both" rides as media_kind on an image route — the caller runs
+    both handlers). A failed or negative judgment leaves the decision
+    untouched. Handler routes pass through unchanged."""
+    route = decision.get("route")
+    if route not in ("chat_simple", "chat_hard"):
+        return decision
+    if not looks_like_media_request(text):
+        return decision
+    media = await judge_media_intent(bridge, text)
+    if (media is not None and media["kind"] in ("image", "video", "both")
+            and media["confidence"] >= MEDIA_MIN_CONFIDENCE):
+        log.info("Media intent: %s (confidence %.2f) for %r — "
+                 "routing to generation", media["kind"],
+                 media["confidence"], text[:60])
+        out = {**decision,
+               "route": ("video" if media["kind"] == "video" else "image"),
+               "model": None, "via": "tier2"}
+        if media["kind"] == "both":
+            out["media_kind"] = "both"
+        return out
+    log.info("Media intent: none (confidence %.2f) for %r — chat",
+             media["confidence"] if media else 0.0, text[:60])
+    return decision
+
+
 # --- Tier 1: Haiku classification only ---------------------------------
 
 def parse_triage_response(text: str) -> dict | None:
@@ -244,7 +751,10 @@ TRIAGE_SYSTEM_PROMPT = (
     "questions), chat_hard (long, complex or reasoning questions), "
     "code (writing, debugging or explaining code), image (Ben wants an "
     "image generated), video (Ben wants a video generated), voice (Ben "
-    "wants a voice reply), search (Ben wants a web search), "
+    "wants a voice reply — he asks the bot to SAY something out loud, "
+    "e.g. 'say hello', 'talk to me', 'say that out loud'; NOT when he "
+    "asks for an opinion, e.g. 'say what you think about X' — that is "
+    "chat_simple or chat_hard), search (Ben wants a web search), "
     "forward_to_muse (Ben is asking to pass something on to Muse, the "
     "main assistant — e.g. 'tell Muse...'). confidence: how sure you "
     "are (0-1); below 0.5 the orchestrator defaults to the strong "
@@ -425,6 +935,8 @@ async def orchestrate(bridge, text: str, context: dict | None = None,
        "reason": the fan-out reason (fan_out / confirm_fan_out only),
        "confirm_question": the strong model's confirmation question
          (confirm_fan_out only, may be ""),
+       "media_kind": "both" when the media judgment says image AND
+         video (route is "image"; the caller runs both handlers),
        "via": "override"|"fast_path"|"tier1"|"tier2"|"default"}
     Order: /model override, then fast paths, then the tier-1 Haiku
     classification, then — for triaged chat_hard/code only — the
@@ -434,13 +946,15 @@ async def orchestrate(bridge, text: str, context: dict | None = None,
     warranted; when tier 2 is not certain about it, the action is
     "confirm_fan_out" (ask Ben first) instead of "fan_out"."""
     if model_override:
-        return {"action": "answer",
-                "route": ("chat_simple" if model_override == CHEAP_MODEL
-                          else "chat_hard"),
-                "model": model_override, "via": "override"}
+        return await apply_voice_intent(bridge, text, {
+            "action": "answer",
+            "route": ("chat_simple" if model_override == CHEAP_MODEL
+                      else "chat_hard"),
+            "model": model_override, "via": "override"})
     decision = fast_path(text, context)
     if decision is not None:
-        return decision
+        decision = await apply_voice_intent(bridge, text, decision)
+        return await apply_media_intent(bridge, text, decision)
     fn = triage_fn or triage_via_go
     try:
         triage = await fn(bridge, text, context)
@@ -450,6 +964,26 @@ async def orchestrate(bridge, text: str, context: dict | None = None,
     if triage is None or triage.get("confidence", 0) < UNCERTAIN_CONFIDENCE:
         return _strong_default("default")
     route = triage["route"]
+    # Smart voice trigger: triage may have said "voice" (Haiku's
+    # guess) or a chat route for a message asking to hear it — the
+    # strong model confirms either way before the route is used.
+    checked = await apply_voice_intent(bridge, text, {
+        "action": "answer", "route": route, "model": None,
+        "via": "tier1"})
+    route = checked["route"]
+    if route == "voice":
+        return {"action": "answer", "route": route, "model": None,
+                "via": "tier1"}
+    # Media safety net: triage (Haiku) can miss a generation request
+    # the deterministic check missed too ("paint me a cyber-otter").
+    # The strong model judges it — never Haiku for a judgment call.
+    if route in ("chat_simple", "chat_hard"):
+        checked = await apply_media_intent(bridge, text, {
+            "action": "answer", "route": route, "model": None,
+            "via": "tier1"})
+        if checked["route"] in ("image", "video"):
+            return checked
+        route = checked["route"]
     if route == "chat_simple":
         # Tier 1 answers simple messages directly.
         return {"action": "answer", "route": route, "model": CHEAP_MODEL,
@@ -643,11 +1177,15 @@ async def _run_worker(bridge, part: dict, depth: int) -> dict:
             "model": actual or part["model"], "text": reply, "flag": flag}
 
 
-async def _combine(bridge, text: str, leaves: list[dict]) -> tuple[str | None, str | None, str | None]:
+async def _combine(bridge, text: str, leaves: list[dict],
+                   peer_context: str | None = None
+                   ) -> tuple[str | None, str | None, str | None]:
     """Combine the leaf results into one reply (strong model, with
     the Fable -> Argon fallback). Returns (combined, flag, combiner).
     Falls back to joining the leaves with headers when the combine
-    call fails."""
+    call fails. `peer_context` (the other bot's recent group messages)
+    is prepended so the combined answer can use what the other bot
+    actually said."""
     combine_prompt = (
         "Combine the results below into one concise reply to Ben. "
         f"Original request: {text}\n"
@@ -657,6 +1195,8 @@ async def _combine(bridge, text: str, leaves: list[dict]) -> tuple[str | None, s
           "sentences per part unless more is genuinely needed). Do not "
           "mention that sub-agents were used."
     )
+    if peer_context:
+        combine_prompt = peer_context + "\n\n" + combine_prompt
     combined, flag, actual = await opencode_chat(
         bridge.opencode_key, strong_model(), bridge.system_prompt,
         combine_prompt, bridge.opencode_session)
@@ -668,7 +1208,8 @@ async def _combine(bridge, text: str, leaves: list[dict]) -> tuple[str | None, s
 
 async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
                       workers_used: int = 0,
-                      on_progress=None) -> dict:
+                      on_progress=None,
+                      peer_context: str | None = None) -> dict:
     """Run a fan-out level: each part gets its own worker call, in
     parallel (at most 3 per parent), then the strong model combines
     the leaf results into one reply. Workers may themselves split
@@ -744,7 +1285,7 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
                 await on_progress([dict(n) for n in nodes])
             sub = await run_fan_out(
                 bridge, text, proposal["parts"], depth + 1,
-                workers_used, on_progress)
+                workers_used, on_progress, peer_context)
             workers_used = sub["workers_used"]
             if sub.get("no_credits"):
                 no_credits = True
@@ -767,7 +1308,8 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
         return {"text": None, "nodes": nodes, "no_credits": no_credits,
                 "combiner": None, "workers_used": workers_used,
                 "needs_confirmation": None}
-    combined, flag, actual = await _combine(bridge, text, leaves)
+    combined, flag, actual = await _combine(bridge, text, leaves,
+                                            peer_context)
     if flag == "no_credits":
         no_credits = True
     return {"text": combined, "nodes": nodes, "leaves": leaves,
@@ -775,7 +1317,8 @@ async def run_fan_out(bridge, text: str, parts: list[dict], depth: int = 1,
             "workers_used": workers_used, "needs_confirmation": None}
 
 
-async def resume_fan_out(bridge, pending: dict, confirmed: bool) -> dict:
+async def resume_fan_out(bridge, pending: dict, confirmed: bool,
+                         peer_context: str | None = None) -> dict:
     """Resume a fan-out held at a nested confirmation gate. `pending`
     is the entry from pending_fanout_entry (with "nested" set to the
     needs_confirmation payload from run_fan_out). On "yes" the
@@ -794,7 +1337,7 @@ async def resume_fan_out(bridge, pending: dict, confirmed: bool) -> dict:
     if confirmed:
         sub = await run_fan_out(
             bridge, text, proposal["parts"], nested["depth"] + 1,
-            nested["workers_used"])
+            nested["workers_used"], peer_context=peer_context)
         if sub.get("no_credits"):
             no_credits = True
         # The parent node is the last node added for this level.
@@ -820,7 +1363,8 @@ async def resume_fan_out(bridge, pending: dict, confirmed: bool) -> dict:
         return {"text": None, "nodes": nodes, "no_credits": no_credits,
                 "combiner": None, "workers_used": workers_used,
                 "needs_confirmation": None}
-    combined, flag, actual = await _combine(bridge, text, leaves)
+    combined, flag, actual = await _combine(bridge, text, leaves,
+                                            peer_context)
     if flag == "no_credits":
         no_credits = True
     return {"text": combined, "nodes": nodes, "leaves": leaves,

@@ -5,7 +5,7 @@ Voice notes and photos in DMs / @mentions, image generation, and speaking
 direct-LLM replies into a voice channel.
 
   - TTS and STT go through ElevenLabs, using the same key as the
-    Jarvis phone agent (custom.elevenlabs credential, via the
+    phone agent (custom.elevenlabs credential, via the
     surrogate mechanism — see ~/workspace/custom-connectors/custom.elevenlabs/
     bin/elevenlabs.py). No new account, no new key.
   - Image description and image generation go through the Gemini API
@@ -49,7 +49,8 @@ import uuid
 
 log = logging.getLogger("media")
 
-# This bot speaks with the same voice as the Jarvis phone agent.
+# ElevenLabs TTS voice for this bot (Ben, 6 Dec 2026): Jarvis keeps
+# the voice it used before.
 VOICE_IDS = {
     "jarvis": "wDsJlOXPqcvIUKdLXjDs",
 }

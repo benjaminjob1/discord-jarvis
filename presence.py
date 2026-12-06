@@ -33,6 +33,35 @@ MAX_NAMES_LISTED = 20
 
 # ---------------------------------------------------------------- activities
 
+def game_description(member) -> str | None:
+    """The member's REAL game as a short description ("playing X"), or
+    None when they are not playing a game.
+
+    Only a Game activity, or a generic Activity whose type is playing,
+    counts — and never an activity named "Custom Status" (Discord
+    reports Ben's custom status as an activity literally named that,
+    and the greeter used to greet him about it as if it were a game).
+    Listening, watching, streaming and competing are not games, and
+    neither is a custom status, however it arrives. Duck-typed like
+    describe_activity, so test fakes work too."""
+    activities = list(getattr(member, "activities", None) or [])
+    if not activities and getattr(member, "activity", None) is not None:
+        activities = [member.activity]
+    for act in activities:
+        name = (getattr(act, "name", "") or "").strip()
+        if not name or name.lower() == "custom status":
+            continue
+        kind = type(act).__name__
+        if kind == "Game":
+            return f"playing {name}"
+        if kind in ("Spotify", "Streaming", "CustomActivity"):
+            continue
+        act_type = str(getattr(act, "type", "") or "").lower()
+        if "playing" in act_type:
+            return f"playing {name}"
+    return None
+
+
 def describe_activity(member) -> str | None:
     """Short plain-English description of what a member is doing, or None.
 
@@ -306,14 +335,26 @@ _GREET_LINES = {
 }
 
 
+# A game greeting that would fire within this long of an "online"
+# greeting is the same arrival, not a new event: Discord sends the
+# status change and the activity change as separate presence updates,
+# so coming online with a game already active used to greet twice
+# (once "online", once for the game). Suppress the second one.
+SUPPRESS_GAME_AFTER_ONLINE_SECONDS = 120
+
+
 class PresenceGreeter:
     """Decides when a presence change deserves a greeting. Ben only, and
     at most once per cooldown window per activity, so a game session is
-    greeted once and coming online is greeted at most hourly."""
+    greeted once and coming online is greeted at most hourly. Only a
+    REAL game is ever greeted (see game_description): a custom status
+    or a listening/watching/streaming/competing activity never is, and
+    coming online with a game active gets ONE greeting, not two."""
 
     def __init__(self, cooldown_seconds: int = GREET_COOLDOWN_SECONDS) -> None:
         self.cooldown_seconds = cooldown_seconds
         self._last_greeted: dict[str, float] = {}
+        self._last_online_at: float | None = None
 
     def _due(self, key: str, now: float) -> bool:
         last = self._last_greeted.get(key)
@@ -335,16 +376,25 @@ class PresenceGreeter:
             key = f"{ben_id}:online"
             if self._due(key, now):
                 self._last_greeted[key] = now
+                self._last_online_at = now
                 return ("online", None)
             return None
-        # New activity while already online — greet once per activity.
-        before_activity = describe_activity(before) if before is not None else None
-        after_activity = describe_activity(after)
-        if after_activity and after_activity != before_activity:
-            key = f"{ben_id}:activity:{after_activity}"
+        # New game while already online — greet once per game. Any
+        # other activity (custom status, listening, watching,
+        # streaming, competing) never greets, and a game that starts
+        # within moments of coming online is the same arrival as
+        # the online greeting, so it stays silent too.
+        before_game = game_description(before) if before is not None else None
+        after_game = game_description(after)
+        if after_game and after_game != before_game:
+            if (self._last_online_at is not None
+                    and now - self._last_online_at
+                    < SUPPRESS_GAME_AFTER_ONLINE_SECONDS):
+                return None
+            key = f"{ben_id}:activity:{after_game}"
             if self._due(key, now):
                 self._last_greeted[key] = now
-                return ("game", after_activity)
+                return ("game", after_game)
         return None
 
     @staticmethod

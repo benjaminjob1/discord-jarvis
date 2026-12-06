@@ -17,8 +17,13 @@ import opencode
 import orchestrator
 from orchestrator import (
     INTERIM_SUFFIX, MAX_FANOUT_DEPTH, MAX_WORKERS_TOTAL,
-    format_fanout_confirmation, format_fanout_tree, orchestrate,
-    parse_confirmation, parse_planner_response, parse_triage_response,
+    apply_media_intent, apply_voice_intent, detect_media_intent,
+    format_fanout_confirmation, format_fanout_tree, invent_media_prompt,
+    is_cancel_prompt, is_capability_question, is_open_prompt,
+    judge_addressed, judge_media_intent, judge_voice_intent,
+    looks_like_media_request, looks_like_voice_request, orchestrate,
+    parse_confirmation, parse_judgment_response, parse_media_response,
+    parse_planner_response, parse_triage_response, parse_voice_response,
     parse_worker_reply, plan_fan_out, run_fan_out, resume_fan_out,
 )
 from routing import (ARGON_MODEL, CHEAP_MODEL, FABLE_MODEL, strong_model)
@@ -32,7 +37,7 @@ def make_bridge(**overrides):
         opencode_session="ses_test",
         system_prompt="You are a test bot.",
         log=log,
-        bot_name="neonotter",
+        bot_name="jarvis",
         fable_note=None,
         fanout_confirm_template=None,
     )
@@ -747,6 +752,356 @@ class FanOutTests(unittest.TestCase):
 
     def test_interim_suffix_constant(self):
         self.assertIn("update", INTERIM_SUFFIX)
+
+
+class JudgeTests(unittest.TestCase):
+    """Smart addressing: the strong model judges whether an unnamed
+    Ben group message is directed at the bots."""
+
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def test_parse_judgment_response(self):
+        self.assertEqual(
+            parse_judgment_response('{"directed": true, "confidence": 0.9}'),
+            {"directed": True, "confidence": 0.9})
+        self.assertEqual(
+            parse_judgment_response(
+                'prefix {"directed": false, "confidence": 0.2} suffix'),
+            {"directed": False, "confidence": 0.2})
+        self.assertEqual(
+            parse_judgment_response('{"directed": true, "confidence": 2}'),
+            {"directed": True, "confidence": 1.0})
+        self.assertIsNone(parse_judgment_response("no json here"))
+        self.assertIsNone(parse_judgment_response(""))
+
+    def test_judge_addressed_uses_argon_and_parses(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"directed": true, "confidence": 0.8}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            verdict = self.run_async(
+                judge_addressed(bridge, "what are your usage btw"))
+        self.assertEqual(verdict, {"directed": True, "confidence": 0.8})
+
+    def test_judge_addressed_no_key_returns_none(self):
+        bridge = make_bridge(opencode_key="")
+        self.assertIsNone(self.run_async(judge_addressed(bridge, "hello")))
+
+    def test_judge_addressed_unparsable_returns_none(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            "not json", None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            self.assertIsNone(self.run_async(
+                judge_addressed(bridge, "hello")))
+
+
+class VoiceIntentTests(unittest.TestCase):
+    """Smart voice trigger: a typed message asking the bot to speak
+    gets voice+text; asking for an opinion stays text-only. The
+    judgment is the strong model (Argon via Go), never Haiku and
+    never the keyword pre-screen alone."""
+
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def test_parse_voice_response(self):
+        self.assertEqual(
+            parse_voice_response('{"wants_voice": true, "confidence": 0.9}'),
+            {"wants_voice": True, "confidence": 0.9})
+        self.assertIsNone(parse_voice_response('{"directed": true}'))
+        self.assertIsNone(parse_voice_response("nope"))
+
+    def test_looks_like_voice_request(self):
+        self.assertTrue(looks_like_voice_request("say hello"))
+        self.assertTrue(looks_like_voice_request("talk to me"))
+        self.assertTrue(looks_like_voice_request("say what you think about VR"))
+        self.assertFalse(looks_like_voice_request("tell me about the poll"))
+        self.assertFalse(looks_like_voice_request("what time is VR?"))
+
+    def test_judge_voice_intent(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": true, "confidence": 0.95}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            verdict = self.run_async(judge_voice_intent(bridge, "say hello"))
+        self.assertEqual(verdict, {"wants_voice": True, "confidence": 0.95})
+
+    def test_apply_voice_intent_flips_to_voice(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "fast_path"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": true, "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_voice_intent(bridge, "say hello", decision))
+        self.assertEqual(out["route"], "voice")
+        self.assertEqual(out["model"], CHEAP_MODEL)  # cheap answer, spoken
+
+    def test_apply_voice_intent_opinion_stays_text(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "fast_path"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": false, "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_voice_intent(bridge, "say what you think about VR",
+                                   decision))
+        self.assertEqual(out["route"], "chat_simple")
+
+    def test_apply_voice_intent_no_prescreen_no_call(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "fast_path"}
+        calls = []
+
+        async def counting(*a, **k):
+            calls.append(a)
+            return (None, None, None)
+
+        with mock.patch.object(orchestrator, "opencode_chat", counting):
+            out = self.run_async(
+                apply_voice_intent(bridge, "tell me about the poll",
+                                   decision))
+        self.assertEqual(out["route"], "chat_simple")
+        self.assertEqual(calls, [])
+
+    def test_apply_voice_intent_triage_voice_declined_falls_back_strong(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "voice", "model": None,
+                    "via": "tier1"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": false, "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_voice_intent(bridge, "say what you think about VR",
+                                   decision))
+        self.assertEqual(out["route"], "chat_hard")
+        self.assertEqual(out["model"], strong_model())
+
+    def test_orchestrate_say_hello_goes_voice(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": true, "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            d = self.run_async(orchestrate(bridge, "say hello", {}))
+        self.assertEqual(d["route"], "voice")
+
+    def test_orchestrate_say_what_you_think_stays_text(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"wants_voice": false, "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            d = self.run_async(
+                orchestrate(bridge, "say what you think about VR", {}))
+        self.assertEqual(d["route"], "chat_simple")
+
+
+class MediaIntentTests(unittest.TestCase):
+    """Media intent (6 Dec 2026 fix): generation requests are detected
+    by meaning, not exact phrases — the exact-phrase triggers missed
+    "Image and video generation pls" entirely and Haiku chatted
+    instead. The strong model (Argon via Go) is the safety net for
+    phrasings the deterministic check misses; Haiku never judges."""
+
+    def run_async(self, coro):
+        return asyncio.run(coro)
+
+    def test_detect_media_intent_failing_messages(self):
+        # The exact messages Ben sent that got Haiku chat instead.
+        self.assertEqual(
+            detect_media_intent("Image and video generation pls"),
+            {"kind": "both", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("Video and image generation"),
+            {"kind": "both", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("Image and video generation"),
+            {"kind": "both", "prompt": None, "bare": True, "random": False})
+
+    def test_detect_media_intent_requests(self):
+        self.assertEqual(
+            detect_media_intent("generate a random image"),
+            {"kind": "image", "prompt": None, "bare": False, "random": True})
+        self.assertEqual(
+            detect_media_intent("generate a random video"),
+            {"kind": "video", "prompt": None, "bare": False, "random": True})
+        intent = detect_media_intent(
+            "make me a video of a cyber-otter surfing")
+        self.assertEqual(intent["kind"], "video")
+        self.assertFalse(intent["bare"])
+        self.assertEqual(intent["prompt"],
+                         "make me a video of a cyber-otter surfing")
+        self.assertEqual(
+            detect_media_intent("generate an image or video"),
+            {"kind": "both", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("an image please"),
+            {"kind": "image", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("a video please"),
+            {"kind": "video", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("make an image"),
+            {"kind": "image", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("draw me a cat")["kind"], "image")
+        self.assertEqual(
+            detect_media_intent("/image a cyber-otter"),
+            {"kind": "image", "prompt": "a cyber-otter", "bare": False,
+             "random": False})
+        self.assertEqual(
+            detect_media_intent("/image"),
+            {"kind": "image", "prompt": None, "bare": True, "random": False})
+        self.assertEqual(
+            detect_media_intent("/video"),
+            {"kind": "video", "prompt": None, "bare": True, "random": False})
+
+    def test_detect_media_intent_not_requests(self):
+        # Capability questions get a chat answer, not a generation.
+        self.assertIsNone(detect_media_intent("can you generate images?"))
+        self.assertIsNone(detect_media_intent("can you generate images and videos?"))
+        self.assertIsNone(detect_media_intent("hello, how are you?"))
+        self.assertIsNone(detect_media_intent("send me that image"))
+        self.assertIsNone(detect_media_intent("what time is VR?"))
+        # A capability question WITH a subject is a request.
+        self.assertEqual(
+            detect_media_intent("can you generate an image of a cat?")["kind"],
+            "image")
+
+    def test_is_open_prompt(self):
+        for text in ("Whatever you want, random even", "random",
+                     "anything", "whatever", "you pick", "surprise me",
+                     "up to you", "random even"):
+            self.assertTrue(is_open_prompt(text), text)
+        for text in ("a random cat", "a cyber-otter", "make me a video"):
+            self.assertFalse(is_open_prompt(text), text)
+
+    def test_is_cancel_prompt(self):
+        for text in ("never mind", "cancel", "forget it", "no thanks"):
+            self.assertTrue(is_cancel_prompt(text), text)
+        self.assertFalse(is_cancel_prompt("a cyber-otter"))
+
+    def test_is_capability_question(self):
+        self.assertTrue(is_capability_question("can you generate images?"))
+        self.assertFalse(is_capability_question("generate an image?"))
+        self.assertFalse(
+            is_capability_question("can you generate an image of a cat?"))
+
+    def test_invent_media_prompt(self):
+        prompt = invent_media_prompt()
+        self.assertIn(prompt, orchestrator.INVENTED_MEDIA_PROMPTS)
+        self.assertIn("cyber-otter", prompt)
+
+    def test_parse_media_response(self):
+        self.assertEqual(
+            parse_media_response('{"kind": "both", "confidence": 0.8}'),
+            {"kind": "both", "confidence": 0.8})
+        self.assertEqual(
+            parse_media_response('{"kind": "image", "confidence": 2}'),
+            {"kind": "image", "confidence": 1.0})
+        self.assertIsNone(parse_media_response('{"kind": "song"}'))
+        self.assertIsNone(parse_media_response("no json"))
+
+    def test_judge_media_intent_uses_argon(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "image", "confidence": 0.85}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            verdict = self.run_async(
+                judge_media_intent(bridge, "paint me a cyber-otter"))
+        self.assertEqual(verdict, {"kind": "image", "confidence": 0.85})
+
+    def test_apply_media_intent_flips_to_image(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "tier1"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "image", "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_media_intent(bridge, "paint me a cyber-otter", decision))
+        self.assertEqual(out["route"], "image")
+        self.assertIsNone(out["model"])
+
+    def test_apply_media_intent_both_sets_media_kind(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "tier1"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "both", "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_media_intent(bridge, "make something visual, image and video",
+                                   decision))
+        self.assertEqual(out["route"], "image")
+        self.assertEqual(out.get("media_kind"), "both")
+
+    def test_apply_media_intent_none_stays_chat(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "tier1"}
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "none", "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            out = self.run_async(
+                apply_media_intent(bridge, "can you generate images?",
+                                   decision))
+        self.assertEqual(out["route"], "chat_simple")
+
+    def test_apply_media_intent_no_prescreen_no_call(self):
+        bridge = make_bridge()
+        decision = {"action": "answer", "route": "chat_simple",
+                    "model": CHEAP_MODEL, "via": "tier1"}
+        calls = []
+
+        async def counting(*a, **k):
+            calls.append(a)
+            return (None, None, None)
+
+        with mock.patch.object(orchestrator, "opencode_chat", counting):
+            out = self.run_async(
+                apply_media_intent(bridge, "tell me about the poll",
+                                   decision))
+        self.assertEqual(out["route"], "chat_simple")
+        self.assertEqual(calls, [])
+
+    def test_orchestrate_short_media_request_routes_image(self):
+        # Short messages hit the fast path (Haiku chat_simple) — the
+        # media safety net must still catch them.
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "image", "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            d = self.run_async(
+                orchestrate(bridge, "paint me a cyber-otter", {}))
+        self.assertEqual(d["route"], "image")
+
+    def test_orchestrate_capability_question_stays_chat(self):
+        bridge = make_bridge()
+        replies = {(ARGON_MODEL, "Ben's message:"): (
+            '{"kind": "none", "confidence": 0.9}', None, ARGON_MODEL)}
+        with mock.patch.object(orchestrator, "opencode_chat",
+                               _stub_chat(replies)):
+            d = self.run_async(
+                orchestrate(bridge, "can you generate images?", {}))
+        self.assertEqual(d["route"], "chat_simple")
 
 
 if __name__ == "__main__":
