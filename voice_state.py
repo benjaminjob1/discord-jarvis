@@ -15,6 +15,7 @@ State file (voice-state.json), keyed by voice channel id:
         "floor": {"holder": "jarvis" | None, "since": ts},
         "active_partner": "otherbot" | "jarvis" | "both" | None,
         "peer_exchanges": 0,
+        "peer_response_texts": [{"text": "...", "ts": 0.0}, ...],
     }}}
 
 - sessions: live ConvAI sessions in the channel, with heartbeats.
@@ -55,6 +56,7 @@ docstrings, so the per-bot scrub renames consistently (the same
 from __future__ import annotations
 
 import contextlib
+import difflib
 import fcntl
 import json
 import os
@@ -90,6 +92,28 @@ MAX_PEER_EXCHANGES = 4
 # not a one-way ratchet that stays tripped for the rest of the
 # session — or into the next one.
 PEER_EXCHANGE_WINDOW_SECONDS = 60.0
+# Same-content repeat cap (6 Dec 2026, repeat-cap fix — Ben's rule:
+# the bot-to-bot back-and-forth should CONTINUE, but the same line
+# must not repeat more than 2-3 times). A peer-triggered response
+# whose normalized text already appears this many times among the
+# recent peer responses is suppressed (the 3rd occurrence): the
+# exchange cap above limits RATE, not repetition, and the bots fall
+# back to ~6 stock standby lines when Ben is silent, so a rate cap
+# alone never stops the loop. Repeats are tracked per session in
+# voice-state.json (peer_response_texts), like peer_exchange_times.
+MAX_PEER_REPEATS = 2
+# Repeat history window: a line may come back after this long
+# without counting as a repeat.
+PEER_REPEAT_WINDOW_SECONDS = 300.0
+# Near-duplicate threshold for the repeat cap (difflib ratio on the
+# normalized text, vs any of the last PEER_REPEAT_RECENT peer
+# responses). Garbled peer audio doubles words, so normalization
+# must collapse stutter first — see normalize_peer_text.
+PEER_REPEAT_SIMILARITY = 0.85
+PEER_REPEAT_RECENT = 4
+# Most peer-response texts kept per channel (a bound on the state
+# file, not a behaviour: the window prunes first).
+PEER_RESPONSE_HISTORY_MAX = 50
 # How long a response may sit in the gated buffer waiting for the
 # floor before it is dropped as stale (a new turn supersedes it
 # sooner — see ConvaiSession._on_user_transcript).
@@ -156,7 +180,7 @@ def _voice_lock_path(base_dir: Path) -> Path:
 def _default_channel_state() -> dict:
     return {"sessions": {}, "floor": {"holder": None, "since": 0.0},
             "active_partner": None, "peer_exchanges": 0,
-            "peer_exchange_times": []}
+            "peer_exchange_times": [], "peer_response_texts": []}
 
 
 def _load_voice_state(base_dir: Path) -> dict:
@@ -215,6 +239,8 @@ def _channel_state(state: dict, channel_id) -> dict:
         channel["floor"] = {"holder": None, "since": 0.0}
     if not isinstance(channel.get("peer_exchange_times"), list):
         channel["peer_exchange_times"] = []
+    if not isinstance(channel.get("peer_response_texts"), list):
+        channel["peer_response_texts"] = []
     return channel
 
 
@@ -241,7 +267,11 @@ def register_voice_session(base_dir: Path, channel_id,
     """Mark this bot's ConvAI session live in the channel (with a
     fresh heartbeat). Idempotent. Also resets the peer-exchange cap
     (6 Dec 2026, loop-guard fix): a new session never starts capped
-    by the previous session's exchanges."""
+    by the previous session's exchanges. And recomputes the active
+    partner (6 Dec 2026, repeat-cap fix): when the peer is already
+    live, the conversation is a both-bot one — "both" — set here as
+    well as at join, so a join-order race can't leave peer turns at
+    disposition "silent" (the 6 Dec 17:54 failure mode)."""
     now = time.time()
 
     def _fn(state):
@@ -250,6 +280,14 @@ def register_voice_session(base_dir: Path, channel_id,
                                          "heartbeat": now}
         channel["peer_exchanges"] = 0
         channel["peer_exchange_times"] = []
+        channel["peer_response_texts"] = []
+        live_others = [name for name, entry
+                       in (channel["sessions"] or {}).items()
+                       if name != bot_name and isinstance(entry, dict)
+                       and now - float(entry.get("heartbeat", 0) or 0)
+                       <= PEER_SESSION_STALE_SECONDS]
+        if live_others:
+            channel["active_partner"] = "both"
         return None
     _update_voice_state(base_dir, _fn)
 
@@ -270,6 +308,7 @@ def unregister_voice_session(base_dir: Path, channel_id,
             floor["since"] = 0.0
         channel["peer_exchanges"] = 0
         channel["peer_exchange_times"] = []
+        channel["peer_response_texts"] = []
         return None
     _update_voice_state(base_dir, _fn)
 
@@ -445,6 +484,106 @@ def reset_peer_exchanges(base_dir: Path, channel_id) -> None:
         channel["peer_exchange_times"] = []
         return None
     _update_voice_state(base_dir, _fn)
+
+
+def _collapse_repeats(words: list[str]) -> list[str]:
+    """Collapse adjacent repeated runs of 1 or 2 words, to a fixed
+    point: ["we're", "we're", "ready", "ready"] -> ["we're", "ready"],
+    ["on", "your", "on", "your", "mind"] -> ["on", "your", "mind"].
+    Garbled peer audio doubles words (and word pairs) in the
+    transcript, so a stuttered repeat must normalize to the same
+    text as the clean line — otherwise each repeat looks new."""
+    changed = True
+    while changed:
+        changed = False
+        for n in (2, 1):
+            out: list[str] = []
+            i = 0
+            while i < len(words):
+                if (i + 2 * n <= len(words)
+                        and words[i:i + n] == words[i + n:i + 2 * n]):
+                    out.extend(words[i:i + n])
+                    i += 2 * n
+                    changed = True
+                else:
+                    out.append(words[i])
+                    i += 1
+            words = out
+    return words
+
+
+def normalize_peer_text(text: str) -> str:
+    """Normalize a peer response for the repeat cap: lowercase,
+    punctuation stripped, whitespace collapsed, stutter-doubling
+    collapsed (repeated adjacent words / word pairs). Pure function —
+    unit-tested in test_voice_state.py."""
+    if not text:
+        return ""
+    words = re.findall(r"[a-z0-9']+", text.lower())
+    return " ".join(_collapse_repeats(words))
+
+
+def _prune_peer_responses(channel: dict, now: float) -> list:
+    """Drop peer-response entries older than the repeat window and
+    cap the list length; returns what is left (newest last)."""
+    entries = channel.get("peer_response_texts")
+    if not isinstance(entries, list):
+        entries = []
+    cutoff = now - PEER_REPEAT_WINDOW_SECONDS
+    kept = [e for e in entries
+            if isinstance(e, dict)
+            and isinstance(e.get("ts"), (int, float))
+            and e["ts"] > cutoff
+            and isinstance(e.get("text"), str)]
+    channel["peer_response_texts"] = kept[-PEER_RESPONSE_HISTORY_MAX:]
+    return channel["peer_response_texts"]
+
+
+def _is_near_duplicate(a: str, b: str) -> bool:
+    """True when two normalized peer-response texts are the same line
+    (or close enough that the other bot would hear them as one):
+    exact match, or difflib ratio at or above
+    PEER_REPEAT_SIMILARITY. Short lines are never fuzzy-matched:
+    "reply 0" vs "reply 1" scores 0.86 yet is genuinely different
+    content — only lines with enough substance to compare
+    (4+ words, 20+ chars) can be near-duplicates."""
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    if (len(a) < 20 or len(b) < 20
+            or len(a.split()) < 4 or len(b.split()) < 4):
+        return False
+    return (difflib.SequenceMatcher(None, a, b).ratio()
+            >= PEER_REPEAT_SIMILARITY)
+
+
+def try_peer_response(base_dir: Path, channel_id, text: str) -> bool:
+    """Atomically check the same-content repeat cap and record one
+    peer-triggered response: True when the response may be spoken
+    (its normalized text appears fewer than MAX_PEER_REPEATS times
+    among the last PEER_REPEAT_RECENT peer responses), False when
+    this would be the (MAX_PEER_REPEATS + 1)th occurrence — the
+    response must be suppressed and the agent nudged to say
+    something different. The suppressed occurrence is recorded too,
+    so the line stays suppressed while it keeps repeating. An empty
+    (unnormalizable) text never counts as a repeat. Only the
+    peer-triggered path calls this — Ben-addressed responses are
+    never capped."""
+    normalized = normalize_peer_text(text)
+    if not normalized:
+        return True
+
+    def _fn(state):
+        channel = _channel_state(state, channel_id)
+        kept = _prune_peer_responses(channel, time.time())
+        recent = kept[-PEER_REPEAT_RECENT:]
+        repeats = sum(1 for e in recent
+                      if _is_near_duplicate(normalized, e["text"]))
+        kept.append({"text": normalized, "ts": time.time()})
+        channel["peer_response_texts"] = kept[-PEER_RESPONSE_HISTORY_MAX:]
+        return repeats < MAX_PEER_REPEATS
+    return bool(_update_voice_state(base_dir, _fn))
 
 
 def is_fragment_transcript(text: str) -> bool:

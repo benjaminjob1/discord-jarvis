@@ -799,6 +799,59 @@ class VoiceContextTests(unittest.TestCase):
             botchat.record_voice_turn(base, -100, "otherbot", "Ben", "")
             self.assertFalse(botchat.context_path(base, -100).exists())
 
+    def test_correct_voice_turn_replaces_not_appends(self):
+        # A (corrected) line REPLACES the garbled line it corrects
+        # (6 Dec 2026, repeat-cap fix) — the old code appended a
+        # second near-duplicate line, so the peer saw both versions.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_voice_turn(
+                base, -100, "otherbot", "OtherBot",
+                "We're, we're ready, ready when you are")
+            botchat.record_voice_turn(base, -100, "otherbot", "Ben",
+                                      "hello there")
+            replaced = botchat.correct_voice_turn(
+                base, -100, "OtherBot",
+                "We're, we're ready, ready when you are",
+                "(corrected) We're ready when you are")
+            self.assertTrue(replaced)
+            turns = botchat.read_voice_turns(base, -100)
+            self.assertEqual(
+                [(t["speaker"], t["text"]) for t in turns],
+                [("OtherBot", "(corrected) We're ready when you are"),
+                 ("Ben", "hello there")])
+
+    def test_correct_voice_turn_falls_back_to_last_by_speaker(self):
+        # No exact text match (punctuation differs): the speaker's
+        # most recent voice turn is still the line being corrected.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_voice_turn(
+                base, -100, "otherbot", "OtherBot",
+                "We're ready when you are, Ben.")
+            replaced = botchat.correct_voice_turn(
+                base, -100, "OtherBot",
+                "We're ready when you are, Ben",
+                "(corrected) We're ready when you are, Ben.")
+            self.assertTrue(replaced)
+            turns = botchat.read_voice_turns(base, -100)
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(
+                turns[0]["text"],
+                "(corrected) We're ready when you are, Ben.")
+
+    def test_correct_voice_turn_no_match_returns_false(self):
+        # Nothing recorded to correct: the caller appends the
+        # corrected line instead (it is the only record of what the
+        # agent said) — correct_voice_turn itself changes nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            replaced = botchat.correct_voice_turn(
+                base, -100, "OtherBot",
+                "trunc", "(corrected) fixed line")
+            self.assertFalse(replaced)
+            self.assertFalse(botchat.context_path(base, -100).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

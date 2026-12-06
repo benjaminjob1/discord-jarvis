@@ -239,6 +239,63 @@ def record_voice_turn(base_dir: Path, chat_id, bot_name: str,
         pass
 
 
+def correct_voice_turn(base_dir: Path, chat_id, speaker: str,
+                       original: str, corrected_text: str) -> bool:
+    """Replace the garbled voice turn `original` (spoken by
+    `speaker`) with `corrected_text` in the shared context file —
+    the ElevenLabs correction of a response this bot just spoke.
+    Returns True when a line was replaced, False when no recorded
+    line matched (the response was dropped by the gate, so Ben never
+    heard it and there is nothing to correct — the caller must NOT
+    append the corrected line instead, or a response Ben never
+    heard would appear in the context). Matching is exact text
+    first, then the most recent voice turn by that speaker (the
+    correction is about the response just spoken, so its text may
+    differ in punctuation from the recorded line). Never raises."""
+    if not corrected_text:
+        return False
+    path = context_path(base_dir, chat_id)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    target = None
+    last_by_speaker = None
+    last_exact = None
+    for idx, line in enumerate(lines):
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("source") != "voice":
+            continue
+        if entry.get("speaker") != speaker:
+            continue
+        if not entry.get("text"):
+            continue
+        last_by_speaker = idx
+        if original and entry["text"] == original:
+            last_exact = idx
+    # The most recent exact match wins (the same line can occur
+    # twice); otherwise the speaker's most recent voice turn — the
+    # correction is about the response just spoken.
+    target = last_exact if last_exact is not None else last_by_speaker
+    if target is None:
+        return False
+    try:
+        entry = json.loads(lines[target])
+        entry["text"] = corrected_text
+        lines[target] = json.dumps(entry, ensure_ascii=False)
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:  # noqa: BLE001 - context is best effort
+        return False
+
+
 def read_voice_turns(base_dir: Path, chat_id,
                      limit: int = VOICE_CONTEXT_KEEP) -> list[dict]:
     """Live-voice turns in this chat (oldest first), at most `limit`.

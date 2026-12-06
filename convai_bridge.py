@@ -147,6 +147,11 @@ CONTEXT_TIMEOUT_SECONDS = 15.0
 FLOOR_RELEASE_QUIET_SECONDS = 0.7
 FLOOR_TASK_INTERVAL_SECONDS = 0.2
 VOICE_PEER_CHECK_TTL_SECONDS = 2.0
+# Same-content repeat cap (6 Dec 2026, repeat-cap fix): when a
+# peer-triggered response is suppressed as a repeat, the agent is
+# nudged to vary — at most this often per session, so the nudge
+# itself cannot become a loop.
+REPEAT_PROMPT_MIN_INTERVAL_SECONDS = 20.0
 
 try:
     from elevenlabs.conversational_ai.conversation import AsyncAudioInterface
@@ -1145,6 +1150,17 @@ class ConvaiSession:
         # response, never one per audio chunk).
         self._peer_exchange_counted_for_response = False
         self._correction_sent_for_response = False
+        # Sticky gated drop (6 Dec 2026, repeat-cap fix): True once
+        # this response has been gated (exchange cap or repeat cap
+        # tripped) — voice_output_action returns "drop" for EVERY
+        # chunk of the response, not just the first. The old
+        # one-chunk hole let the rest of a capped phrase play, so
+        # the cap never actually silenced anything.
+        self._response_gated_drop = False
+        # Last time the repeat-variation nudge was sent to the agent
+        # (monotonic clock): throttles the nudge, see
+        # _send_repeat_variation_prompt.
+        self._last_repeat_prompt_at = 0.0
         # Floor task (6 Dec 2026): heartbeat, floor release, gated
         # flush, peer-appearance context. None when not running.
         self._floor_task: asyncio.Task | None = None
@@ -1330,6 +1346,13 @@ class ConvaiSession:
         # must not burn one of the cap's exchanges. A fragment turn
         # (garbled peer audio) never counts either — noise must not
         # burn the cap.
+        # Sticky gated drop (6 Dec 2026, repeat-cap fix): this
+        # response was already gated (exchange cap or repeat cap) —
+        # drop EVERY chunk of it, not just the first. Checking here
+        # first also keeps a gated response from burning a
+        # peer-exchange or sending a correction.
+        if self._response_gated_drop:
+            return "drop"
         disposition = self._turn_disposition
         if disposition == "silent":
             # Voicechat off: the agent was already told at toggle
@@ -1339,7 +1362,12 @@ class ConvaiSession:
             # response).
             if getattr(self, "_turn_voicechat_off", False):
                 return "drop"
-            if not self._correction_sent_for_response:
+            # Corrections feed the loop (6 Dec 2026, repeat-cap
+            # fix): only send one when THIS bot was answering a Ben
+            # turn — a peer-turn-driven drop gets no correction at
+            # all, so the agent is never prompted by its own echo.
+            if (self._turn_speaker == "ben"
+                    and not self._correction_sent_for_response):
                 self._correction_sent_for_response = True
                 await self._send_voice_correction(
                     "Ben was addressing the other bot")
@@ -1356,7 +1384,10 @@ class ConvaiSession:
                 # No correction for a guard-dropped response: the
                 # agent cannot act on it, and the correction itself
                 # prompts another response — which sustained the
-                # 6 Dec echo loop.
+                # 6 Dec echo loop. Sticky-drop the whole response:
+                # without this, only the first ~20 ms chunk is
+                # dropped and the rest of the phrase still plays.
+                self._response_gated_drop = True
                 return "drop"
         if disposition == "answer_both" and not self._is_priority_bot():
             # Both addressed: the non-priority bot waits out the order
@@ -1520,16 +1551,18 @@ class ConvaiSession:
 
     async def _on_user_transcript(self, text: str) -> None:
         """A speaker's turn was transcribed. Attribute it (Ben or the
-        peer bot, by frame majority since the last transcript) and
-        decide whether this bot should answer it — the voice parity
-        of the text addressing rules (voice_state.decide_voice_turn):
-        named addressing, both-address, and continuity with the
-        active partner. Ben turns reset the peer-exchange cap; peer
-        turns are answered only when the active partner is "both"
-        (a peer turn is never a fresh address). A new turn supersedes
-        any gated (buffered, unplayed) response to the previous turn:
-        it is dropped and the agent is corrected, so it never refers
-        to a response Ben did not hear."""
+        peer bot — any Ben frames at all make it a Ben turn, even
+        when the frame majority says "peer": a brief interjection
+        spoken over peer audio must be obeyed, not answered as a
+        peer turn) and decide whether this bot should answer it — the
+        voice parity of the text addressing rules
+        (voice_state.decide_voice_turn): named addressing, both-address,
+        and continuity with the active partner. Ben turns reset the
+        peer-exchange cap; peer turns are answered only when the active
+        partner is "both" (a peer turn is never a fresh address). A new
+        turn supersedes any gated (buffered, unplayed) response to the
+        previous turn: it is dropped and the agent is corrected, so it
+        never refers to a response Ben did not hear."""
         if not text or not text.strip():
             return
         text = text.strip()
@@ -1544,6 +1577,13 @@ class ConvaiSession:
             except Exception:  # noqa: BLE001 - a failed read is a Ben turn
                 speaker = "ben"
                 ben_frames = 1
+        # Ben-frames steering (6 Dec 2026, repeat-cap fix): ANY Ben
+        # frames at all make this a Ben turn for disposition — a brief
+        # interjection spoken over peer audio is attributed "peer" by
+        # majority, but Ben is participating and his words must be
+        # obeyed (decide_voice_turn), not answered as a peer turn.
+        if ben_frames > 0:
+            speaker = "ben"
         self._turn_speaker = speaker
         # A fragment turn (garbled peer audio: "...", a word or two)
         # never counts toward the loop-guard cap.
@@ -1572,9 +1612,14 @@ class ConvaiSession:
                 self._pending_spoken = None
                 self._pending_spoken_recorded = False
                 self._correction_sent_for_response = False
-                await self._send_voice_correction(
-                    "a new turn arrived before your previous response "
-                    "was played")
+                # Corrections feed the loop (6 Dec 2026, repeat-cap
+                # fix): only tell the agent when the new turn is
+                # Ben's — a peer turn superseding a buffered peer
+                # response gets no correction at all.
+                if speaker == "ben":
+                    await self._send_voice_correction(
+                        "a new turn arrived before your previous response "
+                        "was played")
         if speaker == "ben":
             try:
                 priority = botchat.priority_setting(
@@ -1644,6 +1689,31 @@ class ConvaiSession:
                 log.warning("Inbox append (peer transcript) failed: %s", exc)
             self._record_voice_turn(other, text)
 
+    async def _send_repeat_variation_prompt(self) -> None:
+        """Nudge the agent to vary after a repeat-suppressed
+        response: it has already said the same line twice, so saying
+        it a third time is not a conversation. Throttled (at most
+        once per REPEAT_PROMPT_MIN_INTERVAL_SECONDS) so the nudge
+        itself cannot become a loop. Best effort."""
+        if self.conversation is None or not self.live:
+            return
+        now = time.monotonic()
+        if now - self._last_repeat_prompt_at \
+                < REPEAT_PROMPT_MIN_INTERVAL_SECONDS:
+            return
+        self._last_repeat_prompt_at = now
+        text = (
+            "A note about the voice call: you have already said that "
+            "same line twice in this conversation, so it was not played "
+            "out loud again. Say something different, ask Ben a "
+            "question, or wait quietly for Ben — do not repeat the "
+            "same line again."
+        )
+        try:
+            await self.conversation.send_contextual_update(text)
+        except Exception as exc:  # noqa: BLE001 - nudge is best effort
+            log.debug("ConvAI repeat-variation nudge failed: %s", exc)
+
     async def _on_agent_response(self, text: str) -> None:
         """The agent generated a response. It is NOT recorded yet:
         recording is deferred until its audio is actually played
@@ -1660,17 +1730,54 @@ class ConvaiSession:
         self._pending_spoken_recorded = False
         self._peer_exchange_counted_for_response = False
         self._correction_sent_for_response = False
+        self._response_gated_drop = False
+        # Same-content repeat cap (6 Dec 2026, repeat-cap fix): a
+        # peer-triggered response saying the same line a third time
+        # is suppressed (all chunks, via the sticky drop) and the
+        # agent is nudged to vary. Ben-addressed responses and
+        # fragments are never capped.
+        if self._turn_speaker == "peer" and not self._turn_is_fragment:
+            try:
+                allowed = voice_state.try_peer_response(
+                    self._bridge_dir(), self.channel.id, text)
+            except Exception:  # noqa: BLE001 - a failed check fails open
+                allowed = True
+            if not allowed:
+                log.info("ConvAI voice repeat cap: same line a third "
+                         "time — suppressing response")
+                self._response_gated_drop = True
+                await self._send_repeat_variation_prompt()
 
     async def _on_agent_response_correction(self, original: str,
                                             corrected: str) -> None:
-        # The corrected line replaces the truncated one in the record.
+        # The corrected line REPLACES the garbled one in the record
+        # (6 Dec 2026, repeat-cap fix) — the old code appended a
+        # second near-duplicate line, so the peer saw both versions
+        # and the loop kept feeding on them. When no recorded line
+        # matches (nothing was played yet), the corrected line is
+        # appended as before: it is the only record of what the
+        # agent said.
         self.last_agent_at = time.monotonic()
         try:
             self.bot.append_voice_reply(self.where, f"(corrected) {corrected}")
         except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
             log.warning("Inbox append (correction) failed: %s", exc)
-        self._record_voice_turn(self._display_name(),
-                                f"(corrected) {corrected}")
+        try:
+            channel = getattr(self, "text_channel", None)
+            chat_id = getattr(channel, "id", None)
+            if chat_id is None:
+                return
+            replaced = botchat.correct_voice_turn(
+                self._bridge_dir(), chat_id, self._display_name(),
+                original, f"(corrected) {corrected}")
+            if not replaced:
+                log.debug("ConvAI voice correction: no recorded line "
+                          "matched %r — appending the corrected line",
+                          original[:60])
+                self._record_voice_turn(self._display_name(),
+                                        f"(corrected) {corrected}")
+        except Exception as exc:  # noqa: BLE001 - context is best effort
+            log.warning("Voice-turn correction failed: %s", exc)
 
     async def _on_disconnect(self, details) -> None:
         reason = getattr(details, "reason", "?")

@@ -289,6 +289,113 @@ class TestRegistryAndFloor(unittest.TestCase):
         self.assertFalse(vs.try_peer_exchange(self.base, self.channel))
 
 
+class TestRepeatCap(unittest.TestCase):
+    """Same-content repeat cap (6 Dec 2026, repeat-cap fix — Ben's
+    rule: the back-and-forth should CONTINUE, but the same line must
+    not repeat more than 2-3 times)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_normalize_collapses_stutter(self):
+        # The doubled line from the 6 Dec garbled session normalizes
+        # to the clean line, so it counts as the same repeat.
+        stuttered = ("We're, we're ready, ready when you, when you are, "
+                     "Ben, Ben. Just, just tell, tell us what's on, on "
+                     "your, on your mind, mind.")
+        self.assertEqual(
+            vs.normalize_peer_text(stuttered),
+            "we're ready when you are ben just tell us what's on "
+            "your mind")
+        self.assertEqual(
+            vs.normalize_peer_text("We're ready when you are, Ben. "
+                                   "Just tell us what's on your mind."),
+            "we're ready when you are ben just tell us what's on "
+            "your mind")
+
+    def test_normalize_plain_text(self):
+        self.assertEqual(
+            vs.normalize_peer_text("Indeed, sir. We are at your disposal."),
+            "indeed sir we are at your disposal")
+        self.assertEqual(vs.normalize_peer_text(""), "")
+        self.assertEqual(vs.normalize_peer_text("..."), "")
+
+    def test_same_line_suppressed_on_third_occurrence(self):
+        line = "We're ready when you are, Ben."
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             line))
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             line))
+        # The 3rd occurrence is suppressed — and stays suppressed.
+        self.assertFalse(vs.try_peer_response(self.base, self.channel,
+                                              line))
+        self.assertFalse(vs.try_peer_response(self.base, self.channel,
+                                              line))
+
+    def test_different_lines_all_allowed(self):
+        lines = ["We're ready when you are, Ben.",
+                 "Indeed, sir. We are at your disposal.",
+                 "Are you still there, Ben?",
+                 "Whenever you are ready to proceed, sir."]
+        for line in lines:
+            self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                                 line))
+        # And the first line again is only its 2nd occurrence.
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             lines[0]))
+
+    def test_stutter_variant_counts_as_same(self):
+        clean = "We're ready when you are, Ben."
+        stuttered = "We're, we're ready, ready when you, when you are, Ben, Ben."
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             clean))
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             stuttered))
+        self.assertFalse(vs.try_peer_response(self.base, self.channel,
+                                              clean))
+
+    def test_near_duplicate_counts_as_same(self):
+        # Same line plus one word: difflib ratio above the threshold.
+        self.assertTrue(vs.try_peer_response(
+            self.base, self.channel,
+            "We're ready when you are, Ben. Just tell us what's on "
+            "your mind."))
+        self.assertTrue(vs.try_peer_response(
+            self.base, self.channel,
+            "We're ready when you are, Ben. Just tell us what's on "
+            "your mind today."))
+        self.assertFalse(vs.try_peer_response(
+            self.base, self.channel,
+            "We're ready when you are, Ben. Just tell us what's on "
+            "your mind."))
+
+    def test_repeat_history_resets_on_register(self):
+        line = "We're ready when you are, Ben."
+        for _ in range(3):
+            vs.try_peer_response(self.base, self.channel, line)
+        self.assertFalse(vs.try_peer_response(self.base, self.channel,
+                                              line))
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             line))
+
+    def test_register_sets_partner_both_when_peer_live(self):
+        # Join-order race (6 Dec 2026, 17:54 failure mode): the
+        # second session to register finds the peer live and sets
+        # the partner to "both" here, not only at join.
+        self.assertIsNone(vs.get_active_partner(self.base, self.channel))
+        vs.register_voice_session(self.base, self.channel, "otherbot")
+        self.assertIsNone(vs.get_active_partner(self.base, self.channel))
+        vs.register_voice_session(self.base, self.channel, "jarvis")
+        self.assertEqual(vs.get_active_partner(self.base, self.channel),
+                         "both")
+
+
 class TestFragmentTranscript(unittest.TestCase):
     def test_fragments(self):
         # Garbled peer audio transcribes as fragments — noise must

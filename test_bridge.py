@@ -1590,6 +1590,58 @@ def main() -> int:
             finally:
                 client.convai_session = None
                 botchat12.set_voicechat(bot.bridge_dir(), 123, True)
+
+            # 12q. Voice-guard reset is narrowed (6 Dec 2026,
+            # repeat-cap fix): a voice-control message does NOT
+            # reset the cap, an addressed non-command message does.
+            assert bot._resets_voice_guard(
+                "Bots leave voice channel pls") is False
+            assert bot._resets_voice_guard(
+                "OtherBot and Jarvis !leave") is False
+            assert bot._resets_voice_guard("!join") is False
+            assert bot._resets_voice_guard("/voicechat off") is False
+            assert bot._resets_voice_guard("/voicechat status") is False
+            assert bot._resets_voice_guard(
+                "stop talking to each other") is False
+            assert bot._resets_voice_guard(
+                "Jarvis, what did OtherBot just say?") is True
+            assert bot._resets_voice_guard("hello there") is True
+            print("ok: _resets_voice_guard (control vs chat)")
+            class FakeSession12q:
+                def __init__(self):
+                    self.live = True
+                    self.text_channel = SimpleNamespace(id=123)
+                    self.resets = []
+                    self.stopped = False
+
+                def reset_peer_guard(self):
+                    self.resets.append(True)
+
+                async def stop(self):
+                    self.stopped = True
+                    return "Left the voice channel."
+
+            fake_session12q = FakeSession12q()
+            client.convai_session = fake_session12q
+            try:
+                msg, sent = msg12("Bots leave voice channel pls",
+                                  me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert fake_session12q.resets == [], \
+                    fake_session12q.resets
+                assert fake_session12q.stopped is True
+                print("ok: voice-control text does not reset the "
+                      "voice guard")
+                fake_session12q.stopped = False
+                msg, sent = msg12("OtherBot /start", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert len(fake_session12q.resets) == 1, \
+                    fake_session12q.resets
+                assert sent and sent[0].startswith("Hello, Ben"), sent
+                print("ok: addressed non-command text resets the "
+                      "voice guard")
+            finally:
+                client.convai_session = None
         finally:
             bot.convai_bridge.start_convai_session = orig_start12
 

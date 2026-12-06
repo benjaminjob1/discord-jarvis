@@ -756,15 +756,18 @@ class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
 
     async def _live_with_peer(self, partner=None):
         """A live session with the peer registered (so the output
-        gate runs). Returns (session, bot)."""
+        gate runs). Returns (session, bot). The partner is set
+        explicitly even when None: registering the peer now sets it
+        to "both" (6 Dec 2026, repeat-cap fix — partner race), so a
+        None here must overwrite that, or the test's "no partner
+        yet" setup would silently become "both"."""
         session, bot = self._session()
         status, _ = await session.start()
         self.assertEqual(status, "live")
         voice_state.register_voice_session(self.base, self.channel,
                                            "jarvis")
-        if partner is not None:
-            voice_state.set_active_partner(self.base, self.channel,
-                                           partner)
+        voice_state.set_active_partner(self.base, self.channel,
+                                       partner)
         # The start-time output cached peer-live=False; force a
         # re-read now the peer is registered.
         session._peer_live_cache = (0.0, False)
@@ -822,7 +825,10 @@ class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
             voice_state.try_peer_exchange(self.base, self.channel))
         await self._peer_turn(session, "some peer words here",
                               ben_frames=2, peer_frames=10)
-        self.assertEqual(session._turn_speaker, "peer")
+        # Ben-frames steering (6 Dec 2026, repeat-cap fix): any Ben
+        # frames make the turn a Ben turn for disposition, even when
+        # the frame majority says "peer".
+        self.assertEqual(session._turn_speaker, "ben")
         self.assertEqual(
             voice_state.peer_exchange_count(self.base, self.channel), 0)
         self.assertTrue(
@@ -876,6 +882,210 @@ class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "live")
         self.assertEqual(
             voice_state.peer_exchange_count(self.base, self.channel), 0)
+        await session.stop()
+
+
+class TestRepeatCapFix(unittest.IsolatedAsyncioTestCase):
+    """The 6 Dec 2026 repeat-cap fix (Ben's rule: the back-and-forth
+    should CONTINUE, but the same line must not repeat more than
+    2-3 times): a tripped cap drops ALL chunks of the response, the
+    same line is suppressed on its 3rd occurrence, Ben's
+    mid-loop interjections are obeyed, and corrections stop feeding
+    the loop. Drives the real gate with a live peer session, like
+    TestLoopGuardFix."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670  # BXR voice channel
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(),
+                                self.state), bot
+
+    async def _live_with_peer(self, partner="both"):
+        session, bot = self._session()
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        voice_state.register_voice_session(self.base, self.channel,
+                                           "jarvis")
+        voice_state.set_active_partner(self.base, self.channel,
+                                       partner)
+        session._peer_live_cache = (0.0, False)
+        return session, bot
+
+    async def _peer_turn(self, session, text, ben_frames=0,
+                         peer_frames=10):
+        session.interface._turn_frames = {"ben": ben_frames,
+                                          "peer": peer_frames}
+        await session._on_user_transcript(text)
+
+    async def _ben_turn(self, session, text):
+        session.interface._turn_frames = {"ben": 10, "peer": 0}
+        await session._on_user_transcript(text)
+
+    async def _respond(self, session, text, chunks=1):
+        """Drive one agent response through the gate: `chunks`
+        output() calls (one gate evaluation each)."""
+        await session._on_agent_response(text)
+        for _ in range(chunks):
+            await session.interface.output(sine_16k_mono(seconds=0.5))
+
+    async def test_cap_trip_drops_all_chunks(self):
+        # The one-chunk hole (6 Dec 2026): a tripped cap used to
+        # drop only the first ~20 ms chunk and play the rest of the
+        # phrase. Now every chunk of the response is dropped and
+        # nothing is played.
+        session, _bot = await self._live_with_peer(partner="both")
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel))
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        # The fake SDK plays silence at start, so baseline the
+        # played bytes here: the capped response must add none.
+        played_before = session.interface.output_bytes_out
+        await self._respond(session, "VR is great", chunks=3)
+        self.assertEqual(session.interface.gated_dropped_chunks, 3)
+        self.assertEqual(session.interface.output_bytes_out, played_before)
+        await session.stop()
+
+    async def test_repeat_suppressed_on_third_occurrence(self):
+        # Same line twice: allowed (buffered for the floor, not
+        # dropped). Third time: suppressed — all chunks dropped, the
+        # agent nudged to vary, and the exchange cap NOT burned.
+        session, _bot = await self._live_with_peer(partner="both")
+        line = "We're ready when you are, Ben."
+        for _ in range(2):
+            await self._peer_turn(
+                session, "what do you think of virtual reality")
+            await self._respond(session, line)
+            self.assertFalse(session._response_gated_drop)
+            self.assertEqual(session.interface.gated_dropped_chunks, 0)
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        played_before = session.interface.output_bytes_out
+        await self._respond(session, line, chunks=2)
+        self.assertTrue(session._response_gated_drop)
+        self.assertEqual(session.interface.gated_dropped_chunks, 2)
+        self.assertEqual(session.interface.output_bytes_out, played_before)
+        self.assertTrue(any(
+            "said that same line twice" in update
+            for update in session.conversation.context_updates))
+        # The suppressed response did not burn an exchange: only
+        # the two allowed ones counted.
+        self.assertEqual(
+            voice_state.peer_exchange_count(self.base, self.channel), 2)
+        await session.stop()
+
+    async def test_repeat_stutter_variant_counts_as_same(self):
+        session, _bot = await self._live_with_peer(partner="both")
+        clean = "We're ready when you are, Ben."
+        stuttered = ("We're, we're ready, ready when you, when you "
+                     "are, Ben, Ben.")
+        await self._peer_turn(session, "hello there, bot")
+        await self._respond(session, clean)
+        self.assertFalse(session._response_gated_drop)
+        await self._peer_turn(session, "hello there, bot")
+        await self._respond(session, stuttered)
+        self.assertFalse(session._response_gated_drop)
+        await self._peer_turn(session, "hello there, bot")
+        await self._respond(session, clean)
+        self.assertTrue(session._response_gated_drop)
+        await session.stop()
+
+    async def test_different_lines_not_suppressed(self):
+        session, _bot = await self._live_with_peer(partner="both")
+        for line in ("We're ready when you are, Ben.",
+                     "Indeed, sir. We are at your disposal.",
+                     "Are you still there, Ben?"):
+            await self._peer_turn(session, "hello there, bot")
+            await self._respond(session, line)
+            self.assertFalse(session._response_gated_drop)
+        self.assertEqual(session.interface.gated_dropped_chunks, 0)
+        await session.stop()
+
+    async def test_ben_frames_steer_peer_majority_turn(self):
+        # Ben's brief interjection over peer audio: the turn is
+        # peer-majority by frames, but Ben is obeyed — the
+        # disposition comes from the Ben path (naming this bot
+        # answers; a peer turn would be "answer_both").
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(session, "OtherBot what time is it",
+                              ben_frames=2, peer_frames=10)
+        self.assertEqual(session._turn_speaker, "ben")
+        self.assertEqual(session._turn_disposition, "answer")
+        await session.stop()
+
+    async def test_peer_silent_drop_sends_no_correction(self):
+        # A peer turn this bot stays silent for (partner is the
+        # other bot alone) must not prompt the agent with a
+        # correction — corrections feed the loop.
+        session, _bot = await self._live_with_peer(partner="jarvis")
+        await self._peer_turn(
+            session, "what do you think of virtual reality")
+        self.assertEqual(session._turn_disposition, "silent")
+        await self._respond(session, "VR is great")
+        self.assertEqual(session.interface.gated_dropped_chunks, 1)
+        self.assertFalse(any(
+            "addressing the other bot" in update
+            for update in session.conversation.context_updates))
+        await session.stop()
+
+    async def test_ben_silent_drop_sends_correction(self):
+        # The same drop for a BEN turn (Ben named the other bot)
+        # still corrects the agent — that correction is true and
+        # useful, and it cannot loop: Ben is the one talking.
+        session, _bot = await self._live_with_peer(partner="jarvis")
+        await self._ben_turn(session, "Jarvis, what time is it")
+        self.assertEqual(session._turn_disposition, "silent")
+        await self._respond(session, "The time is half past ten")
+        self.assertEqual(session.interface.gated_dropped_chunks, 1)
+        self.assertTrue(any(
+            "addressing the other bot" in update
+            for update in session.conversation.context_updates))
+        await session.stop()
+
+    async def test_peer_supersede_sends_no_correction(self):
+        # A peer turn superseding a buffered peer response drops it
+        # silently — no "a new turn arrived" correction.
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(session, "hello there, bot")
+        await self._respond(session, "Hello, I am here")
+        self.assertGreater(session.interface.gated_bytes, 0)
+        await self._peer_turn(session, "are you still there")
+        self.assertEqual(session.interface.gated_bytes, 0)
+        self.assertFalse(any(
+            "new turn arrived" in update
+            for update in session.conversation.context_updates))
+        await session.stop()
+
+    async def test_ben_supersede_sends_correction(self):
+        # The same supersede for a BEN turn still corrects the
+        # agent — Ben must know the response he never heard is gone.
+        session, _bot = await self._live_with_peer(partner="both")
+        await self._peer_turn(session, "hello there, bot")
+        await self._respond(session, "Hello, I am here")
+        self.assertGreater(session.interface.gated_bytes, 0)
+        await self._ben_turn(session, "hello there")
+        self.assertEqual(session.interface.gated_bytes, 0)
+        self.assertTrue(any(
+            "new turn arrived" in update
+            for update in session.conversation.context_updates))
         await session.stop()
 
 

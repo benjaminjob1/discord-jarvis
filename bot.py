@@ -297,6 +297,48 @@ def _is_settings_command(text: str) -> bool:
     return word in _SETTINGS_COMMANDS
 
 
+def _settings_command_word(text: str) -> str:
+    """The command word of a settings command ("/voicechat off" ->
+    "voicechat"), or "" when the text is not a settings command."""
+    stripped = (text or "").strip().lower()
+    if not _is_settings_command(stripped):
+        return ""
+    return stripped[1:].split(None, 1)[0].split("@", 1)[0]
+
+
+def _resets_voice_guard(text: str) -> bool:
+    """True when Ben's typed message (already stripped of its
+    addressing, and already known to be addressed to the bots by the
+    caller) should reset the voice loop-guard cap. Voice-control
+    commands do NOT reset it (6 Dec 2026, repeat-cap fix): a
+    join/leave, /voicechat or /botchat message must not re-arm the
+    cap, or the guard never bites while Ben types commands — the
+    6 Dec retest failure, where five typed messages in four minutes
+    kept the cap at zero. Anything else (including a blank text,
+    which a bare voice note leaves behind) resets: Ben is
+    participating in the conversation."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    low = stripped.lower()
+    # !join / !leave, bare or embedded ("Jarvis!leave").
+    if voice_mod.detect_embedded_voice_command(low) is not None:
+        return False
+    # Natural-language join/leave ("Bots leave voice channel pls").
+    if voice_mod.detect_voice_join_intent(low) is not None:
+        return False
+    # /voicechat and /botchat commands (any form, incl. status).
+    if _settings_command_word(low) in ("voicechat", "botchat"):
+        return False
+    # Plain-words bot-chat / voice-chat control ("stop talking to
+    # each other", "you two stop", "talk to each other").
+    if detect_botchat_off(low) or detect_botchat_on(low):
+        return False
+    if detect_voicechat_off(low):
+        return False
+    return True
+
+
 def _settings_name_text(text: str) -> str:
     """The text of a settings command with the command word and its
     first argument removed — for addressing checks. The argument is
@@ -2093,21 +2135,6 @@ class BridgeBot(discord.Client):
                 botchat.record_group_message(bridge_dir(),
                                              message.channel.id, "Ben",
                                              raw_text)
-            # Ben typed in the live voice session's text channel: the
-            # voice loop-guard cap resets too (6 Dec 2026,
-            # loop-guard fix) — in the last session he typed the
-            # join/leave without ever speaking, so the voice-only
-            # reset never fired and the cap stayed tripped.
-            session = getattr(self, "convai_session", None)
-            if (session is not None
-                    and getattr(session, "live", False)
-                    and getattr(session, "text_channel", None) is not None
-                    and message.channel.id
-                    == session.text_channel.id):
-                try:
-                    session.reset_peer_guard()
-                except Exception:  # noqa: BLE001 - best effort
-                    pass
 
         # A pending "which voice channel?" question (6 Dec 2026): Ben's
         # reply is directed at the bot by context, even without its
@@ -2303,6 +2330,25 @@ class BridgeBot(discord.Client):
         if is_mention and self.user:
             text = re.sub(rf"<@!?{self.user.id}>", "", text).strip()
         text = strip_leading_name(text, ADDRESS_NAMES[self.bot_name])
+        # Ben typed in the live voice session's text channel: the
+        # voice loop-guard cap resets — but only for a message
+        # addressed to the bots that is NOT a voice-control command
+        # (6 Dec 2026, repeat-cap fix): a join/leave, /voicechat or
+        # /botchat message must not re-arm the cap, or the guard
+        # never bites while Ben types commands. The voice-frame
+        # reset in the bridge stays the main reset.
+        if (not is_dm and (addressed or via_general)
+                and _resets_voice_guard(text)):
+            session = getattr(self, "convai_session", None)
+            if (session is not None
+                    and getattr(session, "live", False)
+                    and getattr(session, "text_channel", None) is not None
+                    and message.channel.id
+                    == session.text_channel.id):
+                try:
+                    session.reset_peer_guard()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
         # !join / !leave need the same addressing as any other server
         # message (checked above); in a DM they get the server-only reply.
         is_voice_cmd = text.lower() in ("!join", "!leave")
