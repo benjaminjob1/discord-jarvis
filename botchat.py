@@ -21,7 +21,8 @@ there — the same file-bridge idea as the inbox/outbox pair:
                            "claims": {message_id: {"bot", "at"}}}},
        "bot": {"greetings": bool, "last_ben_ts": float}}
       "on" is bot-chat (may the bots reply to each other in this
-      chat); "turns" counts bot-to-bot turns since Ben's last message
+      chat; default ON since 6 Dec 2026 — Ben expects the bots to
+      talk to each other unless he turns it off with /botchat off); "turns" counts bot-to-bot turns since Ben's last message
       in the chat (loop guard, max 3); "one_off" is a single-exchange
       permission for the other bot, set when Ben asks one bot to ask
       the other something; "voicereply" is the voice-reply mode for
@@ -53,10 +54,13 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
+
+log = logging.getLogger("botchat")
 
 # Loop guard: at most this many bot-to-bot turns since Ben's last
 # message in a chat, then silence until Ben speaks again.
@@ -207,10 +211,18 @@ PRIORITY_CLAIM_TIMEOUT_SECONDS = 15.0
 PRIORITY_CLAIM_WAIT_SECONDS = 2.0
 # Claims older than this are pruned on write.
 PRIORITY_CLAIM_PRUNE_SECONDS = 60.0
+# No-claim peer check (see priority_gate): the other bot's reply
+# counts only if it landed in the group context at or after the
+# receipt time of Ben's message. No tolerance is added on purpose:
+# any positive window false-positives on the other bot's reply to
+# an EARLIER message (6 Dec 2026: a 2s tolerance suppressed the
+# fallback for a voice note because of a context entry from an
+# earlier test step). A reply to THIS message always lands after
+# receipt, so receipt time is the exact reference.
 
 
 def _default_chat_state() -> dict:
-    return {"on": False, "turns": 0, "one_off": None,
+    return {"on": True, "turns": 0, "one_off": None,
             "last_control": None, "voicereply": None,
             "pending_media": None, "subagents": None,
             "priority": None, "claims": None}
@@ -529,13 +541,18 @@ def _prune_claims(chat: dict, now: float) -> dict:
 def claim_reply(base_dir: Path, chat_id, message_id, bot_name: str) -> None:
     """Record that this bot is answering message_id in this chat.
     Called BEFORE the LLM call, so the other bot sees a live claim
-    and holds its reply."""
+    and holds its reply. The write is logged (INFO) so a missing
+    claim is diagnosable from the logs alone: if the other bot ever
+    falls back on no-claim while this bot answered, the claim line
+    shows whether the write happened at all."""
     def _fn(state):
         chat = _chat_state(state, chat_id)
         claims = _prune_claims(chat, time.time())
         claims[str(message_id)] = {"bot": bot_name, "at": time.time()}
         return None
     _update_state(base_dir, _fn)
+    log.info("Priority claim: %s claims message %s in chat %s",
+             bot_name, message_id, chat_id)
 
 
 def _claim_entry(base_dir: Path, chat_id, message_id) -> dict | None:
@@ -550,7 +567,7 @@ def _claim_entry(base_dir: Path, chat_id, message_id) -> dict | None:
 
 
 def priority_gate(base_dir: Path, chat_id, message_id,
-                  my_bot_name: str) -> str:
+                  my_bot_name: str, since_ts: float | None = None) -> str:
     """Decide whether this bot answers a general (neither-named)
     message. Returns "answer", "silent", or "no_claim":
     - priority "both" -> "answer" (both bots answer, as before);
@@ -559,8 +576,13 @@ def priority_gate(base_dir: Path, chat_id, message_id,
       a stale claim -> "answer" only if it has not replied in the
       group context since the claim (a reply there means it did
       answer, so stay silent even though the claim is stale);
-      no claim at all -> "no_claim" (the caller waits briefly for
-      the first bot's claim to appear, then answers as fallback)."""
+      no claim at all -> "silent" if the other bot already replied
+      in the group context at or after `since_ts` (its claim never
+      landed, but its reply did — 6 Dec 2026 bare-/help incident),
+      else "no_claim" (the caller waits briefly for the first bot's
+      claim to appear, then answers as fallback). `since_ts` is the
+      receipt time of Ben's message (no tolerance: a reply to THIS
+      message always lands after receipt)."""
     setting = priority_setting(base_dir, chat_id)
     if setting == "both":
         return "answer"
@@ -569,6 +591,10 @@ def priority_gate(base_dir: Path, chat_id, message_id,
         return "answer"
     entry = _claim_entry(base_dir, chat_id, message_id)
     if entry is None:
+        if since_ts is not None:
+            for peer in read_peer_messages(base_dir, chat_id, my_bot_name):
+                if float(peer.get("ts", 0) or 0) >= since_ts:
+                    return "silent"
         return "no_claim"
     at = float(entry.get("at", 0) or 0)
     if time.time() - at > PRIORITY_CLAIM_TIMEOUT_SECONDS:

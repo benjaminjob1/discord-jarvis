@@ -1021,14 +1021,17 @@ class JudgeTests(unittest.TestCase):
         bridge = make_bridge(opencode_key="")
         self.assertIsNone(self.run_async(judge_addressed(bridge, "hello")))
 
-    def test_judge_addressed_unparsable_returns_none(self):
+    def test_judge_addressed_unparsable_returns_fallback(self):
+        # An unparsable judgment is a failure, not "not directed":
+        # the caller answers anyway rather than dropping the message.
         bridge = make_bridge()
         replies = {(ARGON_MODEL, "Ben's message:"): (
             "not json", None, ARGON_MODEL)}
         with mock.patch.object(orchestrator, "opencode_chat",
                                _stub_chat(replies)):
-            self.assertIsNone(self.run_async(
-                judge_addressed(bridge, "hello")))
+            self.assertEqual(self.run_async(
+                judge_addressed(bridge, "hello")),
+                {"directed": True, "confidence": 0.0, "fallback": True})
 
 
 class VoiceIntentTests(unittest.TestCase):

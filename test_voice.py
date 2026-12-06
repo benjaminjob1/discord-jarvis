@@ -266,6 +266,86 @@ async def test_session_attach(tmp):
     check("play while playing is False", voice.play_tts_bytes(busy, b"x") is False)
 
 
+async def test_dave_patched_receive(tmp):
+    """DAVE-patched receive (spec §7 Phase 3), mocked at the sink.
+
+    The fork decrypts via the voice client's DAVE session before Opus
+    decode and hands the sink decrypted 48 kHz stereo PCM in 20 ms
+    frames — exactly what this feeds the real sink class. It also
+    covers the two failure shapes the fork has to survive: the first
+    packet arriving before the SPEAKING event resolves the member
+    (user=None — Bug A in the field report) and a decode failure, which
+    the fork answers with silence/FEC frames instead of killing the
+    reader. The fork itself is verified at Phase B install (pinned
+    commit e0cc062, version 0.5.4a); the live voice test is the gate.
+    """
+    import time as _time
+    fake_bot = FakeBot(tmp)
+    vc = FakeVC()
+    chan = SimpleNamespace(name="general", guild=SimpleNamespace(name="Test"))
+    msg = await voice.attach_listening(fake_bot, vc, chan)
+    check("dave: attach starts sink", vc.listened and "Listening" in msg)
+    session = fake_bot.voice_session
+    sink = voice._make_sink(session)
+    ben = SimpleNamespace(id=int(BEN_ID))
+    other = SimpleNamespace(id=int(OTHER_ID))
+
+    # First packet before the SPEAKING event resolves the member, and a
+    # decode failure (empty PCM): both must be dropped, not crash.
+    sink.write(None, SimpleNamespace(pcm=pcm(0.02)))
+    sink.write(ben, SimpleNamespace(pcm=b""))
+    sink.write(ben, SimpleNamespace(pcm=None))
+
+    # 2 s of Ben's speech as 100 x 20 ms frames, the way the patched
+    # decoder emits them; another user's frames interleave (separate
+    # chunker bucket — Ben's chunk must be unaffected).
+    frame = pcm(0.02)
+    for _ in range(100):
+        sink.write(ben, SimpleNamespace(pcm=frame))
+    for _ in range(50):
+        sink.write(other, SimpleNamespace(pcm=frame))
+    out = session.chunker.flush_stale(now=_time.monotonic() + 5.0)
+    by_user = {uid: wav for uid, wav in out}
+    check("dave: Ben's 2 s chunk flushed", int(BEN_ID) in by_user
+          and abs(wav_seconds(by_user[int(BEN_ID)]) - 2.0) < 0.01)
+    check("dave: other user's frames kept separate",
+          int(OTHER_ID) in by_user)
+
+    # The flushed chunk transcribes and replies (full loop).
+    media = FakeMedia()
+    reply = await voice.handle_voice_transcript(
+        fake_bot, int(BEN_ID), "Ben", by_user[int(BEN_ID)],
+        "voice #general", media_mod=media, gemini_fn=fake_gemini)
+    check("dave: decrypted frames transcribe + reply",
+          reply == "reply to: hello there")
+
+    # Silence-frame substitution on decode failure: a 2 s burst of
+    # silence frames (what the fork's FEC fallback emits) must not kill
+    # the session — real speech right after it still flows.
+    silence = b"\x00" * int(2.0 * voice.BYTES_PER_SECOND)
+    frame_bytes = int(0.02 * voice.BYTES_PER_SECOND)  # one 20 ms frame
+    for i in range(0, len(silence), frame_bytes):
+        sink.write(ben, SimpleNamespace(pcm=silence[i:i + frame_bytes]))
+    check("dave: session still running after silence burst", session._running)
+    for _ in range(100):
+        sink.write(ben, SimpleNamespace(pcm=frame))
+    out = session.chunker.flush_stale(now=_time.monotonic() + 5.0)
+    by_user = {uid: wav for uid, wav in out}
+    # Silence and speech arrive back-to-back with no gap, so they form
+    # one 4 s chunk (2 s silence + 2 s speech) — the point is the
+    # session kept working, not that silence splits chunks.
+    check("dave: speech after silence burst still chunks",
+          int(BEN_ID) in by_user
+          and abs(wav_seconds(by_user[int(BEN_ID)]) - 4.0) < 0.01)
+    reply = await voice.handle_voice_transcript(
+        fake_bot, int(BEN_ID), "Ben", by_user[int(BEN_ID)],
+        "voice #general", media_mod=media, gemini_fn=fake_gemini)
+    check("dave: speech after silence burst still replies",
+          reply == "reply to: hello there")
+    msg = await voice.leave_voice(fake_bot)
+    check("dave: leave still works", vc.disconnected and "Left" in msg)
+
+
 def test_env():
     ok, reason = voice.voice_available()
     check(f"voice_available on this VM ({reason})", ok)
@@ -281,6 +361,7 @@ async def main() -> int:
         await test_failure_modes(tmp)
         await test_voice_delivery_flag(tmp)
         await test_session_attach(tmp)
+        await test_dave_patched_receive(tmp)
     test_env()
     print("ALL VOICE TESTS PASSED")
     return 0

@@ -267,25 +267,30 @@ def parse_judgment_response(text: str) -> dict | None:
 
 async def judge_addressed(bridge, text: str) -> dict | None:
     """Judge whether an unnamed Ben group message is directed at the
-    bots. Returns {"directed", "confidence"} or None (no key, call
-    failed, or unparsable — the caller stays silent). Never raises.
-    Uses Argon via Go directly: the judgment is tiny, Fable would
-    cost pay-as-you-go credits for it, and Haiku never makes judgment
-    calls."""
+    bots. Returns {"directed", "confidence"}; {"directed": True,
+    "confidence": 0.0, "fallback": True} when the judgment call itself
+    failed (timeout, error, empty or unparsable reply — the caller
+    answers anyway rather than silently dropping Ben's message); or
+    None when no key is configured (no judgment possible — the caller
+    stays silent). Never raises. Uses Argon via Go directly: the
+    judgment is tiny, Fable would cost pay-as-you-go credits for it,
+    and Haiku never makes judgment calls."""
     if not getattr(bridge, "opencode_key", ""):
         return None
     try:
         reply, _flag, _actual = await opencode_chat(
             bridge.opencode_key, ARGON_MODEL, JUDGE_SYSTEM_PROMPT,
             f"Ben's message: {text}", bridge.opencode_session)
-    except Exception as exc:  # noqa: BLE001 - judgment failure -> silent
+    except Exception as exc:  # noqa: BLE001 - judgment failure -> fallback
         log.warning("Addressing judgment call failed: %s", exc)
-        return None
+        return {"directed": True, "confidence": 0.0, "fallback": True}
     if not reply:
-        return None
+        log.warning("Addressing judgment got an empty reply")
+        return {"directed": True, "confidence": 0.0, "fallback": True}
     verdict = parse_judgment_response(reply)
     if verdict is None:
         log.warning("Addressing judgment reply did not parse")
+        return {"directed": True, "confidence": 0.0, "fallback": True}
     return verdict
 
 

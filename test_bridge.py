@@ -106,6 +106,7 @@ def main() -> int:
         def server_message(author_id, content, mentions=None, reference=None):
             sent = []
             reactions = []
+            server_message.counter[0] += 1
 
             async def _send(text, _store=sent):
                 _store.append(text)
@@ -115,6 +116,7 @@ def main() -> int:
 
             channel = SimpleNamespace(name="general", id=123, send=_send)
             msg = SimpleNamespace(
+                id=server_message.counter[0],
                 author=SimpleNamespace(bot=False, id=author_id, voice=None),
                 guild=SimpleNamespace(name="TestServer"),
                 channel=channel,
@@ -125,6 +127,7 @@ def main() -> int:
                 add_reaction=_react,
             )
             return msg, sent, reactions
+        server_message.counter = [0]
 
         # 6a. Ben, no addressing -> ignored (new rule).
         before = inbox_text()
@@ -542,7 +545,7 @@ def main() -> int:
             return dict(decision)
 
         async def _fake_judge10(_bridge, text):
-            judge_calls.append(text)
+            judge_calls.append((_bridge.bot_name, text))
             return judge_verdict["value"]
 
         orig_direct10 = bot.try_direct_reply
@@ -588,7 +591,9 @@ def main() -> int:
             assert direct_calls and direct_calls[0][1] is None, direct_calls
             print("ok: DM never shares peer context (extra_context None)")
 
-            # 10b. Bot-chat OFF (default): never replies to the other bot.
+            # 10b. Bot-chat OFF (explicit — the default is on since
+            # 6 Dec 2026): never replies to the other bot.
+            botchat.set_botchat(bot.bridge_dir(), 123, False)
             before = inbox10()
             msg, sent = msg10("OtherBot, what do you think about VR?",
                               author_id=fake_jar.id, author_bot=True)
@@ -618,10 +623,11 @@ def main() -> int:
             print("ok: ask-one-off second message gets silence (consumed)")
 
             # 10d. /botchat on/off/status + plain-word triggers.
+            # (Still off from 10b, so status shows OFF first.)
             msg, sent = msg10("OtherBot, /botchat status")
             asyncio.run(neo.on_message(msg))
             assert sent and "OFF" in sent[0][1], sent
-            print("ok: /botchat status -> OFF by default")
+            print("ok: /botchat status -> OFF (off from 10b)")
             msg, sent = msg10("OtherBot, /botchat on")
             asyncio.run(neo.on_message(msg))
             assert sent == [("text", "Got it — we can chat to each other in this server now.")], sent
@@ -936,6 +942,23 @@ def main() -> int:
             asyncio.run(neo.on_message(msg))
             assert sent == [], sent
             print("ok: /priority — named message, only the named bot")
+            # 10m2. Gate-first (6 Dec 2026): the non-priority bot does
+            # NOT judge a neither-named message when the priority bot
+            # has claimed it — the gate decides who judges at all, so
+            # two independent judgments can never disagree. (Symptom A:
+            # Jarvis's judgment timed out while OtherBot's said
+            # directed, and OtherBot answered alone.)
+            judge_verdict["value"] = {"directed": True, "confidence": 0.9}
+            botchat.set_priority(bot.bridge_dir(), 123, "jarvis")
+            judge_calls.clear()
+            msg, sent = msg10("what are your usage")
+            asyncio.run(jar.on_message(msg))
+            assert sent == [("text", "direct answer")], sent
+            sent.clear()
+            asyncio.run(neo.on_message(msg))
+            assert sent == [], sent
+            assert judge_calls == [("jarvis", "what are your usage")], judge_calls
+            print("ok: gate-first (non-priority bot never judges a claimed message)")
             # /priority status shows the current setting.
             msg, sent = msg10("OtherBot, /priority status")
             asyncio.run(neo.on_message(msg))

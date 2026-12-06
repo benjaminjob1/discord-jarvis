@@ -47,9 +47,12 @@ model); a normal typed message stays text-only. A bare voice note from
 Ben in a server is the "neither named" case, so only the
 first-priority bot answers it (/priority jarvis | otherbot | both |
 status, Jarvis first by default); replying to one bot's message with a
-voice note addresses only that bot. Voice RECEIVE (hearing people in a
-voice channel) is not supported — !join is for speaking replies aloud
-only.
+voice note addresses only that bot. Live voice in a voice channel
+(!join / !leave, see convai_bridge.py): Ben talks and the ElevenLabs
+agent answers in real time, Ben-only hearing, 60-minute session cap;
+past the 75 included minutes a month the bot asks Ben to confirm
+first. If live voice cannot start, !join falls back to the turn-based
+listener (voice.py) and spoken replies.
 
 Presence greetings (see presence.py): OFF by default; /greetings
 on|off|status controls them. When on, the bot DMs Ben when he comes
@@ -86,9 +89,11 @@ $0.05 per video). "/search ..." and
 time-sensitive questions ("what's the latest on ...") get live Brave
 Search results fed to the direct LLM as context, with sources. "!join" /
 "!leave" in a server channel make the bot join / leave the voice channel
-Ben is in; while joined, direct-LLM replies are also spoken via ElevenLabs
-TTS. Live voice *receive* is NOT built here — that is a separate
-experimental piece (discord-ext-voice-recv).
+Ben is in. !join starts a live ConvAI session (convai_bridge.py) when
+available — Ben talks, the agent answers in real time — and falls back
+to the turn-based listener (voice.py) with spoken direct-LLM replies
+when it cannot. While a live session is running, text replies stay
+text-only (no TTS talking over the agent).
 
 Phase 3 presence + server members (see presence.py): with the Presence
 and Server Members intents on (portal AND code), Ben can ask "how many
@@ -146,6 +151,11 @@ import media
 import presence as presence_mod
 import search
 import voice as voice_mod
+
+try:
+    import convai_bridge
+except ImportError:  # live voice unavailable; !join stays turn-based
+    convai_bridge = None
 from addressing import (addresses_only_other, contains_bot_name,
                         contains_both_phrase, detect_tell_muse,
                         strip_leading_name)
@@ -370,14 +380,16 @@ WELCOME_BACK_LINES = {
     "jarvis": "Welcome back, sir.",
 }
 
-# /help text (per bot — each notes its own name). The same twelve
-# commands as the Telegram bots; Discord has no setMyCommands
-# equivalent for prefix commands, so /help itself is the menu.
+# /help text (per bot — each notes its own name). The same thirteen
+# commands as the Telegram bots, plus !join / !leave; Discord has no
+# setMyCommands equivalent for prefix commands, so /help itself is the
+# menu.
 _HELP_BODY = (
     "/voice <message> — answer with a voice note and text\n"
     "/model <haiku|argon|fable|auto> <message> — answer with one model, just this once\n"
     "/botchat on|off|status — let us talk to each other in this server, or not\n"
     "/voicereply voice|text|both|default|status — how voice replies come back\n"
+    "!join / !leave — talk live in a voice channel (or leave it)\n"
     "/greetings on|off|status — welcome-back lines and presence greetings\n"
     "/subagents on|off|max <n>|depth <n>|status — control fan-out to sub-agents\n"
     "/priority jarvis|otherbot|both|status — who answers general messages first\n"
@@ -708,6 +720,12 @@ class BridgeBot(discord.Client):
         # resume); Ben's next message in that channel confirms or
         # declines it.
         self.pending_fanout = {}
+        # Live voice (ConvAI, convai_bridge.py): the session object
+        # while talking live, and one pending monthly-overage
+        # confirmation per channel (channel id -> ConvaiSession
+        # awaiting Ben's yes/no).
+        self.convai_session = None
+        self.pending_convai = {}
         # Phase 3 presence greeter (Ben only, rate-limited) and the last
         # channel Ben spoke in (fallback destination for greetings).
         self.presence_greeter = presence_mod.PresenceGreeter()
@@ -939,8 +957,10 @@ class BridgeBot(discord.Client):
             self.log.warning("Could not send voice reply: %s", exc)
 
     async def _handle_voice_command(self, message: discord.Message, cmd: str) -> None:
-        """!join / !leave (Ben only, server channels). No live voice
-        receive here — join is for speaking direct-LLM replies aloud."""
+        """!join / !leave (Ben only, server channels). !join starts a
+        live ConvAI session when available and falls back to the
+        turn-based listener (voice.py) when it cannot; !leave ends
+        whichever is running."""
         if message.guild is None:
             await self._send_text(
                 message.channel,
@@ -949,6 +969,11 @@ class BridgeBot(discord.Client):
             )
             return
         if cmd == "!leave":
+            session = getattr(self, "convai_session", None)
+            if session is not None and session.live:
+                msg = await session.stop()
+                await self._send_text(message.channel, msg)
+                return
             if getattr(self, "voice_session", None) is not None:
                 msg = await voice_mod.leave_voice(self)
                 self._voice_client = None
@@ -975,27 +1000,65 @@ class BridgeBot(discord.Client):
                 "then type !join.",
             )
             return
-        try:
-            if self._voice_client is not None and self._voice_client.is_connected():
-                if self._voice_client.channel == channel:
-                    if getattr(self, "voice_session", None) is None:
-                        listen_msg = await voice_mod.attach_listening(
-                            self, self._voice_client, channel)
-                        await self._send_text(message.channel, listen_msg)
-                        return
+        vc = self._voice_client
+        if vc is not None and vc.is_connected():
+            if vc.channel == channel:
+                session = getattr(self, "convai_session", None)
+                if session is not None and session.live:
+                    await self._send_text(
+                        message.channel,
+                        "I'm already talking live in your voice channel.")
+                    return
+                if getattr(self, "voice_session", None) is not None:
                     await self._send_text(message.channel, "I'm already in your voice channel.")
                     return
-                await self._voice_client.move_to(channel)
+                # Connected but no listener attached — attach turn-based.
+                listen_msg = await voice_mod.attach_listening(self, vc, channel)
+                await self._send_text(message.channel, listen_msg)
+                return
+            # In a different channel: leave it first so the new session
+            # connects fresh (discord.py refuses a second connect).
+            if getattr(self, "voice_session", None) is not None:
+                await voice_mod.leave_voice(self)
             else:
-                # VoiceRecvClient so live receive works; plain VoiceClient
-                # as a speak-only fallback if voice-recv is unavailable.
-                ok, reason = voice_mod.voice_available()
-                if ok:
-                    from discord.ext import voice_recv
-                    self._voice_client = await channel.connect(cls=voice_recv.VoiceRecvClient)
-                else:
-                    self.log.warning("Voice receive unavailable (%s); joining speak-only", reason)
-                    self._voice_client = await channel.connect()
+                try:
+                    await vc.disconnect()
+                except Exception as exc:  # noqa: BLE001 - disconnect must not crash
+                    self.log.warning("Voice disconnect error: %s", exc)
+            self._voice_client = None
+        # Live ConvAI first; turn-based is the fallback.
+        if convai_bridge is not None:
+            session, status, note = await convai_bridge.start_convai_session(
+                self, channel, message.channel, PATHS["state"])
+            if status == "live":
+                await self._send_text(message.channel, note)
+                return
+            if status == "needs_confirm":
+                self.pending_convai[message.channel.id] = session
+                await self._send_text(message.channel, note)
+                return
+            if status == "error":
+                await self._send_text(message.channel, note)
+                return
+            # "fallback": fall through to turn-based below; the note is
+            # prepended to the join message so Ben knows why.
+            await self._join_turn_based(message, channel, prefix=note + " ")
+            return
+        await self._join_turn_based(message, channel)
+
+    async def _join_turn_based(self, message: discord.Message, channel,
+                               prefix: str = "") -> None:
+        """Turn-based !join (voice.py): connect + attach the listener,
+        then tell Ben the bot will speak its replies aloud. `prefix`
+        carries the ConvAI fallback reason when one applies."""
+        try:
+            ok, reason = voice_mod.voice_available()
+            if ok:
+                from discord.ext import voice_recv
+                self._voice_client = await channel.connect(cls=voice_recv.VoiceRecvClient)
+            else:
+                self.log.warning("Voice receive unavailable (%s); joining speak-only", reason)
+                self._voice_client = await channel.connect()
         except Exception as exc:  # noqa: BLE001 - join failure is a plain reply
             self.log.warning("Could not join voice channel %s: %s", channel, exc)
             self._voice_client = None
@@ -1008,7 +1071,7 @@ class BridgeBot(discord.Client):
         listen_msg = await voice_mod.attach_listening(self, self._voice_client, channel)
         await self._send_text(
             message.channel,
-            f"Joined {channel.name} — I'll speak my replies out loud here. "
+            f"{prefix}Joined {channel.name} — I'll speak my replies out loud here. "
             f"{listen_msg} Type !leave when you're done.",
         )
 
@@ -1518,7 +1581,7 @@ class BridgeBot(discord.Client):
         bot-chat is on for this channel (or a one-off permission covers
         it) and the loop guard allows it — and only when the message
         addresses this bot by name/mention or as a reply to one of
-        its messages. Otherwise stay silent (bot-chat off is the
+        its messages. Otherwise stay silent (bot-chat on is the
         default). The other bot's messages are already in the shared
         group context; this handler never relays them to the inbox
         (they are not Ben's words)."""
@@ -1618,10 +1681,15 @@ class BridgeBot(discord.Client):
         "both", or the first bot has not claimed the message within a
         moment (the fallback — the first bot is down or stuck).
         False means stay silent; the first-priority bot is handling
-        it."""
+        it. The gate is given since_ts (receipt time of Ben's
+        message) so that a first bot which already replied without a
+        visible claim is still detected: its reply in the shared
+        group context counts as handling it (6 Dec 2026 bare-/help
+        incident on Telegram)."""
+        since_ts = time.time()
         verdict = await asyncio.to_thread(
             botchat.priority_gate, bridge_dir(), channel_id, message_id,
-            self.bot_name)
+            self.bot_name, since_ts)
         if verdict == "no_claim":
             # Both bots got the message at once and the first bot may
             # not have written its claim yet — give it a moment
@@ -1632,7 +1700,7 @@ class BridgeBot(discord.Client):
                 await asyncio.sleep(0.1)
                 verdict = await asyncio.to_thread(
                     botchat.priority_gate, bridge_dir(), channel_id,
-                    message_id, self.bot_name)
+                    message_id, self.bot_name, since_ts)
             if verdict == "no_claim":
                 # Still no claim: the first bot is down or stuck, so
                 # this bot answers anyway (the fallback).
@@ -1676,6 +1744,13 @@ class BridgeBot(discord.Client):
         await self._send_text(message.channel, reply)
 
     async def on_message(self, message: discord.Message) -> None:
+        # TEMPORARY (6 Dec 2026, Symptom B): log EVERY message this bot
+        # receives — author id + text snippet — so we can tell whether
+        # bot-to-bot messages are delivered at all. Remove once
+        # bot-chat delivery is confirmed or replaced.
+        self.log.info("Message received: author %s (bot=%s) in channel %s: %r",
+                      message.author.id, message.author.bot,
+                      message.channel.id, (message.content or "")[:80])
         # A message from a bot: only the OTHER bot's messages take the
         # bot-to-bot path (and only when bot-chat allows it); every
         # other bot is ignored.
@@ -1801,24 +1876,38 @@ class BridgeBot(discord.Client):
                               self.other_display, self.bot_cfg["name"])
                 return
             else:
+                # GATE FIRST (6 Dec 2026): only the first-priority bot
+                # judges whether a neither-named message is directed at
+                # the bots. Two independent judgments can disagree —
+                # one bot's call times out while the other answers —
+                # so the gate decides who judges at all. Settings
+                # commands are exempt: both bots apply them (only the
+                # first-priority bot confirms; the dispatch below
+                # handles that via via_general).
+                if not _is_settings_command(raw_text):
+                    if not await self._priority_gate_or_silent(
+                            message.channel.id, message.id):
+                        return
                 verdict = await judge_addressed(self, raw_text)
-                if verdict and verdict["directed"] and verdict["confidence"] >= 0.5:
+                if verdict is None:
+                    # No judge available (no key): stay silent.
+                    self.log.info("Smart addressing: not directed/unsure (%s) — "
+                                  "ignoring", "no verdict")
+                    return
+                if verdict.get("fallback"):
+                    # Judgment itself failed/timed out: do NOT silently
+                    # drop Ben's message — answer anyway.
+                    self.log.info("Smart addressing: judgment failed for %r — "
+                                  "answering anyway", raw_text[:60])
+                    via_general = True
+                elif verdict["directed"] and verdict["confidence"] >= 0.5:
                     self.log.info("Smart addressing: directed (confidence %.2f) "
                                   "for %r — answering", verdict["confidence"],
                                   raw_text[:60])
                     via_general = True
-                    # General (neither-named) message: only the
-                    # first-priority bot answers it — unless it is a
-                    # settings command, which both bots apply (only
-                    # the first-priority bot confirms; the dispatch
-                    # below handles that).
-                    if not _is_settings_command(raw_text):
-                        if not await self._priority_gate_or_silent(
-                                message.channel.id, message.id):
-                            return
                 else:
                     self.log.info("Smart addressing: not directed/unsure (%s) — "
-                                  "ignoring", verdict if verdict else "no verdict")
+                                  "ignoring", verdict)
                     return
 
         # Remember where Ben last spoke — fallback destination for
@@ -2235,6 +2324,44 @@ class BridgeBot(discord.Client):
         peer_context = (None if is_dm
                         else self.peer_context(message.channel.id))
 
+        # Pending live-voice confirmation (one per channel): Ben's next
+        # conversational message confirms ("yes") or declines ("no")
+        # starting a live session past the 75 included minutes.
+        # Anything else drops it and the new message is handled
+        # normally. A /voice command is not a conversational message —
+        # it leaves the pending confirmation in place.
+        pending_convai = (self.pending_convai.get(message.channel.id)
+                          if not force_voice else None)
+        if pending_convai is not None:
+            answer = parse_confirmation(text)
+            if answer in ("yes", "no"):
+                del self.pending_convai[message.channel.id]
+                self.relay_ben(str(message.author), author_id, where, text)
+                if answer == "yes":
+                    pending_convai.force = True
+                    status, note = await pending_convai.start()
+                    if status == "fallback":
+                        # Live voice still can't start — join turn-based
+                        # instead of leaving Ben with a fallback note
+                        # and no session at all.
+                        voice_state = getattr(message.author, "voice", None)
+                        vchannel = voice_state.channel if voice_state else None
+                        if vchannel is not None:
+                            await self._join_turn_based(message, vchannel,
+                                                        prefix=note + " ")
+                        else:
+                            await self._send_text(message.channel, note)
+                    else:
+                        await self._send_text(message.channel, note)
+                else:
+                    self.log.info("Live voice declined by Ben — no session started")
+                    await self._send_text(
+                        message.channel,
+                        "Okay — no live voice session. Type !join again any time.")
+                return
+            del self.pending_convai[message.channel.id]
+            self.log.info("Pending live-voice confirmation dropped — Ben moved on")
+
         # Pending fan-out confirmation (one per channel): Ben's next
         # conversational message confirms ("yes") or declines ("no")
         # it. Anything else drops the pending plan and the new message
@@ -2525,7 +2652,12 @@ class BridgeBot(discord.Client):
                                                 message.channel.id)
             else:
                 await self._send_text(message.channel, reply)
-            await self._speak_reply(reply)
+            # While a live ConvAI session is running, text replies stay
+            # text-only — the agent is already talking, and TTS would
+            # talk over it.
+            if not (getattr(self, "convai_session", None) is not None
+                    and self.convai_session.live):
+                await self._speak_reply(reply)
             return
 
         if is_dm:
@@ -2625,7 +2757,7 @@ def run_check(cfg: dict, bot_name: str) -> int:
     ffmpeg = shutil.which("ffmpeg")
     print(f"  ffmpeg (voice):   {ffmpeg or 'MISSING — TTS playback needs ffmpeg at /usr/bin/ffmpeg'}")
     print(f"  ElevenLabs TTS/STT: via custom.elevenlabs surrogate (no network call in --check)")
-    print("  Bot chat: /botchat on|off|status (default off, max 3 turns); "
+    print("  Bot chat: /botchat on|off|status (default on, max 3 turns); "
           "voice replies: /voicereply voice|text|both|default|status "
           "(default smart); greetings: /greetings on|off|status (default off)")
     print(f"  voice ids:        otherbot -> {media.VOICE_IDS['otherbot']} (Chris), jarvis -> {media.VOICE_IDS['jarvis']}")

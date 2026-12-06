@@ -109,8 +109,10 @@ class FakeAttachment:
 
 
 class FakeMessage:
+    _next_id = 1000
+
     def __init__(self, author, content="", guild=None, mentions=None,
-                 attachments=None, channel=None):
+                 attachments=None, channel=None, msg_id=None):
         self.author = author
         self.content = content
         self.guild = guild
@@ -118,6 +120,10 @@ class FakeMessage:
         self.attachments = attachments or []
         self.channel = channel or FakeChannel()
         self.reactions = []
+        if msg_id is None:
+            FakeMessage._next_id += 1
+            msg_id = FakeMessage._next_id
+        self.id = msg_id
 
     async def add_reaction(self, emoji):
         self.reactions.append(emoji)

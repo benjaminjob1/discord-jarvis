@@ -86,7 +86,8 @@ class ControlTests(unittest.TestCase):
     def test_claim_control_on_off_and_dedup(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            self.assertFalse(botchat.botchat_on(base, -100))
+            # Bot-chat is ON by default (6 Dec 2026).
+            self.assertTrue(botchat.botchat_on(base, -100))
             # First claim applies and confirms.
             self.assertTrue(botchat.claim_control(base, -100, "on",
                                                   "otherbot"))
@@ -106,7 +107,9 @@ class ControlTests(unittest.TestCase):
     def test_turns_and_loop_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            # Off: never replies to the other bot.
+            # Off (explicit — the default is on): never replies to
+            # the other bot.
+            botchat.set_botchat(base, -100, False)
             self.assertFalse(botchat.claim_bot_turn(base, -100, "jarvis"))
             self.assertEqual(botchat.turns_since_ben(base, -100), 0)
             botchat.claim_control(base, -100, "on", "otherbot")
@@ -124,7 +127,9 @@ class ControlTests(unittest.TestCase):
     def test_one_off_permission(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            # Off, but a one-off for jarvis lets jarvis answer once.
+            # Off (explicit — the default is on), but a one-off for
+            # jarvis lets jarvis answer once.
+            botchat.set_botchat(base, -100, False)
             botchat.set_one_off(base, -100, "jarvis", "otherbot")
             self.assertTrue(botchat.claim_bot_turn(base, -100, "jarvis"))
             # Consumed: the next claim (still off) fails.
@@ -139,6 +144,9 @@ class ControlTests(unittest.TestCase):
     def test_note_ben_message_keeps_fresh_one_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            # Off (explicit — the default is on): only a one-off can
+            # allow a turn, so this tests the one-off lifecycle.
+            botchat.set_botchat(base, -100, False)
             botchat.set_one_off(base, -100, "jarvis", "otherbot")
             # Ben's message arriving right after the ask was set must
             # NOT clear the fresh permission (both bots process Ben's
@@ -509,6 +517,51 @@ class PriorityTests(unittest.TestCase):
                                          "Here is the answer.")
             self.assertEqual(botchat.priority_gate(base, -100, 42, "otherbot"),
                              "silent")
+
+    def test_gate_no_claim_but_peer_replied_stays_silent(self):
+        # Regression (6 Dec 2026, bare /help): Jarvis answered, yet
+        # OtherBot saw no claim for the full 2s wait and
+        # double-replied. No claim exists here, but Jarvis's reply
+        # IS in the group context since Ben's message — so the
+        # non-priority bot must stay silent, not fall back.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Receipt time first (as in production), then the first
+            # bot's reply lands in the group context.
+            since_ts = time.time()
+            botchat.record_group_message(base, -100, "jarvis",
+                                         "I'm Jarvis, sir — here is "
+                                         "what I can do:")
+            self.assertEqual(botchat.priority_gate(
+                base, -100, 42, "otherbot", since_ts), "silent")
+
+    def test_gate_no_claim_no_peer_reply_still_no_claim(self):
+        # Same setup, but the first bot never replied: the
+        # non-priority bot still gets "no_claim" so the genuine-down
+        # fallback (answer after the wait) keeps working.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            since_ts = time.time()
+            self.assertEqual(botchat.priority_gate(
+                base, -100, 42, "otherbot", since_ts), "no_claim")
+
+    def test_gate_no_claim_peer_reply_before_message_answers(self):
+        # A peer reply from BEFORE Ben's message does not count: the
+        # first bot has not answered this message.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            botchat.record_group_message(base, -100, "jarvis",
+                                         "An old reply.")
+            state = botchat._load_state(base)
+            # Backdate the context entry by rewriting the file.
+            path = botchat.context_path(base, -100)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            entry = json.loads(lines[-1])
+            entry["ts"] = time.time() - 30
+            path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+            since_ts = time.time()
+            self.assertEqual(botchat.priority_gate(
+                base, -100, 42, "otherbot", since_ts), "no_claim")
 
     def test_should_confirm_settings(self):
         with tempfile.TemporaryDirectory() as tmp:

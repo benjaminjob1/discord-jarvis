@@ -35,10 +35,12 @@ transcripts stay in the inbox for Muse to answer via the outbox (relay).
 
 from __future__ import annotations
 
+import array
 import asyncio
 import ctypes.util
 import io
 import logging
+import math
 import shutil
 import threading
 import time
@@ -59,6 +61,81 @@ SILENCE_FLUSH_SECONDS = 1.2   # no audio for this long -> chunk is done
 MIN_CHUNK_SECONDS = 0.5       # shorter chunks are noise, drop them
 MAX_CHUNK_SECONDS = 15.0      # force-flush long monologues
 MAX_CONCURRENT_REPLIES = 1    # never overlap two voice replies
+
+# ---------------------------------------------------------------- TEMPORARY
+# DIAGNOSTIC (6 Dec 2026) — capture raw decoded PCM per user so we can hear
+# exactly what the bot hears. Active ONLY when a directory named
+# diag-voice-capture/ exists next to this file (created by hand on the VM,
+# never in git). A short "hello" is kept: capture happens in the sink
+# BEFORE chunking, so the 0.5 s min-chunk drop cannot lose it. Remove this
+# block and the _diag_* calls when the diagnosis is done.
+DIAG_DIR_NAME = "diag-voice-capture"
+DIAG_MAX_SECONDS = 180  # cap per user per session (~35 MB PCM)
+DIAG_LOG_EVERY_SECONDS = 1.0  # INFO summary cadence per user
+
+# TEMPORARY DIAGNOSTIC (6 Dec 2026) — log the fork's DAVE-decrypt gate
+# live. The 04:40 capture proved the sink PCM is noise, and the prime
+# suspect is PacketDecoder._process_packet skipping the DAVE decrypt
+# (dave_session.ready False) so Opus decodes still-DAVE-encrypted bytes
+# as loud noise, with no error and no dave_failures. Installed once per
+# process from VoiceSession._attach when the diag dir is active. Remove
+# with the rest of the diagnostic block.
+_DAVE_GATE_LOG = {"installed": False, "n": 0, "skipped": 0, "attempted": 0}
+_DAVE_GATE_LOG_MAX = 12
+
+
+def _install_dave_gate_logging() -> None:
+    """Wrap the fork's PacketDecoder._process_packet to log the DAVE gate.
+
+    Logs the first _DAVE_GATE_LOG_MAX evaluations (every gate input) at
+    INFO so we can see live whether the decrypt runs or is skipped, and
+    why. Never raises; the wrapper always calls through to the original.
+    Runs on the voice-recv reader thread: logging only, no blocking.
+    """
+    if _DAVE_GATE_LOG["installed"]:
+        return
+    try:
+        from discord.ext.voice_recv import opus as _recv_opus
+        _orig = _recv_opus.PacketDecoder._process_packet
+    except Exception as exc:  # noqa: BLE001 - diagnostic must never break voice
+        log.warning("dave gate logging unavailable: %s", exc)
+        return
+
+    def _logged_process(self, packet):
+        st = _DAVE_GATE_LOG
+        try:
+            if st["n"] < _DAVE_GATE_LOG_MAX:
+                conn = getattr(getattr(self, "vc", None), "_connection", None)
+                ds = getattr(conn, "dave_session", None) if conn is not None else None
+                gate = bool(
+                    getattr(_recv_opus, "has_dave", False)
+                    and not packet.is_silence()
+                    and getattr(packet, "decrypted_data", None) is not None
+                    and ds is not None
+                    and getattr(ds, "ready", False)
+                )
+                if gate:
+                    st["attempted"] += 1
+                else:
+                    st["skipped"] += 1
+                log.info(
+                    "dave gate #%d ssrc=%s silence=%s data=%s session=%s ready=%s "
+                    "proto=%s status=%s epoch=%s -> %s",
+                    st["n"], self.ssrc, packet.is_silence(),
+                    getattr(packet, "decrypted_data", None) is not None,
+                    ds is not None, getattr(ds, "ready", None) if ds is not None else None,
+                    getattr(conn, "dave_protocol_version", None) if conn is not None else None,
+                    getattr(ds, "status", None) if ds is not None else None,
+                    getattr(ds, "epoch", None) if ds is not None else None,
+                    "decrypt" if gate else "SKIP")
+                st["n"] += 1
+        except Exception:  # noqa: BLE001 - logging must never break decoding
+            pass
+        return _orig(self, packet)
+
+    _recv_opus.PacketDecoder._process_packet = _logged_process
+    _DAVE_GATE_LOG["installed"] = True
+    log.info("dave gate logging installed (first %d packets)", _DAVE_GATE_LOG_MAX)
 
 
 # ---------------------------------------------------------------- opus / env
@@ -300,6 +377,15 @@ def _make_sink(session: "VoiceSession"):
 
         def write(self, user, data) -> None:
             try:
+                # TEMPORARY DIAGNOSTIC (6 Dec 2026): capture raw PCM before
+                # chunking. user=None packets (SSRC not yet mapped) are
+                # captured under user id 0 so a mapping mix-up is visible.
+                # VoiceData has no .ssrc; the SSRC lives on data.packet.
+                if getattr(data, "pcm", None):
+                    session._diag_record(
+                        int(user.id) if user is not None else 0,
+                        data.pcm,
+                        getattr(getattr(data, "packet", None), "ssrc", None))
                 if user is None or not getattr(data, "pcm", None):
                     return
                 for uid, wav in session.chunker.add(int(user.id), data.pcm):
@@ -324,6 +410,148 @@ class VoiceSession:
         self._flusher_task: asyncio.Task | None = None
         self._reply_lock = asyncio.Lock()
         self._running = False
+        # TEMPORARY DIAGNOSTIC (6 Dec 2026): per-user raw PCM capture.
+        # Inactive unless diag-voice-capture/ exists next to voice.py.
+        self._diag_dir = Path(__file__).resolve().parent / DIAG_DIR_NAME
+        self._diag_active = self._diag_dir.is_dir()
+        self._diag_started = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        self._diag_files: dict[int, object] = {}
+        self._diag_stats: dict[int, dict] = {}
+
+    def _diag_dave_state(self, tag: str) -> None:
+        """TEMPORARY DIAGNOSTIC (6 Dec 2026): log the live DAVE session state.
+
+        Session present/ready/status/epoch/protocol version, the connection's
+        protocol version + downgrade flag, can_encrypt, Ben's passthrough
+        flag, and Ben's decryption stats (attempts/ok/fail/missing-key/
+        bad-nonce/passthrough). Never raises; never breaks voice.
+        """
+        if not self._diag_active:
+            return
+        try:
+            vc = self.vc
+            if vc is None:
+                log.info("dave state [%s]: no voice client", tag)
+                return
+            conn = getattr(vc, "_connection", None)
+            ds = getattr(conn, "dave_session", None) if conn is not None else None
+            ben_id = getattr(self.bot, "ben_id", None)
+            stats_txt = "n/a"
+            passthrough_txt = "n/a"
+            if ds is not None and ben_id:
+                try:
+                    st = ds.get_decryption_stats(int(ben_id))
+                    if st is not None:
+                        stats_txt = ("attempts=%s ok=%s fail=%s missing_keys=%s "
+                                     "bad_nonce=%s passthrough=%s" % (
+                                         st.attempts, st.successes, st.failures,
+                                         st.missing_keys, st.invalid_nonces,
+                                         st.passthroughs))
+                    else:
+                        stats_txt = "None"
+                except Exception as exc:  # noqa: BLE001
+                    stats_txt = "err %s" % exc
+                try:
+                    passthrough_txt = str(ds.can_passthrough(int(ben_id)))
+                except Exception as exc:  # noqa: BLE001
+                    passthrough_txt = "err %s" % exc
+            log.info(
+                "dave state [%s]: session=%s ready=%s status=%s epoch=%s "
+                "proto=%s conn_proto=%s downgraded=%s can_encrypt=%s "
+                "passthrough(ben)=%s decrypt_stats(ben)=%s",
+                tag, ds is not None,
+                getattr(ds, "ready", None) if ds is not None else None,
+                getattr(ds, "status", None) if ds is not None else None,
+                getattr(ds, "epoch", None) if ds is not None else None,
+                getattr(ds, "protocol_version", None) if ds is not None else None,
+                getattr(conn, "dave_protocol_version", None) if conn is not None else None,
+                getattr(conn, "dave_downgraded", None) if conn is not None else None,
+                getattr(conn, "can_encrypt", None) if conn is not None else None,
+                passthrough_txt, stats_txt)
+        except Exception as exc:  # noqa: BLE001 - diagnostic must never break voice
+            log.warning("dave state log failed [%s]: %s", tag, exc)
+
+    # TEMPORARY DIAGNOSTIC (6 Dec 2026) — see DIAG_DIR_NAME above.
+    def _diag_record(self, user_id: int, pcm: bytes, ssrc) -> None:
+        """Append one sink write's raw PCM to the per-user capture file.
+
+        Runs on the voice-recv reader thread: never raise, never block the
+        chunker. Per-write detail goes to DEBUG (bot logs at INFO); a
+        one-per-second INFO summary per user keeps the live picture.
+        """
+        if not self._diag_active:
+            return
+        try:
+            st = self._diag_stats.setdefault(user_id, {
+                "writes": 0, "bytes": 0, "rms_max": 0, "rms_last": 0,
+                "last_log": 0.0, "capped": False, "ssrc": ssrc})
+            if st["capped"]:
+                return
+            st["writes"] += 1
+            if st["writes"] == 1:
+                # TEMPORARY DIAGNOSTIC (6 Dec 2026): first audio from this
+                # user — dump the live DAVE session state with it.
+                self._diag_dave_state("first-write")
+            st["bytes"] += len(pcm)
+            st["ssrc"] = ssrc
+            samples = array.array("h")
+            samples.frombytes(pcm[:len(pcm) // 2 * 2])
+            rms = int(math.sqrt(sum(s * s for s in samples) / len(samples))) if samples else 0
+            st["rms_last"] = rms
+            st["rms_max"] = max(st["rms_max"], rms)
+            log.debug("diag voice write user=%s ssrc=%s bytes=%d dur=%.3fs rms=%d",
+                      user_id, ssrc, len(pcm), len(pcm) / BYTES_PER_SECOND, rms)
+            fh = self._diag_files.get(user_id)
+            if fh is None:
+                path = self._diag_dir / f"{self._diag_started}-{user_id}.pcm"
+                fh = open(path, "ab")
+                self._diag_files[user_id] = fh
+            fh.write(pcm)
+            fh.flush()
+            if st["bytes"] >= DIAG_MAX_SECONDS * BYTES_PER_SECOND:
+                st["capped"] = True
+                log.warning("diag voice capture capped at %ds for user %s",
+                            DIAG_MAX_SECONDS, user_id)
+            now = time.monotonic()
+            if now - st["last_log"] >= DIAG_LOG_EVERY_SECONDS:
+                st["last_log"] = now
+                log.info("diag voice user=%s ssrc=%s writes=%d bytes=%d dur=%.1fs rms_last=%d rms_max=%d",
+                         user_id, ssrc, st["writes"], st["bytes"],
+                         st["bytes"] / BYTES_PER_SECOND, st["rms_last"], st["rms_max"])
+        except Exception as exc:  # noqa: BLE001 - diagnostic must never break the sink
+            log.warning("diag voice record failed: %s", exc)
+
+    def _diag_finalize(self) -> None:
+        """Close capture files and write a WAV copy of each (same basename)."""
+        if not self._diag_active:
+            return
+        try:
+            for user_id, fh in list(self._diag_files.items()):
+                try:
+                    fh.close()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+                pcm_path = self._diag_dir / f"{self._diag_started}-{user_id}.pcm"
+                try:
+                    pcm_bytes = pcm_path.read_bytes()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("diag voice read-back failed for %s: %s", pcm_path, exc)
+                    continue
+                if not pcm_bytes:
+                    continue
+                wav_path = self._diag_dir / f"{self._diag_started}-{user_id}.wav"
+                try:
+                    wav_path.write_bytes(pcm_to_wav(pcm_bytes))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("diag voice wav write failed for %s: %s", wav_path, exc)
+                    continue
+                st = self._diag_stats.get(user_id, {})
+                log.info("diag voice capture saved user=%s ssrc=%s dur=%.1fs bytes=%d rms_max=%d -> %s",
+                         user_id, st.get("ssrc"), len(pcm_bytes) / BYTES_PER_SECOND,
+                         len(pcm_bytes), st.get("rms_max", 0), wav_path)
+            self._diag_files.clear()
+        except Exception as exc:  # noqa: BLE001 - diagnostic must never break stop()
+            log.warning("diag voice finalize failed: %s", exc)
 
     @property
     def where(self) -> str:
@@ -380,6 +608,10 @@ class VoiceSession:
             log.warning("Voice listen() failed: %s", exc)
             self._running = False
             return f"Joined, but listening failed ({exc}) — speak-only mode."
+        # TEMPORARY DIAGNOSTIC (6 Dec 2026): dump the live DAVE session
+        # state and start per-packet gate logging.
+        _install_dave_gate_logging()
+        self._diag_dave_state("attach")
         self._flusher_task = asyncio.create_task(self._flusher_loop())
         log.info("Voice session started in %s", self.where)
         return "Listening — say something and I'll answer out loud."
@@ -398,6 +630,15 @@ class VoiceSession:
 
     async def stop(self) -> str:
         self._running = False
+        # TEMPORARY DIAGNOSTIC (6 Dec 2026): final DAVE state + gate totals.
+        self._diag_dave_state("stop")
+        try:
+            log.info("dave gate totals: logged=%d attempted=%d skipped=%d",
+                     _DAVE_GATE_LOG["n"], _DAVE_GATE_LOG["attempted"],
+                     _DAVE_GATE_LOG["skipped"])
+        except Exception:  # noqa: BLE001 - diagnostic only
+            pass
+        self._diag_finalize()  # TEMPORARY DIAGNOSTIC (6 Dec 2026)
         if self._flusher_task is not None:
             self._flusher_task.cancel()
             try:
