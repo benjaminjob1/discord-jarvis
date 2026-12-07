@@ -1582,7 +1582,14 @@ class ConvaiSession:
         # interjection spoken over peer audio is attributed "peer" by
         # majority, but Ben is participating and his words must be
         # obeyed (decide_voice_turn), not answered as a peer turn.
+        # Log when the steering fires (7 Dec 2026, item 5b): the
+        # next diagnosis needs to tell whether Ben's interjections
+        # reach the Ben path at all.
         if ben_frames > 0:
+            if speaker == "peer":
+                log.info("Voice turn steered to Ben: majority said "
+                         "peer (ben=%d peer=%d) but Ben frames present",
+                         ben_frames, _peer_frames)
             speaker = "ben"
         self._turn_speaker = speaker
         # A fragment turn (garbled peer audio: "...", a word or two)
@@ -1657,6 +1664,19 @@ class ConvaiSession:
             except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
                 log.warning("Inbox append (user transcript) failed: %s", exc)
             self._record_voice_turn("Ben", text)
+            # Deterministic voice leave (7 Dec 2026, item 3): a Ben
+            # turn asking to leave ends the session through the stop
+            # path. The agent's end_call tool is discretionary — it
+            # ended a session unprompted on its own garbled "take my
+            # leave" line while ignoring Ben's spoken leave requests.
+            # Ben turns only: this branch never runs for a peer turn,
+            # and the detector excludes negations ("don't leave") and
+            # other objects ("leave it"). The turn is recorded above
+            # first, so the leave request stays in the context.
+            if voice_state.detect_voice_leave_intent(text):
+                log.info("Voice leave requested by Ben in %s: %r — "
+                         "ending session", self.where, text[:80])
+                await self.stop("Ben asked to leave in voice")
         else:
             # A peer turn: answered only when the active partner is
             # "both" (both bots addressed). Anything else, this bot

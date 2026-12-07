@@ -110,6 +110,15 @@ PEER_REPEAT_WINDOW_SECONDS = 300.0
 # responses). Garbled peer audio doubles words, so normalization
 # must collapse stutter first — see normalize_peer_text.
 PEER_REPEAT_SIMILARITY = 0.85
+# Second-gate thresholds for the repeat cap (7 Dec 2026, item 7):
+# token-set Jaccard and token-set containment (overlap / smaller
+# set). A concatenated re-transcription ("A. B." vs "A. B. A. B.")
+# scores below the difflib gate but its token sets are near-identical,
+# so either gate catching it counts as a duplicate. Same min-length
+# gate as difflib (4+ words, 20+ chars) applies — see
+# _is_near_duplicate.
+PEER_REPEAT_JACCARD = 0.75
+PEER_REPEAT_CONTAINMENT = 0.85
 PEER_REPEAT_RECENT = 4
 # Most peer-response texts kept per channel (a bound on the state
 # file, not a behaviour: the window prunes first).
@@ -546,7 +555,13 @@ def _is_near_duplicate(a: str, b: str) -> bool:
     PEER_REPEAT_SIMILARITY. Short lines are never fuzzy-matched:
     "reply 0" vs "reply 1" scores 0.86 yet is genuinely different
     content — only lines with enough substance to compare
-    (4+ words, 20+ chars) can be near-duplicates."""
+    (4+ words, 20+ chars) can be near-duplicates. Second gate
+    (7 Dec 2026, item 7): a concatenated re-transcription merges
+    two lines into one ("A. B." vs "A. B. A. B."), which scores
+    below the difflib gate even though it is the same content
+    repeated — so a token-set Jaccard at or above
+    PEER_REPEAT_JACCARD, or token-set containment at or above
+    PEER_REPEAT_CONTAINMENT, also counts as a duplicate."""
     if a == b:
         return True
     if not a or not b:
@@ -554,8 +569,18 @@ def _is_near_duplicate(a: str, b: str) -> bool:
     if (len(a) < 20 or len(b) < 20
             or len(a.split()) < 4 or len(b.split()) < 4):
         return False
-    return (difflib.SequenceMatcher(None, a, b).ratio()
-            >= PEER_REPEAT_SIMILARITY)
+    if (difflib.SequenceMatcher(None, a, b).ratio()
+            >= PEER_REPEAT_SIMILARITY):
+        return True
+    set_a, set_b = set(a.split()), set(b.split())
+    if not set_a or not set_b:
+        return False
+    overlap = len(set_a & set_b)
+    jaccard = overlap / len(set_a | set_b)
+    if jaccard >= PEER_REPEAT_JACCARD:
+        return True
+    containment = overlap / min(len(set_a), len(set_b))
+    return containment >= PEER_REPEAT_CONTAINMENT
 
 
 def try_peer_response(base_dir: Path, channel_id, text: str) -> bool:
@@ -596,6 +621,60 @@ def is_fragment_transcript(text: str) -> bool:
         return True
     words = re.findall(r"[A-Za-z0-9']+", text)
     return len(words) < 3
+
+
+# Deterministic voice leave (7 Dec 2026, item 3): a Ben-attributed
+# voice turn asking to leave ends the session through the stop path.
+# The agent's end_call tool is discretionary — it ended sessions
+# unprompted on its own garbled "take my leave" lines instead, and
+# ignored Ben's spoken leave requests. Only the Ben branch of
+# _on_user_transcript calls this (peer turns never reach it), so the
+# detector itself only has to recognise the request and its
+# negations. A "goodbye" on its own counts only when it IS the turn
+# (a short sign-off): "I said goodbye to Gareth yesterday" is a
+# story, not a request to end the call.
+_LEAVE_INTENT_VERB_RE = re.compile(
+    r"\b(?:leave|step\s+out|disconnect|hang\s+up|drop\s+out|get\s+out|"
+    r"sign\s+off)\b|\bend\s+(?:the\s+|this\s+)?(?:call|conversation|session)\b",
+    re.IGNORECASE)
+_LEAVE_INTENT_NEGATION_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never|not)\b[^.?!]{0,25}?\b"
+    r"(?:leave|step\s+out|disconnect|hang\s+up|drop\s+out|get\s+out|"
+    r"sign\s+off|end\s+(?:the\s+|this\s+)?(?:call|conversation|session))\b",
+    re.IGNORECASE)
+_LEAVE_INTENT_OBJECT_RE = re.compile(
+    r"\b(?:leave|step\s+out|disconnect|hang\s+up|drop\s+out)\b\s+"
+    r"(?:it|that|this|me|us|him|her|them|the\s+(?:poll|game|topic|"
+    r"channel\s+name))\b",
+    re.IGNORECASE)
+_LEAVE_INTENT_GOODBYE_RE = re.compile(
+    r"\b(?:goodbye|good\s+bye|bye|good\s+night|see\s+you)\b",
+    re.IGNORECASE)
+
+
+def detect_voice_leave_intent(text: str) -> bool:
+    """True when a Ben voice turn asks to end the call: a leave verb
+    ("leave", "step out", "disconnect", "hang up", "drop out",
+    "end the call") with a voice/conversation object — or with no
+    object at all ("both of you leave please") — or a short goodbye
+    sign-off. False for negations ("don't leave", "do not leave"),
+    for "leave it / leave that / leave me alone" (another object),
+    and for a goodbye mentioned in passing ("I said goodbye to
+    Gareth"). Pure function — unit-tested in test_voice_state.py."""
+    if not text or not text.strip():
+        return False
+    low = text.strip()
+    if _LEAVE_INTENT_NEGATION_RE.search(low):
+        return False
+    if _LEAVE_INTENT_VERB_RE.search(low):
+        if _LEAVE_INTENT_OBJECT_RE.search(low):
+            return False
+        return True
+    if _LEAVE_INTENT_GOODBYE_RE.search(low):
+        words = re.findall(r"[A-Za-z0-9']+", low)
+        if len(words) <= 5:
+            return True
+    return False
 
 
 # --- addressing decision (pure) ------------------------------------------

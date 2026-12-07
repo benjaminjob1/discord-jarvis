@@ -287,6 +287,21 @@ _SETTINGS_COMMANDS = ("botchat", "voicechat", "voicereply", "greetings",
                       "subagents", "priority")
 
 
+def _strip_quoted_spans(text: str) -> str:
+    """Remove quoted spans ('...' / "...") from `text` before a
+    name-addressing check: a name inside a quote is being MENTIONED,
+    not addressed. 7 Dec 2026, item 8: OtherBot's reply "I don't see
+    a voice channel called 'Jarvis what did I say in voice channel
+    btw' here." quoted Jarvis's name, and Jarvis's bot-chat handler
+    treated the quote as an address and answered twice. The opening
+    quote must not follow a letter or digit, so "don't" is not
+    treated as a quote; a span must hold at least 2 chars."""
+    if not text:
+        return text
+    return re.sub(r"(?<![A-Za-z0-9])'[^']{2,}'|(?<![A-Za-z0-9])\"[^\"]{2,}\"",
+                  " ", text)
+
+
 def _is_settings_command(text: str) -> bool:
     """True when the message is a settings command (bare or with an
     @username suffix / argument)."""
@@ -820,6 +835,15 @@ class BridgeBot(discord.Client):
         # answers it with a channel name (6 Dec 2026, natural-language
         # voice join).
         self.pending_voice_join = {}
+        # One reply per addressed message per bot (7 Dec 2026, item
+        # 8c): (message id, normalized text) -> time claimed. A
+        # redelivered message, or the same message reaching the bot
+        # through two paths (pending-answer + main flow, Haiku +
+        # strong model), is answered once — the second claim loses.
+        # Keyed on (id, text) rather than id alone: test fakes reuse
+        # message ids across distinct messages. Pruned in
+        # _claim_ben_reply (entries older than an hour, cap 500).
+        self._ben_reply_claims = {}
         # Phase 3 presence greeter (Ben only, rate-limited) and the last
         # channel Ben spoke in (fallback destination for greetings).
         self.presence_greeter = presence_mod.PresenceGreeter()
@@ -1070,6 +1094,32 @@ class BridgeBot(discord.Client):
                 "but reply to nobody until Ben's Discord user id is configured."
             )
 
+    def _claim_ben_reply(self, message_id, text: str) -> bool:
+        """Claim the right to reply to one (message id, text) pair:
+        True on the first claim, False when this bot already replied
+        to it (7 Dec 2026, item 8c — Ben's rule: when he names one
+        bot, ONLY that bot replies, exactly ONCE). Entries older
+        than 3600 s are pruned on each call; the dict is capped at
+        500 entries. A message with no id cannot be claimed — fail
+        open (True). Never raises."""
+        try:
+            if message_id is None:
+                return True
+            now = time.time()
+            claims = self._ben_reply_claims
+            for key in [k for k, ts in claims.items()
+                        if now - ts > 3600.0]:
+                del claims[key]
+            key = (message_id, (text or "").strip().lower())
+            if key in claims:
+                return False
+            claims[key] = now
+            while len(claims) > 500:
+                claims.pop(next(iter(claims)))
+            return True
+        except Exception:  # noqa: BLE001 - a claim failure fails open
+            return True
+
     async def _send_text(self, channel, text: str) -> None:
         """Send a plain text message, logging (never raising) on failure."""
         try:
@@ -1095,7 +1145,13 @@ class BridgeBot(discord.Client):
         """!join / !leave (Ben only, server channels). !join starts a
         live ConvAI session when available and falls back to the
         turn-based listener (voice.py) when it cannot; !leave ends
-        whichever is running."""
+        whichever is running. One reply per message (7 Dec 2026,
+        item 8c): a redelivered command must not act or confirm
+        twice."""
+        if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
+            self.log.info("Voice command already handled for message %s — "
+                          "skipping duplicate", message.id)
+            return
         if message.guild is None:
             await self._send_text(
                 message.channel,
@@ -1227,6 +1283,12 @@ class BridgeBot(discord.Client):
             del self.pending_voice_join[message.channel.id]
             target = voice_mod.detect_pending_voice_answer(low)
             if target is not None:
+                if not self._claim_ben_reply(getattr(message, "id", None),
+                                             message.content or ""):
+                    self.log.info("Voice answer already handled for "
+                                  "message %s — skipping duplicate",
+                                  message.id)
+                    return True
                 if message.guild is None:
                     await self._send_text(
                         message.channel,
@@ -1250,6 +1312,10 @@ class BridgeBot(discord.Client):
         if intent is None:
             return False
         if message.guild is None:
+            if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
+                self.log.info("Voice intent already handled for message "
+                              "%s — skipping duplicate", message.id)
+                return True
             await self._send_text(
                 message.channel,
                 "Voice join only works in a server channel — join a voice "
@@ -1269,7 +1335,20 @@ class BridgeBot(discord.Client):
                 name)
             if channel is None:
                 return False
+            # One reply per message (7 Dec 2026, item 8c): a
+            # redelivered voice request must not join or confirm
+            # twice. Claimed only once the request is known to act
+            # (a join-maybe with no matching channel falls through
+            # to chat, and the main flow claims it there instead).
+            if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
+                self.log.info("Voice intent already handled for message "
+                              "%s — skipping duplicate", message.id)
+                return True
             await self._join_voice_channel(message, channel)
+            return True
+        if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
+            self.log.info("Voice intent already handled for message %s — "
+                          "skipping duplicate", message.id)
             return True
         return await self._join_voice_target(message, intent, asked=False)
 
@@ -1735,6 +1814,27 @@ class BridgeBot(discord.Client):
         return (author is not None and self.user is not None
                 and author.id == self.user.id)
 
+    async def _is_reply_to_answered_ben(self, message) -> bool:
+        """True when `message` is a reply to a Ben message this bot
+        already answered (7 Dec 2026, item 8c): the peer's reply to
+        Ben's message is not a fresh address to this bot. The parent
+        message's id must be in the reply-claim dict (any claimed
+        text) and its author must be Ben. Never raises."""
+        try:
+            resolved = await self._resolve_reference(message)
+            if resolved is None:
+                return False
+            author = getattr(resolved, "author", None)
+            if author is None or str(getattr(author, "id", "")) != str(self.ben_id):
+                return False
+            parent_id = getattr(resolved, "id", None)
+            if parent_id is None:
+                return False
+            return any(key[0] == parent_id
+                       for key in self._ben_reply_claims)
+        except Exception:  # noqa: BLE001 - a check failure is "not a reply"
+            return False
+
     async def _fanout_final_text(self, result: dict, where: str,
                                  reply_prefix: str | None = None) -> str:
         """Build the final fan-out reply text (combined answer, plus
@@ -1759,6 +1859,12 @@ class BridgeBot(discord.Client):
         """Deliver one reply: edit the referenced message when given
         (a confirmation question being answered), else reply to the
         incoming message. Best effort; True when the text reached Ben."""
+        if not self._claim_ben_reply(getattr(message, "id", None), body):
+            # Already delivered this reply (a resumed fan-out re-run
+            # for the same confirmation) — one reply per message.
+            self.log.info("Reply already delivered for message %s — "
+                          "skipping duplicate", message.id)
+            return True
         if ref_msg is not None:
             try:
                 await ref_msg.edit(content=body)
@@ -1875,15 +1981,44 @@ class BridgeBot(discord.Client):
             return
         names = ADDRESS_NAMES[self.bot_name]
         is_mention = self.user in message.mentions if self.user else False
+        # A name inside a quoted span is mentioned, not addressed
+        # (7 Dec 2026, item 8): the peer quoting Ben's words back
+        # ("I don't see a voice channel called 'Jarvis ...'") must
+        # not trigger a turn.
+        unquoted = _strip_quoted_spans(text)
         addressed = (
             is_mention
-            or contains_bot_name(text, names)
-            or contains_both_phrase(text)
+            or contains_bot_name(unquoted, names)
+            or contains_both_phrase(unquoted)
             or await self._is_reply_to_me(message)
         )
         if not addressed:
             self.log.info("Server message from %s not addressed to @%s — ignoring",
                           self.other_display, self.bot_cfg["name"])
+            return
+        # A peer message that is a reply to a Ben message this bot
+        # already answered is not a fresh address (7 Dec 2026, item
+        # 8c): answering it would double-reply to Ben's original
+        # message through the bot-chat path.
+        if await self._is_reply_to_answered_ben(message):
+            self.log.info("Peer message replies to a Ben message already "
+                          "answered — ignoring (no double reply)")
+            return
+        # Bot-chat trigger hygiene (7 Dec 2026, item 6): a turn about
+        # the voice session must not be generated or sent once this
+        # bot's own voice session has ended — after a session ends
+        # the bots kept chattering about the voice chat they were no
+        # longer in, from garbled transcripts, and inferred claims
+        # about Ben's speaking ability from them. The check runs on
+        # the peer's message before generating, and again on the
+        # generated reply before sending (a reply can drift onto the
+        # voice topic even when the peer's message did not).
+        if (voice_mod.is_voice_session_topic(text)
+                and not self._live_convai_in_channel(message.channel.id)):
+            self.log.info("Bot-chat turn skipped: peer message is about "
+                          "the voice session and this bot has no live "
+                          "voice session in channel %s",
+                          message.channel.id)
             return
         if not botchat.claim_bot_turn(bridge_dir(), message.channel.id,
                                       self.bot_name):
@@ -1906,6 +2041,17 @@ class BridgeBot(discord.Client):
         reply = await try_direct_reply(self, clean, annotate=False,
                                        extra_context=peer_context)
         if reply is None:
+            return
+        if (voice_mod.is_voice_session_topic(reply)
+                and not self._live_convai_in_channel(message.channel.id)):
+            self.log.info("Bot-chat reply skipped: generated reply is "
+                          "about the voice session and this bot has no "
+                          "live voice session in channel %s",
+                          message.channel.id)
+            return
+        if not self._claim_ben_reply(getattr(message, "id", None), text):
+            self.log.info("Bot-chat reply already sent for message %s — "
+                          "skipping duplicate", message.id)
             return
         self.append_reply_block(where, reply)
         await self._send_text(message.channel, reply)
@@ -2142,14 +2288,23 @@ class BridgeBot(discord.Client):
         # on pls" joins instead of needing a name or the judge. The
         # pending entry is consumed by the check either way (a
         # non-answer lapses the question and the message takes its
-        # normal path below).
+        # normal path below) — EXCEPT when the message names the
+        # OTHER bot only (7 Dec 2026, item 8b): that message is the
+        # other bot's to answer, and it must not consume this bot's
+        # pending question (the 00:06 incident: "Jarvis what did I
+        # say in voice channel btw" consumed OtherBot's pending
+        # question and produced a channel-name misparse).
         if self.pending_voice_join.get(message.channel.id):
-            pre_text = raw_text
-            if is_mention and self.user:
-                pre_text = re.sub(rf"<@!?{self.user.id}>", "", pre_text).strip()
-            pre_text = strip_leading_name(pre_text, ADDRESS_NAMES[self.bot_name])
-            if await self._handle_voice_join_intent(message, pre_text):
-                return
+            if not is_dm and await self._addressed_to_other(message, raw_text):
+                self.log.info("Pending voice question left in place — "
+                              "message names %s", self.other_display)
+            else:
+                pre_text = raw_text
+                if is_mention and self.user:
+                    pre_text = re.sub(rf"<@!?{self.user.id}>", "", pre_text).strip()
+                pre_text = strip_leading_name(pre_text, ADDRESS_NAMES[self.bot_name])
+                if await self._handle_voice_join_intent(message, pre_text):
+                    return
 
         # A voice-message attachment with no text cannot carry a name,
         # so addressing is impossible: a BARE voice note in a server is
@@ -3127,6 +3282,15 @@ class BridgeBot(discord.Client):
                 await self._send_voice_and_text(message, script,
                                                 message.channel.id)
                 return
+        # One reply per addressed message per bot (7 Dec 2026,
+        # item 8c): the Haiku fast path and the strong-model path
+        # both land here, and a redelivered message re-enters here
+        # too — claim BEFORE the LLM call, so a duplicate is never
+        # generated or sent.
+        if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
+            self.log.info("Already replied to message %s — skipping "
+                          "duplicate", message.id)
+            return
         reply = await try_direct_reply(
             self, inbox_text, model=decision["model"],
             annotate=not (force_voice or smart_voice or had_voice),

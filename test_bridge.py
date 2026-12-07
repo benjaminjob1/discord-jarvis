@@ -277,6 +277,7 @@ def main() -> int:
             def dm9(content):
                 sent = []
                 edits = []
+                dm9.counter[0] += 1
 
                 async def _send(text, _store=sent):
                     _store.append(text)
@@ -294,12 +295,14 @@ def main() -> int:
 
                 channel = SimpleNamespace(name="dm", id=456, send=_send)
                 msg = SimpleNamespace(
+                    id=dm9.counter[0],
                     author=SimpleNamespace(bot=False, id=999, voice=None),
                     guild=None, channel=channel, content=content,
                     mentions=[], attachments=[], reference=None,
                     add_reaction=_react, reply=_reply,
                 )
                 return msg, sent, edits
+            dm9.counter = [200]
 
             def server9(content):
                 msg, sent, edits = dm9(content)
@@ -1332,6 +1335,7 @@ def main() -> int:
 
             def msg12(content, author_member, guild, channel_id=123):
                 sent = []
+                msg12.counter[0] += 1
 
                 async def _send(text=None, file=None, **kw):
                     sent.append(text)
@@ -1346,10 +1350,11 @@ def main() -> int:
                 channel = SimpleNamespace(name="bots-chat", id=channel_id,
                                           send=_send)
                 return SimpleNamespace(
-                    id=1, author=author_member, guild=guild,
+                    id=msg12.counter[0], author=author_member, guild=guild,
                     channel=channel, content=content, mentions=[],
                     attachments=[], reference=None, add_reaction=_react,
                     reply=_reply), sent
+            msg12.counter = [100]
 
             me12 = author12(general12)
             g12 = guild12([general12, bots12, voice_a12, voice_b12], me12)
@@ -1642,6 +1647,177 @@ def main() -> int:
                       "voice guard")
             finally:
                 client.convai_session = None
+
+            # 13. Named-bot single reply + no channel-name misparse
+            # (7 Dec 2026, item 8) and bot-chat trigger hygiene
+            # (item 6): the 00:06 incident replay — Ben: "Jarvis
+            # what did I say in voice channel btw" — produced five
+            # replies (two channel-name misparses, a correct answer,
+            # an unasked chime-in, and a false "we cannot hear each
+            # other" claim). One reply, from the named bot only.
+            # 13a. OtherBot's side: a pending question is open, Ben
+            # names Jarvis only — OtherBot stays silent and the
+            # pending question is NOT consumed.
+            client.pending_voice_join[123] = True
+            msg, sent = msg12("Jarvis what did I say in voice channel "
+                              "btw", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == [], sent
+            assert client.pending_voice_join.get(123) is True
+            client.pending_voice_join.clear()
+            print("ok: 00:06 incident — OtherBot silent, pending "
+                  "question left in place")
+
+            # 13b. Jarvis's side: the same message, with a pending
+            # question open — Jarvis answers ONCE with the real
+            # answer, never with a channel-name misparse.
+            cfg13 = bot.load_config()
+            cfg13["ben_discord_id"] = "999"
+            jarvis13 = bot.BridgeBot(cfg13, "jarvis")
+            jarvis13.gemini_key = ""
+            fake_jarvis13 = SimpleNamespace(
+                id=1578790788773449888, name="Jarvis")
+            jarvis13._connection.user = fake_jarvis13
+            orig_direct13 = bot.try_direct_reply
+            orig_orch13 = bot.orchestrate
+
+            async def _fake_direct13(_bridge, text, **kw):
+                return ("the voice transcript shows you asked how "
+                        "OtherBot was doing, then paused.")
+
+            async def _fake_orch13(*_a, **_k):
+                return {"route": "chat_simple", "model": "claude-haiku-5-5",
+                        "action": "answer", "text": None, "parts": []}
+
+            bot.try_direct_reply = _fake_direct13
+            bot.orchestrate = _fake_orch13
+            try:
+                jarvis13.pending_voice_join[123] = True
+                msg, sent = msg12("Jarvis what did I say in voice "
+                                  "channel btw", me12, g12)
+                asyncio.run(jarvis13.on_message(msg))
+                assert len(sent) == 1, sent
+                assert "I don't see a voice channel called" not in sent[0], sent
+                assert "voice transcript shows" in sent[0], sent
+                assert jarvis13.pending_voice_join == {}
+                print("ok: 00:06 incident — Jarvis answers once, no "
+                      "channel-name misparse")
+
+                # 13c. A genuine pending answer still joins: the
+                # tightening must not break the "which channel?"
+                # flow.
+                start_calls12.clear()
+                jarvis13.pending_voice_join[123] = True
+                msg, sent = msg12("Bots Voice", me12, g12)
+                asyncio.run(jarvis13.on_message(msg))
+                assert sent == ["Joined voice #Bots Voice — I'm live in "
+                                "the channel now."], sent
+                assert start_calls12 == ["Bots Voice"], start_calls12
+                print("ok: pending answer 'Bots Voice' still joins")
+
+                # 13d. Both-named leave still acts (item 1 + item 8):
+                # "Both leave pls" leaves this bot too.
+                fake_session13 = FakeSession12(live=True)
+                client.convai_session = fake_session13
+                try:
+                    msg, sent = msg12("Both leave pls", me12, g12)
+                    asyncio.run(client.on_message(msg))
+                    assert fake_session13.stopped is True
+                    assert sent == ["Left the voice channel."], sent
+                    print("ok: 'Both leave pls' leaves this bot too")
+                finally:
+                    client.convai_session = None
+
+                # 13e. One reply per message (item 8c): the same
+                # message delivered twice is answered once.
+                msg, sent = msg12("Jarvis tell me a joke", me12, g12)
+                asyncio.run(jarvis13.on_message(msg))
+                asyncio.run(jarvis13.on_message(msg))
+                assert len(sent) == 1, sent
+                assert "voice transcript shows" in sent[0], sent
+                print("ok: redelivered message answered once")
+
+                # 13f. Bot-chat trigger hygiene (item 6): a peer
+                # message quoting a name is not an address; a
+                # voice-topic turn with no live session is skipped
+                # (before generating, and again on the reply); a
+                # normal turn still works.
+                def peer_msg13(content, reference=None):
+                    sent13 = []
+
+                    async def _send13(text=None, file=None, **kw):
+                        sent13.append(text)
+
+                    channel13 = SimpleNamespace(name="bots-chat", id=123,
+                                                send=_send13)
+                    return SimpleNamespace(
+                        id=9000,
+                        author=SimpleNamespace(
+                            bot=True, id=1578790788773449888),
+                        guild=SimpleNamespace(name="TestServer"),
+                        channel=channel13, content=content,
+                        mentions=[], attachments=[],
+                        reference=reference,
+                        add_reaction=lambda *a, **k: None,
+                        reply=lambda *a, **k: None), sent13
+
+                where13 = "#bots-chat in TestServer (channel 123)"
+                # A quoted name is mentioned, not addressed.
+                pmsg, psent = peer_msg13(
+                    "I don't see a voice channel called 'Jarvis what "
+                    "did I say in voice channel btw' here.")
+                asyncio.run(client._on_other_bot_message(pmsg, where13))
+                assert psent == [], psent
+                print("ok: bot-chat — quoted name is not an address")
+                # A voice-topic turn with no live session: skipped.
+                pmsg, psent = peer_msg13(
+                    "OtherBot, the voice chat got pretty tangled")
+                asyncio.run(client._on_other_bot_message(pmsg, where13))
+                assert psent == [], psent
+                print("ok: bot-chat — voice-topic turn skipped with no "
+                      "live session")
+                # A normal turn still works.
+                async def _fake_direct13_joke(_bridge, text, **kw):
+                    return ("Why did the chicken cross the road? To get "
+                            "to the other side.")
+
+                bot.try_direct_reply = _fake_direct13_joke
+                pmsg, psent = peer_msg13("OtherBot, tell me a joke")
+                asyncio.run(client._on_other_bot_message(pmsg, where13))
+                assert len(psent) == 1, psent
+                assert "chicken cross" in psent[0], psent
+                print("ok: bot-chat — normal turn still answered")
+                # A reply that drifts onto the voice topic is not sent.
+                async def _fake_direct13_drift(_bridge, text, **kw):
+                    return ("He asked us to leave the voice channel "
+                            "earlier.")
+
+                bot.try_direct_reply = _fake_direct13_drift
+                pmsg, psent = peer_msg13("OtherBot, what did Ben say?")
+                asyncio.run(client._on_other_bot_message(pmsg, where13))
+                assert psent == [], psent
+                print("ok: bot-chat — reply drifting to voice topic "
+                      "not sent")
+                # A peer message replying to a Ben message this bot
+                # already answered is not a fresh address.
+                bot.try_direct_reply = _fake_direct13
+                ben_msg13, _ = msg12("Jarvis what did I say in voice "
+                                     "channel btw", me12, g12)
+                assert client._claim_ben_reply(
+                    ben_msg13.id, ben_msg13.content or "")
+                ref13 = SimpleNamespace(
+                    resolved=SimpleNamespace(
+                        author=SimpleNamespace(id=999),
+                        id=ben_msg13.id))
+                pmsg, psent = peer_msg13(
+                    "OtherBot, did you hear that?", reference=ref13)
+                asyncio.run(client._on_other_bot_message(pmsg, where13))
+                assert psent == [], psent
+                print("ok: bot-chat — reply to an answered Ben message "
+                      "is not a fresh address")
+            finally:
+                bot.try_direct_reply = orig_direct13
+                bot.orchestrate = orig_orch13
         finally:
             bot.convai_bridge.start_convai_session = orig_start12
 

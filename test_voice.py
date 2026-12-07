@@ -416,6 +416,48 @@ def test_join_intent():
           d("leave the voice channel") == ("leave", None))
     check("join-intent: 'leave the server' does not fire",
           d("leave the server") is None)
+    # Bare join/leave (7 Dec 2026, item 1): a name in front, or a
+    # bare verb, must fire — "Jarvis join pls" and "Both leave pls"
+    # both returned None before.
+    check("join-intent: 'Jarvis join pls' fires as join-any",
+          d("Jarvis join pls") == ("join-any", None))
+    check("join-intent: 'OtherBot join pls' fires as join-any",
+          d("OtherBot join pls") == ("join-any", None))
+    check("join-intent: 'Both join pls' fires as join-any",
+          d("Both join pls") == ("join-any", None))
+    check("join-intent: 'Both leave pls' fires as leave",
+          d("Both leave pls") == ("leave", None))
+    check("join-intent: 'Bots leave pls' fires as leave",
+          d("Bots leave pls") == ("leave", None))
+    check("join-intent: 'join pls' fires as join-any",
+          d("join pls") == ("join-any", None))
+    check("join-intent: 'leave pls' fires as leave",
+          d("leave pls") == ("leave", None))
+    check("join-intent: 'leave the channel' fires as leave",
+          d("leave the channel") == ("leave", None))
+    check("join-intent: 'Jarvis leave the channel pls' fires as leave",
+          d("Jarvis leave the channel pls") == ("leave", None))
+    check("join-intent: bare 'join' fires as join-any",
+          d("join") == ("join-any", None))
+    check("join-intent: bare 'leave' fires as leave",
+          d("leave") == ("leave", None))
+    check("join-intent: 'Jarvis, join pls' (comma) fires as join-any",
+          d("Jarvis, join pls") == ("join-any", None))
+    check("join-intent: 'Both of you leave pls' fires as leave",
+          d("Both of you leave pls") == ("leave", None))
+    check("join-intent: 'you two join pls' fires as join-any",
+          d("you two join pls") == ("join-any", None))
+    check("join-intent: 'Jarvis disconnect pls' fires as leave",
+          d("Jarvis disconnect pls") == ("leave", None))
+    # Still must NOT fire: a question, an object after the verb.
+    check("join-intent: 'Jarvis, what is voice chat?' does not fire",
+          d("Jarvis, what is voice chat?") is None)
+    check("join-intent: 'join me in VRChat' stays a maybe",
+          d("join me in VRChat") == ("join-maybe", "me in VRChat"))
+    check("join-intent: 'leave it' does not fire",
+          d("leave it") is None)
+    check("join-intent: 'leave that' does not fire",
+          d("leave that") is None)
 
     p = voice.detect_pending_voice_answer
     check("pending-answer: 'the one I'm on' is join-self",
@@ -433,6 +475,25 @@ def test_join_intent():
           p("never mind") == ("join", "never mind"))
     check("pending-answer: empty is not an answer",
           p("  ") is None)
+    # Pending fallback tightening (7 Dec 2026, item 8a): a question
+    # is not a channel name — the 00:06 incident.
+    check("pending-answer: 'Jarvis what did I say in voice channel "
+          "btw' is NOT an answer",
+          p("Jarvis what did I say in voice channel btw") is None)
+    check("pending-answer: 'what did I say in voice channel btw' is "
+          "NOT an answer",
+          p("what did I say in voice channel btw") is None)
+    check("pending-answer: 'what channel am I in?' is NOT an answer",
+          p("what channel am I in?") is None)
+    check("pending-answer: 'where is the voice channel?' is NOT an "
+          "answer",
+          p("where is the voice channel?") is None)
+    check("pending-answer: 'can you hear me?' is NOT an answer",
+          p("can you hear me?") is None)
+    check("pending-answer: a 5-word name is NOT an answer",
+          p("My Cool Voice Channel Name") is None)
+    check("pending-answer: 'Bots Voice' (2 words) still names it",
+          p("Bots Voice") == ("join", "Bots Voice"))
 
     chans = [SimpleNamespace(name="General"),
              SimpleNamespace(name="Bots Voice"),
@@ -549,10 +610,42 @@ def test_both_bots_addressing():
           cmd("  ") is None)
 
 
+def test_voice_session_topic():
+    """is_voice_session_topic (7 Dec 2026, item 6): a bot-chat turn
+    about the voice session, so it can be skipped once the bot's own
+    voice session has ended. Pure function in voice.py."""
+    t = voice.is_voice_session_topic
+    check("voice-topic: 'the voice chat got pretty tangled' is a topic",
+          t("the voice chat got pretty tangled"))
+    check("voice-topic: 'I left the voice channel when you asked' is "
+          "a topic",
+          t("Yep, I left the voice channel when you asked, and Jarvis "
+            "is still around."))
+    check("voice-topic: the 00:07 Jarvis reply is a topic (it says "
+          "'vacated the voice channel')",
+          t("Indeed, sir — I am right here at your disposal. As "
+            "OtherBot noted, we both vacated the voice channel when "
+            "you asked us to leave, and we cannot actually hear each "
+            "other while in voice, only you."))
+    check("voice-topic: 'join the voice channel' is a topic",
+          t("should we join the voice channel?"))
+    check("voice-topic: plain chat is not a topic",
+          not t("hello there, how are you?"))
+    check("voice-topic: 'Voice notes have been failing transcription "
+          "lately' is NOT a voice-session topic (voice notes, not the "
+          "voice channel)",
+          not t("Voice notes have been failing transcription lately."))
+    check("voice-topic: empty is not a topic",
+          not t(""))
+    check("voice-topic: None is not a topic",
+          not t(None))
+
+
 async def main() -> int:
     test_chunker()
     test_join_intent()
     test_both_bots_addressing()
+    test_voice_session_topic()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         await test_full_loop(tmp)

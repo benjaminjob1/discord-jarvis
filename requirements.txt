@@ -7,9 +7,11 @@ discord.py==2.7.1
 # 24e5f7b4 (6 Dec 2026): e0cc062 plus the DAVE receive fix — drop
 # undecryptable E2EE packets instead of Opus-decoding them into noise
 # (dave-receive-fix.patch; the bridge's DAVE transition hook drives the
-# session to ready, so packets now decrypt). Revert to the PyPI release
-# once upstream merges PR #54 and tags it.
-discord-ext-voice-recv @ git+https://github.com/benjaminjob1/discord-ext-voice-recv.git@24e5f7b419299bf7f3ffa931fc4dfffd6abd72b2
+# session to ready, so packets now decrypt). 96610ce4 (7 Dec 2026):
+# encrypt-failure fallback in _get_voice_packet (one bad packet must
+# not kill playback) + unknown-SSRC onset buffering in router.py.
+# Revert to the PyPI release once upstream merges PR #54 and tags it.
+discord-ext-voice-recv @ git+https://github.com/benjaminjob1/discord-ext-voice-recv.git@96610ce47c7c317277e654bfc0a633d5c6d2648b
 davey==0.2.0
 PyNaCl==1.5.0
 # Realtime voice (ElevenLabs Conversational AI bridge, convai_bridge.py).

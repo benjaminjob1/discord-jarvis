@@ -728,6 +728,42 @@ _JOIN_ME_RE = re.compile(
     r"(?:\s+(?:pls|please))?\s*[.?!]*$", re.IGNORECASE)
 _BARE_JOIN_RE = re.compile(r"^join\s+(.+?)[.?!]*$", re.IGNORECASE)
 
+# Bare join/leave (7 Dec 2026): "Jarvis join pls" and "Both leave
+# pls" both returned None — every rule above needs a voice noun, a
+# self-reference, or a bare "join" at the very start of the text, so
+# a name in front ("Jarvis join pls") or a bare leave ("leave pls")
+# fell through to the LLM, which claimed the action and stalled (or
+# claimed it happened when it had not). After stripping one leading
+# bot name / both-word ("Jarvis", "OtherBot", "Neon", "bots",
+# "both", "both of you", "you two", "you both", "you guys", "you
+# all") and optional pls/please, the remainder must be essentially
+# just a join/leave verb plus optional "the (voice) channel" and
+# optional pls/please/punctuation — anything else after the verb
+# ("join me in VRChat", "join the VR poll", "join voice later") is
+# NOT a bare request and falls through to the rules below as before.
+# "leave the channel" is included: in #bots-chat "the channel" is
+# unambiguous (there is only one voice channel under discussion).
+_BARE_VOICE_VERB_RE = re.compile(
+    r"^(?:(?:jarvis|otherbot|neon|bots|both of you|both|you two|"
+    r"you both|you guys|you all)[,:\s]+)?"
+    r"(?:(?:pls|please)\s+)?"
+    r"(join|leave|disconnect|exit|drop\s+out|step\s+out|hop\s+in|get\s+in)\b"
+    r"(?:\s+(?:the\s+)?(?:voice\s+channel|voice|vc|channel))?"
+    r"(?:\s+(?:pls|please))?\s*[.?!]*$",
+    re.IGNORECASE)
+
+# A bot-chat turn about the voice session (7 Dec 2026, item 6): the
+# peer's message, or a generated reply, that talks about the voice
+# channel/chat/session or about leaving/joining voice. Such a turn
+# must not be sent once this bot's own voice session has ended —
+# after a session ends the bots kept chattering about the voice chat
+# they were no longer in, from garbled transcripts.
+_VOICE_SESSION_TOPIC_RE = re.compile(
+    r"voice\s+(?:channel|chat|transcript|session|call)"
+    r"|\bvoice\b[^.?!]{0,40}?\b(?:leave|left|join|step\s+out|disconnect)\b"
+    r"|\b(?:leave|left|join|step\s+out|disconnect)\b[^.?!]{0,40}?\bvoice\b",
+    re.IGNORECASE)
+
 # Self-referential channel phrases: "the one I am on", "my channel",
 # "the channel I'm in", "where I am". These only count as a join
 # request with a join verb, a pls/please, or as the answer to the
@@ -742,6 +778,14 @@ _SELF_REF_RES = (
 )
 _ON_NAME_RE = re.compile(
     r"\b(?:i'?m|i am)\s+(?:on|in)\s+(.+?)[.?!]*$", re.IGNORECASE)
+
+# Question words for the pending-answer fallback (7 Dec 2026, item
+# 8a): a reply containing one of these is a question, not a channel
+# name — see detect_pending_voice_answer.
+_PENDING_QUESTION_WORD_RE = re.compile(
+    r"\b(?:what|why|how|when|where|who|whom|whose|which|did|do|does|"
+    r"can|could|would|should|is|are|was|were|am|have|has|had)\b",
+    re.IGNORECASE)
 
 
 def _clean_channel_name(raw: str) -> str:
@@ -859,6 +903,12 @@ def detect_voice_join_intent(text):
             if tail:
                 return ("join", tail)
             return ("join-any", None)
+        m = _BARE_VOICE_VERB_RE.match(low)
+        if m:
+            verb = m.group(1).lower().replace(" ", "")
+            if verb in ("join", "hopin", "getin"):
+                return ("join-any", None)
+            return ("leave", None)
         if _JOIN_ME_RE.search(low):
             return ("join-self", None)
         if _has_self_ref(low) and (
@@ -873,6 +923,17 @@ def detect_voice_join_intent(text):
         return None
     except Exception:  # noqa: BLE001 - a detection failure is "no intent"
         return None
+
+
+def is_voice_session_topic(text) -> bool:
+    """True when `text` is about the voice session (see
+    _VOICE_SESSION_TOPIC_RE): a bot-chat turn on that topic must not
+    be generated or sent once this bot's voice session has ended
+    (7 Dec 2026, item 6). Never raises."""
+    try:
+        return bool(text) and bool(_VOICE_SESSION_TOPIC_RE.search(text))
+    except Exception:  # noqa: BLE001 - a detection failure is "not a topic"
+        return False
 
 
 def detect_pending_voice_answer(text):
@@ -903,6 +964,18 @@ def detect_pending_voice_answer(text):
             name = _clean_channel_name(m.group(1))
             if name:
                 return ("join", name)
+        # The bare-name fallback (7 Dec 2026, item 8a): it used to
+        # accept ANY 1–60 char string as a channel name, so Ben's
+        # question "Jarvis what did I say in voice channel btw" was
+        # answered with "I don't see a voice channel called 'Jarvis
+        # what did I say in voice channel btw' here." A genuine
+        # channel answer is a short name, not a question: reject
+        # anything with a "?" in it, anything containing a question
+        # word, and anything over 4 words. ("never mind" still
+        # passes — it is read as a name attempt, as before.)
+        if ("?" in low or _PENDING_QUESTION_WORD_RE.search(low)
+                or len(low.split()) > 4):
+            return None
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _\-'&]{0,60}", low):
             return ("join", low.strip())
         return None

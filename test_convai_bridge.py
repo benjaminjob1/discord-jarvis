@@ -2106,6 +2106,109 @@ class TestTwoBotVoice(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jarvis.interface.gated_dropped_chunks, 1)
         await self._stop_pair(neon, jarvis)
 
+    async def test_ben_voice_leave_ends_session(self):
+        # Deterministic voice leave (7 Dec 2026, item 3): Ben's
+        # spoken "both of you leave please" ends the session through
+        # the stop path — no waiting on the agent's end_call tool.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        # A hand-built session has no start_time, so stop() would
+        # skip the inbox note — give it one minute of session time.
+        jarvis.start_time = time.monotonic() - 61.0
+        await jarvis._on_user_transcript("both of you leave please")
+        self.assertFalse(jarvis.live)
+        self.assertTrue(jarvis._ended)
+        self.assertTrue(any("session ended" in text
+                            for _, text in jbot.replies))
+        # The other bot is untouched.
+        self.assertTrue(neon.live)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_peer_leave_line_does_not_end_session(self):
+        # The agent's own "take my leave" line, arriving as a peer
+        # turn, must never end the session (7 Dec 2026, item 3).
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        for _ in range(10):
+            neon.interface.feed_pcm(b"\x01" * 3840, "peer")
+        await neon._on_user_transcript("I shall take my leave")
+        self.assertEqual(neon._turn_speaker, "peer")
+        self.assertTrue(neon.live)
+        self.assertFalse(neon._ended)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_ben_leave_negation_does_not_end_session(self):
+        # "don't leave" is not a leave request (7 Dec 2026, item 3).
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        await jarvis._on_user_transcript("don't leave")
+        self.assertTrue(jarvis.live)
+        self.assertFalse(jarvis._ended)
+        await jarvis._on_user_transcript("leave it for now")
+        self.assertTrue(jarvis.live)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_ben_frames_steering_is_logged(self):
+        # Ben-frames steering (7 Dec 2026, item 5b): a turn whose
+        # frame majority says "peer" but which carries Ben frames is
+        # steered to Ben — and the steering is logged, so the next
+        # diagnosis can tell whether Ben's interjections reach the
+        # Ben path.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        for _ in range(10):
+            neon.interface.feed_pcm(b"\x01" * 3840, "peer")
+        for _ in range(2):
+            neon.interface.feed_pcm(b"\x01" * 3840, "ben")
+        with self.assertLogs("convai", level="INFO") as logs:
+            await neon._on_user_transcript("OtherBot, wait a moment")
+        self.assertEqual(neon._turn_speaker, "ben")
+        self.assertTrue(any("steered to Ben" in line
+                            for line in logs.output),
+                        logs.output)
+        await self._stop_pair(neon, jarvis)
+
+    async def test_ben_turn_bypasses_peer_caps(self):
+        # Loop/repeat caps are peer-only (7 Dec 2026, item 5c): a
+        # Ben-addressed response is never suppressed by either cap,
+        # even with the peer-exchange cap exhausted and the same line
+        # already spoken twice.
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel_id))
+        self.assertFalse(
+            voice_state.try_peer_exchange(self.base, self.channel_id))
+        # The same line twice already, as peer responses.
+        line = "As you wish, sir, I shall remain silent."
+        for _ in range(2):
+            self.assertTrue(
+                voice_state.try_peer_response(self.base, self.channel_id,
+                                              line))
+        # A Ben turn answering with the same line: neither cap bites.
+        jarvis._turn_speaker = "ben"
+        jarvis._turn_is_fragment = False
+        jarvis._turn_disposition = "answer"
+        for _ in range(3):
+            await jarvis._on_agent_response(line)
+            self.assertFalse(jarvis._response_gated_drop)
+        action = await jarvis.voice_output_action(b"\x01" * 3840)
+        self.assertEqual(action, "play")
+        await self._stop_pair(neon, jarvis)
+
+    async def test_peer_turn_still_capped(self):
+        # The same setup as above, but a PEER turn: the exhausted
+        # exchange cap drops the response (the caps still work).
+        neon, nbot, jarvis, jbot = await self._live_pair()
+        for _ in range(voice_state.MAX_PEER_EXCHANGES):
+            self.assertTrue(
+                voice_state.try_peer_exchange(self.base, self.channel_id))
+        jarvis._turn_speaker = "peer"
+        jarvis._turn_is_fragment = False
+        jarvis._turn_disposition = "answer_both"
+        jarvis._peer_exchange_counted_for_response = False
+        jarvis._response_gated_drop = False
+        action = await jarvis.voice_output_action(b"\x01" * 3840)
+        self.assertEqual(action, "drop")
+        self.assertTrue(jarvis._response_gated_drop)
+        await self._stop_pair(neon, jarvis)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

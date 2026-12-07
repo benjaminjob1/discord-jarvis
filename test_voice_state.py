@@ -414,5 +414,94 @@ class TestFragmentTranscript(unittest.TestCase):
             vs.is_fragment_transcript("Tell me a joke, please"))
 
 
+class TestVoiceLeaveIntent(unittest.TestCase):
+    """detect_voice_leave_intent (7 Dec 2026, item 3): a Ben voice
+    turn asking to leave ends the session deterministically. Only
+    the Ben branch calls it — a peer turn (the agent's own "take my
+    leave" lines) never reaches it — so the detector only has to
+    recognise the request and its negations."""
+
+    def test_ben_leave_requests(self):
+        for text in ("both of you leave please", "leave",
+                     "leave the voice channel", "please leave",
+                     "step out", "disconnect", "hang up", "drop out",
+                     "goodbye", "goodbye guys", "bye",
+                     "end the call", "end this call", "both leave"):
+            self.assertTrue(vs.detect_voice_leave_intent(text), text)
+
+    def test_negations_do_not_leave(self):
+        for text in ("don't leave", "do not leave", "not leave",
+                     "never leave", "don't step out",
+                     "do not end the call", "don't end this call"):
+            self.assertFalse(vs.detect_voice_leave_intent(text), text)
+
+    def test_other_objects_do_not_leave(self):
+        for text in ("leave it", "leave that", "leave me alone",
+                     "leave the poll alone", "leave the game for now"):
+            self.assertFalse(vs.detect_voice_leave_intent(text), text)
+
+    def test_goodbye_in_passing_does_not_leave(self):
+        self.assertFalse(vs.detect_voice_leave_intent(
+            "I said goodbye to Gareth yesterday"))
+        self.assertFalse(vs.detect_voice_leave_intent(
+            "goodbye to everyone at the party last night was nice"))
+        self.assertFalse(vs.detect_voice_leave_intent("hello there"))
+        self.assertFalse(vs.detect_voice_leave_intent(""))
+        self.assertFalse(vs.detect_voice_leave_intent("  "))
+
+    def test_agent_take_my_leave_line_is_a_leave_request(self):
+        # "I shall take my leave" IS a leave request when BEN says
+        # it — the peer-turn guard is the call site (only the Ben
+        # branch of _on_user_transcript calls the detector), not
+        # this function.
+        self.assertTrue(vs.detect_voice_leave_intent(
+            "I shall take my leave"))
+
+
+class TestRepeatCapTokenSetGate(unittest.TestCase):
+    """Repeat-cap second gate (7 Dec 2026, item 7): token-set
+    Jaccard / containment catches concatenated re-transcriptions
+    that score below the difflib gate."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name)
+        self.channel = 808501366619504670
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_concatenated_retranscription_counts_as_duplicate(self):
+        line = ("as you wish sir i shall remain silent while you "
+                "speak")
+        doubled = line + " " + line
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             line))
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             doubled))
+        self.assertFalse(vs.try_peer_response(self.base, self.channel,
+                                              line))
+
+    def test_genuinely_different_lines_still_allowed(self):
+        self.assertTrue(vs.try_peer_response(
+            self.base, self.channel,
+            "the weather in marseille is sunny and warm today"))
+        self.assertTrue(vs.try_peer_response(
+            self.base, self.channel,
+            "the meeting starts at nine in the morning tomorrow"))
+        self.assertTrue(vs.try_peer_response(
+            self.base, self.channel,
+            "the weather in marseille is sunny and warm today"))
+
+    def test_reply_numbers_still_not_duplicates(self):
+        # The min-length gate still protects short lines.
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             "reply 0"))
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             "reply 1"))
+        self.assertTrue(vs.try_peer_response(self.base, self.channel,
+                                             "reply 0"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
