@@ -1,0 +1,33 @@
+[Unit]
+Description=NeonOtter/Jarvis Discord bridge bot (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/discord-bot
+ExecStart=%h/workspace/discord-bot/.venv/bin/python bot.py %i
+# Direct-LLM model pinned to gemini-3.5-flash-lite (free tier, verified
+# working live 4 Dec 2026), matching the Telegram launchers.
+Environment=GEMINI_MODEL=gemini-3.5-flash-lite
+Restart=on-failure
+RestartSec=10
+EnvironmentFile=-/home/hatch/.config/bot-env/tokens.env
+# Secrets now live in the protected 0600 file on disk
+# (/home/hatch/.config/bot-env/tokens.env), which survives resets
+# (Ben approved 7 Dec 2026). The systemd user env is still the live
+# source at runtime.
+# After Ben hands a token over via the Secure Vault flow, set it with:
+#   systemctl --user set-environment DISCORD_TOKEN_NEONOTTER=...
+#   systemctl --user set-environment DISCORD_TOKEN_JARVIS=...
+# and Ben's Discord user id with:
+#   systemctl --user set-environment BEN_DISCORD_ID=...
+# Video generation needs the Pollinations key the same way (free signup at
+# enter.pollinations.ai, stored as custom.pollinations):
+#   systemctl --user set-environment POLLINATIONS_API_KEY=<surrogate from dynamic_credential_entry('custom.pollinations')>
+# Then enable one instance per bot:
+#   systemctl --user enable --now discord-bot@neonotter.service
+#   systemctl --user enable --now discord-bot@jarvis.service
+
+[Install]
+WantedBy=default.target
