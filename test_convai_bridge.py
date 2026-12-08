@@ -84,9 +84,32 @@ def make_fake_elevenlabs():
         async def wait_for_session_end(self):
             return "conv_fake123"
 
+    class FakeClientTools:
+        """Mirrors the real SDK ClientTools surface convai_bridge uses:
+        register(name, handler, is_async) + is_registered(name)."""
+
+        def __init__(self, loop=None):
+            self.loop = loop
+            self.tools = {}
+
+        def register(self, tool_name, handler, is_async=False):
+            if tool_name in self.tools:
+                raise ValueError(f"Tool '{tool_name}' is already registered")
+            self.tools[tool_name] = (handler, is_async)
+
+        def is_registered(self, tool_name):
+            return tool_name in self.tools
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
     pkg.ElevenLabs = FakeClient
     mod.AsyncAudioInterface = FakeAudioInterface
     mod.AsyncConversation = FakeConversation
+    mod.ClientTools = FakeClientTools
     sys.modules["elevenlabs"] = pkg
     sys.modules["elevenlabs.conversational_ai"] = convai
     sys.modules["elevenlabs.conversational_ai.conversation"] = mod
@@ -2208,6 +2231,97 @@ class TestTwoBotVoice(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action, "drop")
         self.assertTrue(jarvis._response_gated_drop)
         await self._stop_pair(neon, jarvis)
+
+
+class TestConvaiClientTools(unittest.IsolatedAsyncioTestCase):
+    """Voice web_search client tool (8 Dec 2026): the agent declares
+    web_search in its prompt.tools; this module executes it. The
+    registry pattern is deliberate — a second tool is one entry in
+    CLIENT_TOOL_HANDLERS plus its agent-side definition."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def test_registry_has_web_search(self):
+        self.assertIn("web_search", cb.CLIENT_TOOL_HANDLERS)
+        self.assertTrue(callable(cb.CLIENT_TOOL_HANDLERS["web_search"]))
+
+    def test_handler_returns_results(self):
+        import search
+        fake = [
+            {"title": "Green Hell VR co-op lands",
+             "url": "https://store.steampowered.com/news/app/1782330",
+             "snippet": "Four-player co-op arrives on Steam."},
+            {"title": "VR Games Showcase",
+             "url": "https://example.com/showcase",
+             "snippet": "The show starts at 8pm."},
+        ]
+        with mock.patch.object(search, "web_search", return_value=fake) as ws:
+            out = cb._handle_web_search_tool(
+                {"query": "Green Hell VR co-op", "tool_call_id": "tc_1"})
+        ws.assert_called_once_with("Green Hell VR co-op", max_results=3)
+        self.assertIn("Green Hell VR co-op", out)
+        self.assertIn("Four-player co-op arrives on Steam.", out)
+        self.assertIn("store.steampowered.com", out)
+        self.assertIn("VR Games Showcase", out)
+        self.assertIn("Answer in your own words", out)
+
+    def test_handler_truncates_long_snippets(self):
+        import search
+        fake = [{"title": "T", "url": "https://example.com/x",
+                 "snippet": "x" * 500}]
+        with mock.patch.object(search, "web_search", return_value=fake):
+            out = cb._handle_web_search_tool({"query": "q"})
+        self.assertIn("…", out)
+        self.assertLess(len(out), 500)
+
+    def test_handler_no_results_is_plain_language(self):
+        import search
+        with mock.patch.object(search, "web_search", return_value=[]):
+            out = cb._handle_web_search_tool({"query": "obscure thing"})
+        self.assertIn("No web results found", out)
+        self.assertIn("say so plainly", out)
+
+    def test_handler_empty_query(self):
+        out = cb._handle_web_search_tool({"query": "   "})
+        self.assertIn("No search query was given", out)
+        out = cb._handle_web_search_tool({})
+        self.assertIn("No search query was given", out)
+
+    def test_handler_search_failure_never_raises(self):
+        import search
+        with mock.patch.object(search, "web_search",
+                               side_effect=RuntimeError("boom")):
+            out = cb._handle_web_search_tool({"query": "q"})
+        self.assertIn("Web search failed", out)
+        self.assertIn("say so plainly", out)
+
+    def test_make_client_tools_registers_web_search(self):
+        tools = cb.make_convai_client_tools()
+        self.assertIsNotNone(tools)
+        self.assertTrue(tools.is_registered("web_search"))
+
+    async def test_create_conversation_passes_client_tools(self):
+        bot = FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        session = cb.ConvaiSession(bot, channel, FakeTextChannel(),
+                                   self.state)
+        conv = session._create_conversation()
+        tools = conv.callbacks.get("client_tools")
+        self.assertIsNotNone(tools)
+        self.assertTrue(tools.is_registered("web_search"))
 
 
 if __name__ == "__main__":

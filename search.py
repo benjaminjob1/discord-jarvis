@@ -13,12 +13,27 @@ with no new account and no key:
   substrings "search-snippet-title", "snippet-url" and
   "generic-snippet". Verified live 4 Dec 2026: real results for a
   current-events query (Green Hell VR co-op date) with titles, URLs
-  and snippets.
+  and snippets. Live state 8 Dec 2026: Brave returns HTTP 429 from
+  the VM's IP on every request (plain and Chrome UAs, and after a
+  30 s wait — a persistent IP block, not a burst limit). _fetch
+  retries a 429 once after 5 s; when the block lifts, Brave works
+  again with no code change. If the 429 persists, the robust fix is
+  a Brave Search API key (free tier) — that needs Ben to create one,
+  it is not wired in here.
 - Fallback: DuckDuckGo's instant-answer API
   (https://api.duckduckgo.com/?q=...&format=json) — also no key, but
   it only returns Wikipedia-style abstracts, so it is weak for news.
   DuckDuckGo's HTML endpoints were tried too and only returned the
-  DDG homepage from this network, so they are not used.
+  DDG homepage from this network, so they are not used. Live state
+  8 Dec 2026: the HTML endpoints now serve a bot-challenge page from
+  the VM IP, and the API returns 200 with an empty abstract for news
+  queries — so the fallback is alive but rarely useful for news.
+  Bing HTML was probed 8 Dec 2026 as a third option and rejected:
+  reachable (200) but it serves wrong results from this IP (a
+  "Green Hell VR" query returns pages about the colour green), so
+  it would answer confidently with the wrong facts. Mojeek and
+  Ecosia return 403 from the VM IP; Google HTML returns 200 with no
+  usable results.
 
 Every function never raises: on any failure it logs and returns an
 empty result, so the caller falls back to the normal direct-LLM reply
@@ -31,6 +46,7 @@ import html
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,7 +144,10 @@ def _parse_ddg(payload: dict, max_results: int) -> list[dict]:
     return results[:max_results]
 
 
-def _fetch(url: str) -> bytes | None:
+def _fetch(url: str, _retry_429: bool = True) -> bytes | None:
+    """GET a URL, or None on any failure. A 429 is retried once after
+    5 s (Brave rate-limits in bursts; a persistent IP block still
+    fails, and the caller falls through to the next provider)."""
     req = urllib.request.Request(url, method="GET",
                                  headers={"User-Agent": USER_AGENT})
     try:
@@ -137,6 +156,14 @@ def _fetch(url: str) -> bytes | None:
                 log.warning("Search %s -> HTTP %s", url[:80], resp.status)
                 return None
             return resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429 and _retry_429:
+            log.warning("Search %s -> HTTP 429, one retry after 5 s",
+                        url[:80])
+            time.sleep(5)
+            return _fetch(url, _retry_429=False)
+        log.warning("Search fetch failed (%s): HTTP %s", url[:80], exc.code)
+        return None
     except Exception as exc:  # noqa: BLE001 - never raise
         log.warning("Search fetch failed (%s): %s", url[:80], exc)
         return None

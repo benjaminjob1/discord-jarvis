@@ -743,13 +743,28 @@ _BARE_JOIN_RE = re.compile(r"^join\s+(.+?)[.?!]*$", re.IGNORECASE)
 # NOT a bare request and falls through to the rules below as before.
 # "leave the channel" is included: in #bots-chat "the channel" is
 # unambiguous (there is only one voice channel under discussion).
+# Request frame + thanks fillers (8 Dec 2026): "Jarvis can you join
+# thx" also fell through — the verb was preceded by "can you" and
+# followed by "thx", neither of which the bare rule allowed. The
+# rule now accepts an optional polite request frame ("can/could/
+# will/would you", with an optional "please" on either side of it)
+# between the name and the verb, and trailing thanks fillers
+# ("thx", "thanks", "thank you", "ty") alongside pls/please. The
+# strictness is unchanged: the text must still END after the verb,
+# the optional channel and the fillers, so "can you join me in
+# VRChat", "can you join the VR poll" and "can you join us for
+# dinner" still fall through (the first two as join-maybe via the
+# bare-join rule below, the last as nothing at all).
 _BARE_VOICE_VERB_RE = re.compile(
     r"^(?:(?:jarvis|otherbot|neon|bots|both of you|both|you two|"
     r"you both|you guys|you all)[,:\s]+)?"
     r"(?:(?:pls|please)\s+)?"
+    r"(?:(?:can|could|will|would)\s+(?:you|u)\s+)?"
+    r"(?:(?:pls|please)\s+)?"
     r"(join|leave|disconnect|exit|drop\s+out|step\s+out|hop\s+in|get\s+in)\b"
     r"(?:\s+(?:the\s+)?(?:voice\s+channel|voice|vc|channel))?"
-    r"(?:\s+(?:pls|please))?\s*[.?!]*$",
+    r"(?:\s+(?:pls|please|thx|thanks|thank\s+you|ty)){0,2}"
+    r"\s*[.?!]*$",
     re.IGNORECASE)
 
 # A bot-chat turn about the voice session (7 Dec 2026, item 6): the
@@ -791,11 +806,16 @@ _PENDING_QUESTION_WORD_RE = re.compile(
 def _clean_channel_name(raw: str) -> str:
     """Strip filler words from a captured channel-name fragment:
     "the Bots" -> "Bots", "me in the" -> "me", "  General  " ->
-    "General", "into the Bots" -> "Bots", "General pls" -> "General"."""
+    "General", "into the Bots" -> "Bots", "General pls" -> "General".
+    Trailing thanks fillers ("thx", "thanks", "thank you", "ty") are
+    stripped too (8 Dec 2026): "join voice pls thx" must resolve as a
+    bare join-any, not as a channel literally named "pls thx"."""
     words = (raw or "").strip().split()
     while words and words[0].lower() in ("the", "into", "in", "to", "on"):
         words.pop(0)
-    while words and words[-1].lower() in ("in", "on", "the", "pls", "please"):
+    while words and words[-1].lower() in (
+            "in", "on", "the", "pls", "please",
+            "thx", "thanks", "thank", "ty", "you"):
         words.pop()
     return " ".join(words)
 

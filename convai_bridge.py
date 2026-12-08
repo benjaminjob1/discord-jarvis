@@ -1064,6 +1064,115 @@ def add_minutes(state_path, minutes: int) -> None:
     save_convai_counters(state_path, counters)
 
 
+# ---------------------------------------------------------------- client tools
+# (8 Dec 2026, voice web search — Ben: the voice agents could not
+# search the internet at all, while text search exists in search.py.
+# The ElevenLabs agent declares each tool in its prompt.tools
+# (name + parameter schema, applied via the API); this module is the
+# client side — the SDK calls the handler by name when the agent
+# invokes the tool, and the handler's returned string is what the
+# agent speaks from. Official SDK mechanism: AsyncConversation takes
+# a ClientTools instance (elevenlabs 2.81.0, verified against the
+# installed SDK); sync handlers run in the SDK's thread pool, so the
+# blocking web_search never stalls the conversation loop.
+#
+# Registry pattern (deliberate, for the follow-up): a new tool is ONE
+# entry in CLIENT_TOOL_HANDLERS plus its definition on the agent —
+# no changes to _create_conversation or the session. A future
+# delegate-to-orchestration tool plugs in exactly this way: its
+# handler takes the agent's parameters dict, hands the question to
+# the text orchestrator (Haiku triage -> strong model -> fan-out),
+# and returns the orchestrator's answer as a string. The two trigger
+# modes Ben chose for that follow-up (automatic when a voice
+# question is hard enough, and on-request when he asks for it) both
+# flow through the same handler: the agent's prompt decides WHEN to
+# call it (hard questions automatically, or when Ben says "ask the
+# text side" / "get Muse on this"), and the handler decides HOW
+# (triage + fan-out) — the plumbing does not care which mode fired.
+# The handler must return quickly enough for the agent's
+# response_timeout_secs (30 s for web_search): a delegate handler
+# would need the same budget, e.g. by streaming a short spoken
+# holding reply first, or by capping fan-out for voice calls.
+
+def _handle_web_search_tool(params: dict) -> str:
+    """Client-tool handler for `web_search`: run search.web_search and
+    return a short spoken-friendly result string for the agent.
+    `params` is the tool's parameters dict (plus tool_call_id, which
+    the SDK strips for the response — ignore it here). Never raises:
+    any failure is a plain-language string, so the agent can say so
+    instead of the tool erroring (is_error=True) mid-conversation."""
+    try:
+        import search as _search
+    except Exception:  # noqa: BLE001 - search module absent is "no results"
+        return ("Web search is not available right now — say so plainly "
+                "instead of guessing, and offer to pass the question to "
+                "the text side.")
+    try:
+        query = str((params or {}).get("query") or "").strip()
+        if not query:
+            return "No search query was given — ask Ben what to search for."
+        results = _search.web_search(query, max_results=3)
+    except Exception as exc:  # noqa: BLE001 - never raise out of a tool
+        log.warning("ConvAI web_search tool failed for %r: %s",
+                    str((params or {}).get("query"))[:60], exc)
+        return ("Web search failed just now — say so plainly instead of "
+                "guessing, and offer to pass the question to the text side.")
+    if not results:
+        return (f"No web results found for '{query}'. The live search is "
+                "unavailable right now — say so plainly instead of "
+                "guessing, and offer to pass the question to the text side.")
+    import urllib.parse
+    lines = [f"Web results for '{query}':"]
+    for i, item in enumerate(results, 1):
+        title = str(item.get("title") or "").strip()
+        snippet = str(item.get("snippet") or "").strip()
+        if len(snippet) > 200:
+            snippet = snippet[:197].rstrip() + "…"
+        url = str(item.get("url") or "")
+        domain = urllib.parse.urlparse(url).netloc or url
+        part = f"{i}. {title}"
+        if snippet:
+            part += f" — {snippet}"
+        if domain:
+            part += f" ({domain})"
+        lines.append(part)
+    lines.append("Answer in your own words, briefly, and name the source.")
+    return "\n".join(lines)
+
+
+# Tool name -> handler. The SDK calls handler(parameters_dict) and
+# speaks from the returned string. Keep handlers sync (the SDK runs
+# them in its thread pool) and side-effect free apart from the work
+# itself — a handler must never start a session, send a message, or
+# touch the voice client.
+CLIENT_TOOL_HANDLERS = {
+    "web_search": _handle_web_search_tool,
+}
+
+
+def make_convai_client_tools(loop=None):
+    """Build the ClientTools for one conversation, with every handler
+    in CLIENT_TOOL_HANDLERS registered. Returns None when the
+    ElevenLabs SDK is unavailable (AsyncConversation then falls back
+    to its own empty ClientTools, and the agent simply cannot call
+    any tool). A fresh instance per conversation: AsyncConversation
+    is single-use, and ClientTools.stop() is called when it ends.
+    `loop` is the conversation's running loop, so tool execution
+    shares it instead of spawning a second event-loop thread."""
+    try:
+        from elevenlabs.conversational_ai.conversation import ClientTools
+    except ImportError:
+        return None
+    try:
+        tools = ClientTools(loop=loop)
+        for name, handler in CLIENT_TOOL_HANDLERS.items():
+            tools.register(name, handler, is_async=False)
+        return tools
+    except Exception as exc:  # noqa: BLE001 - tools must never kill voice
+        log.warning("ConvAI client tools unavailable: %s", exc)
+        return None
+
+
 # ---------------------------------------------------------------- session
 
 class ConvaiSession:
@@ -1847,7 +1956,10 @@ class ConvaiSession:
 
     def _create_conversation(self):
         """Build a fresh AsyncConversation (single-use: a reconnect needs
-        a new one). The SDK fetches the signed URL itself at start."""
+        a new one). The SDK fetches the signed URL itself at start.
+        Client tools (see make_convai_client_tools) ride on the same
+        conversation: the agent's prompt.tools declares them, the
+        registry here executes them."""
         from elevenlabs import ElevenLabs
         from elevenlabs.conversational_ai.conversation import AsyncConversation
         client = ElevenLabs(api_key=elevenlabs_api_key())
@@ -1858,6 +1970,7 @@ class ConvaiSession:
             agent_id=self.agent_id,
             requires_auth=True,
             audio_interface=self.interface,
+            client_tools=make_convai_client_tools(loop),
             callback_user_transcript=self._on_user_transcript,
             callback_agent_response=self._on_agent_response,
             callback_agent_response_correction=(

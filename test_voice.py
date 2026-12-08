@@ -449,6 +449,47 @@ def test_join_intent():
           d("you two join pls") == ("join-any", None))
     check("join-intent: 'Jarvis disconnect pls' fires as leave",
           d("Jarvis disconnect pls") == ("leave", None))
+    # Request frame + thanks fillers (8 Dec 2026): "Jarvis can you
+    # join thx" fell through to Haiku, which claimed the join and
+    # never joined. A polite frame before the verb, and "thx" after
+    # it, must both fire — while an object after the verb still must
+    # not ("can you join me in VRChat", "can you join the VR poll").
+    check("join-intent: incident 'Jarvis can you join thx' fires",
+          d("Jarvis can you join thx") == ("join-any", None))
+    check("join-intent: 'OtherBot can you join pls' fires",
+          d("OtherBot can you join pls") == ("join-any", None))
+    check("join-intent: 'can you join thx' fires (no name)",
+          d("can you join thx") == ("join-any", None))
+    check("join-intent: 'could you join voice channel pls' fires",
+          d("could you join voice channel pls") == ("join-any", None))
+    check("join-intent: 'Jarvis could you leave pls' fires as leave",
+          d("Jarvis could you leave pls") == ("leave", None))
+    check("join-intent: 'Jarvis can you join voice pls' fires",
+          d("Jarvis can you join voice pls") == ("join-any", None))
+    check("join-intent: 'can you please join' fires",
+          d("can you please join") == ("join-any", None))
+    check("join-intent: 'please can you join' fires",
+          d("please can you join") == ("join-any", None))
+    check("join-intent: 'would you join' fires",
+          d("would you join") == ("join-any", None))
+    check("join-intent: 'Jarvis, can you join pls' fires",
+          d("Jarvis, can you join pls") == ("join-any", None))
+    check("join-intent: 'Jarvis join thx' fires",
+          d("Jarvis join thx") == ("join-any", None))
+    check("join-intent: 'join voice pls thx' fires",
+          d("join voice pls thx") == ("join-any", None))
+    check("join-intent: 'both can you join pls' fires (both bots)",
+          d("both can you join pls") == ("join-any", None))
+    check("join-intent: 'Jarvis can you join me in VRChat' does not fire",
+          d("Jarvis can you join me in VRChat") is None)
+    check("join-intent: 'can you join the VR poll' does not fire",
+          d("can you join the VR poll") is None)
+    check("join-intent: 'Jarvis can you join us for dinner' does not fire",
+          d("Jarvis can you join us for dinner") is None)
+    check("join-intent: 'can you join voice later' does not fire",
+          d("can you join voice later") is None)
+    check("join-intent: 'Jarvis can you join the meeting' does not fire",
+          d("Jarvis can you join the meeting") is None)
     # Still must NOT fire: a question, an object after the verb.
     check("join-intent: 'Jarvis, what is voice chat?' does not fire",
           d("Jarvis, what is voice chat?") is None)
