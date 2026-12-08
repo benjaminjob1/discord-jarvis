@@ -1064,6 +1064,21 @@ class BridgeBot(discord.Client):
                     and self.user in (message.mentions or []))
                 or await self._is_reply_to_me(message)):
             return False
+        # A ROLE mention naming a bot counts as addressing that bot
+        # (8 Dec 2026, Bug 1: Ben's "@Jarvis !leave" arrived as
+        # <@&1578804369967677645> — the Jarvis role, name "Jarvis".
+        # No bot name appears in the text and no user is mentioned,
+        # so the name and user-mention checks both missed it and the
+        # message fell through to the priority fallback, which both
+        # bots answered. The OtherBot role is "Neon Otter".)
+        if self._role_mentions_me(message):
+            return False
+        role_names = [getattr(r, "name", "") or ""
+                      for r in (getattr(message, "role_mentions", None)
+                                or [])]
+        if any(contains_bot_name(n, self.other_address_names)
+               for n in role_names):
+            return True
         if contains_bot_name(name_text, self.other_address_names):
             return True
         if (self.other_bot_id is not None
@@ -1074,6 +1089,20 @@ class BridgeBot(discord.Client):
                for u in (message.mentions or [])):
             return True
         return await self._is_reply_to_other(message)
+
+    def _role_mentions_me(self, message: discord.Message) -> bool:
+        """True if one of the message's role mentions is a role named
+        like this bot (8 Dec 2026, Bug 1: "@Jarvis !leave" arrives
+        as a role mention <@&...> — the role is named after the bot,
+        "Jarvis" / "Neon Otter" — so the name in the text is the
+        role-mention syntax, not the bot's name). Never raises."""
+        try:
+            return any(
+                contains_bot_name(getattr(r, "name", "") or "",
+                                  ADDRESS_NAMES[self.bot_name])
+                for r in (getattr(message, "role_mentions", None) or []))
+        except Exception:  # noqa: BLE001 - a detection failure is "no"
+            return False
 
     async def _send_voice_and_text(self, message: discord.Message,
                                    reply: str, chat_id=None,
@@ -2421,6 +2450,7 @@ class BridgeBot(discord.Client):
                 or contains_both_phrase(raw_text)
                 or voice_mod.addresses_both_bots(raw_text)
                 or await self._is_reply_to_me(message)
+                or self._role_mentions_me(message)
             )
         else:
             addressed = True

@@ -1569,6 +1569,55 @@ def main() -> int:
                     assert fake_session12.stopped is False, text
                 print("ok: leave naming only the other bot is ignored "
                       "(no reply, session untouched)")
+                # The role-mention form (8 Dec 2026, 22:50 UTC): Ben's
+                # "@Jarvis !leave" arrived as <@&1578804369967677645>
+                # — the Jarvis role, name "Jarvis". No bot name in
+                # the text and no user mentioned, so it used to fall
+                # through to the priority fallback and BOTH bots
+                # answered. A role mention naming the other bot is
+                # now the other bot's to answer; a role mention
+                # naming this bot still acts; an unrelated role
+                # mention is an unaddressed !leave and still acts.
+                for text, roles in (
+                        ("<@&1578804369967677645> !leave", ["Jarvis"]),
+                        ("<@&1578804170742563009> !leave", ["Neon Otter"])):
+                    msg, sent = msg12(text, me12, g12)
+                    msg.role_mentions = [SimpleNamespace(name=n)
+                                         for n in roles]
+                    asyncio.run(client.on_message(msg))
+                    if roles == ["Jarvis"]:
+                        assert sent == [], (text, sent)
+                        assert fake_session12.stopped is False, text
+                    else:
+                        assert fake_session12.stopped is True, text
+                        assert sent == ["Left the voice channel."], sent
+                        # A fresh live session for the next case.
+                        fake_session12 = FakeSession12(live=True)
+                        client.convai_session = fake_session12
+                print("ok: role-mention leave — other bot's role "
+                      "ignored, own role acts")
+                # An unrelated role mention ("Bots🤖 Use") is an
+                # unaddressed !leave: it takes the general path, so
+                # it needs a directed verdict from the judge (as in
+                # 12o/12s) before it reaches the voice handler — and
+                # then it still acts.
+                orig_judge12r = bot.judge_addressed
+
+                async def _fake_judge12r(_bridge, text):
+                    return {"directed": True, "confidence": 0.9}
+
+                bot.judge_addressed = _fake_judge12r
+                try:
+                    msg, sent = msg12("<@&808533991489273916> !leave",
+                                      me12, g12)
+                    msg.role_mentions = [SimpleNamespace(name="Bots🤖 Use")]
+                    asyncio.run(client.on_message(msg))
+                    assert fake_session12.stopped is True
+                    assert sent == ["Left the voice channel."], sent
+                    print("ok: unrelated role-mention !leave — general "
+                          "path, still acts")
+                finally:
+                    bot.judge_addressed = orig_judge12r
             finally:
                 client.convai_session = None
             # And the mirror case: a leave naming THIS bot still acts.
