@@ -56,6 +56,7 @@ def make_fake_elevenlabs():
             self.ended = False
             self.fail_start = False
             self.context_updates = []
+            self.user_messages = []
             # Raise RuntimeError (socket not up yet) this many times
             # from send_contextual_update, then succeed.
             self.fail_context_updates = 0
@@ -76,6 +77,9 @@ def make_fake_elevenlabs():
                 raise RuntimeError(
                     "Session not started or websocket not connected.")
             self.context_updates.append(text)
+
+        async def send_user_message(self, text):
+            self.user_messages.append(text)
 
         async def end_session(self):
             self.ended = True
@@ -194,6 +198,10 @@ class FakeTextChannel:
     def __init__(self):
         self.id = 820169450070343720
         self.sent = []
+
+    async def send(self, content):
+        self.sent.append(content)
+        return None
 
 
 class FakeBot:
@@ -2322,6 +2330,335 @@ class TestConvaiClientTools(unittest.IsolatedAsyncioTestCase):
         tools = conv.callbacks.get("client_tools")
         self.assertIsNotNone(tools)
         self.assertTrue(tools.is_registered("web_search"))
+
+class FakeDelegateSession:
+    """Stand-in for ConvaiSession in handler tests: only the
+    schedule_delegate_work surface the handler uses."""
+
+    def __init__(self, outcome="started"):
+        self.outcome = outcome
+        self.scheduled = []
+
+    def schedule_delegate_work(self, question, confirmed=False):
+        self.scheduled.append((question, confirmed))
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+class TestDelegateToOrchestration(unittest.IsolatedAsyncioTestCase):
+    """delegate_to_orchestration client tool (8 Dec 2026,
+    orchestration-in-voice): fast ack + background fan-out + result
+    injected back into the live voice session as a "[System note"
+    user message (the one mechanism verified live to make the agent
+    speak — a mid-session contextual update does NOT)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        cb._DELEGATE_SESSION = None
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        bot.opencode_key = "test-opencode-key"
+        bot.opencode_session = "test-session"
+        bot.system_prompt = "test system prompt"
+        bot.subagents_setting = lambda chat_id: {
+            "on": True, "max": 3, "depth": 2}
+        bot.relayed = []
+        bot.relay_ben = lambda a, i, w, t: bot.relayed.append((a, i, w, t))
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(),
+                                self.state), bot
+
+    async def _live_session(self, bot=None):
+        session, bot = self._session(bot)
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        return session, bot
+
+    def test_registry_has_delegate_tool(self):
+        self.assertIn("delegate_to_orchestration", cb.CLIENT_TOOL_HANDLERS)
+        self.assertTrue(
+            callable(cb.CLIENT_TOOL_HANDLERS["delegate_to_orchestration"]))
+
+    def test_make_client_tools_registers_delegate(self):
+        tools = cb.make_convai_client_tools()
+        self.assertIsNotNone(tools)
+        self.assertTrue(tools.is_registered("delegate_to_orchestration"))
+        self.assertTrue(tools.is_registered("web_search"))
+
+    def test_handler_no_session(self):
+        cb._DELEGATE_SESSION = None
+        out = cb._handle_delegate_tool({"question": "hard question"})
+        self.assertIn("no live voice session", out)
+
+    def test_handler_ack_is_immediate_and_schedules(self):
+        fake = FakeDelegateSession("started")
+        cb.register_delegate_session(fake)
+        try:
+            out = cb._handle_delegate_tool({"question": "hard question"})
+        finally:
+            cb.unregister_delegate_session(fake)
+        self.assertIn("looking into it properly", out)
+        self.assertEqual(fake.scheduled, [("hard question", False)])
+
+    def test_handler_confirmed_flag_passed(self):
+        fake = FakeDelegateSession("started")
+        cb.register_delegate_session(fake)
+        try:
+            cb._handle_delegate_tool({"question": "q", "confirmed": True})
+        finally:
+            cb.unregister_delegate_session(fake)
+        self.assertEqual(fake.scheduled, [("q", True)])
+
+    def test_handler_busy_when_work_in_flight(self):
+        fake = FakeDelegateSession("busy")
+        cb.register_delegate_session(fake)
+        try:
+            out = cb._handle_delegate_tool({"question": "another one"})
+        finally:
+            cb.unregister_delegate_session(fake)
+        self.assertIn("already running", out)
+        self.assertEqual(fake.scheduled, [("another one", False)])
+
+    def test_handler_empty_question(self):
+        fake = FakeDelegateSession("started")
+        cb.register_delegate_session(fake)
+        try:
+            out = cb._handle_delegate_tool({"question": "   "})
+            self.assertIn("No question was given", out)
+            out = cb._handle_delegate_tool({})
+            self.assertIn("No question was given", out)
+        finally:
+            cb.unregister_delegate_session(fake)
+        self.assertEqual(fake.scheduled, [])
+
+    def test_handler_never_raises(self):
+        fake = FakeDelegateSession(RuntimeError("boom"))
+        cb.register_delegate_session(fake)
+        try:
+            out = cb._handle_delegate_tool({"question": "q"})
+        finally:
+            cb.unregister_delegate_session(fake)
+        self.assertIn("hit a problem", out)
+
+    async def test_background_fanout_delivers_via_user_message(self):
+        import orchestrator
+        import opencode  # noqa: F401  (imported for the patch target)
+        session, bot = await self._live_session()
+        try:
+            decision = {"action": "fan_out", "route": "chat_hard",
+                        "model": "strong", "via": "tier2",
+                        "parts": [{"title": "A", "brief": "a"},
+                                  {"title": "B", "brief": "b"}],
+                        "reason": "independent parts"}
+            fanout = mock.AsyncMock(return_value={
+                "text": "combined answer", "nodes": [],
+                "no_credits": False, "combiner": "argon",
+                "workers_used": 2, "needs_confirmation": None})
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(return_value=decision)), \
+                    mock.patch.object(orchestrator, "run_fan_out",
+                                      new=fanout):
+                await session._run_delegate_work("hard question", False)
+            fanout.assert_awaited_once()
+            self.assertEqual(fanout.call_args.kwargs.get("max_parts"), 3)
+            self.assertEqual(fanout.call_args.kwargs.get("max_depth"), 2)
+            conv = session.conversation
+            self.assertEqual(len(conv.user_messages), 1)
+            note = conv.user_messages[0]
+            self.assertTrue(note.startswith("[System note"))
+            self.assertIn("combined answer", note)
+            # Live session: nothing falls back to the text channel.
+            self.assertEqual(session.text_channel.sent, [])
+        finally:
+            await session.stop()
+
+    async def test_background_confirm_asks_ben(self):
+        import orchestrator
+        session, bot = await self._live_session()
+        try:
+            decision = {"action": "confirm_fan_out", "route": "chat_hard",
+                        "model": "strong", "via": "tier2",
+                        "parts": [{"title": "A", "brief": "a"}],
+                        "reason": "independent parts",
+                        "confirm_question": "Shall I split this?"}
+            fanout = mock.AsyncMock(return_value={"text": "x"})
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(return_value=decision)), \
+                    mock.patch.object(orchestrator, "run_fan_out",
+                                      new=fanout):
+                await session._run_delegate_work("maybe split?", False)
+            fanout.assert_not_called()
+            note = session.conversation.user_messages[0]
+            self.assertTrue(note.startswith("[System note"))
+            self.assertIn("Shall I split this?", note)
+            self.assertIn("confirmed set to true", note)
+        finally:
+            await session.stop()
+
+    async def test_background_confirmed_runs_fanout(self):
+        import orchestrator
+        session, bot = await self._live_session()
+        try:
+            parts = [{"title": "A", "brief": "a"}]
+            decision = {"action": "confirm_fan_out", "route": "chat_hard",
+                        "model": "strong", "via": "tier2",
+                        "parts": parts, "reason": "independent parts",
+                        "confirm_question": "Shall I split this?"}
+            fanout = mock.AsyncMock(return_value={
+                "text": "combined answer", "nodes": [],
+                "no_credits": False, "combiner": "argon",
+                "workers_used": 1, "needs_confirmation": None})
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(return_value=decision)), \
+                    mock.patch.object(orchestrator, "run_fan_out",
+                                      new=fanout):
+                await session._run_delegate_work("maybe split?", True)
+            fanout.assert_awaited_once()
+            self.assertEqual(
+                fanout.call_args.args[2], parts)
+            self.assertIn("combined answer",
+                          session.conversation.user_messages[0])
+        finally:
+            await session.stop()
+
+    async def test_background_direct_answer(self):
+        import orchestrator
+        import opencode
+        session, bot = await self._live_session()
+        try:
+            decision = {"action": "answer", "route": "chat_hard",
+                        "model": "strong-model", "via": "tier2"}
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(return_value=decision)), \
+                    mock.patch.object(
+                        opencode, "opencode_chat",
+                        new=mock.AsyncMock(
+                            return_value=("direct answer", None, "argon"))):
+                await session._run_delegate_work("plain hard q", False)
+            note = session.conversation.user_messages[0]
+            self.assertIn("direct answer", note)
+        finally:
+            await session.stop()
+
+    async def test_background_failure_is_honest(self):
+        import orchestrator
+        session, bot = await self._live_session()
+        try:
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(
+                        side_effect=RuntimeError("boom"))):
+                await session._run_delegate_work("hard question", False)
+            note = session.conversation.user_messages[0]
+            self.assertIn("did not work out", note)
+            self.assertIn("Do not guess", note)
+            # No invented content: the note carries the failure, not
+            # an answer.
+            self.assertNotIn("combined answer", note)
+        finally:
+            await session.stop()
+
+    async def test_background_media_route_passed_to_text(self):
+        import orchestrator
+        session, bot = await self._live_session()
+        try:
+            decision = {"action": "answer", "route": "image",
+                        "model": None, "via": "tier1"}
+            with mock.patch.object(
+                    orchestrator, "orchestrate",
+                    new=mock.AsyncMock(return_value=decision)):
+                await session._run_delegate_work("paint me an otter",
+                                                 False)
+            note = session.conversation.user_messages[0]
+            self.assertIn("text side", note)
+        finally:
+            await session.stop()
+
+    async def test_session_ended_writes_to_text_context(self):
+        import orchestrator
+        session, bot = await self._live_session()
+        await session.stop()
+        self.assertFalse(session.live)
+        self.assertIsNone(session.conversation)
+        decision = {"action": "fan_out", "route": "chat_hard",
+                    "model": "strong", "via": "tier2",
+                    "parts": [{"title": "A", "brief": "a"}],
+                    "reason": "independent parts"}
+        fanout = mock.AsyncMock(return_value={
+            "text": "combined answer", "nodes": [],
+            "no_credits": False, "combiner": "argon",
+            "workers_used": 1, "needs_confirmation": None})
+        with mock.patch.object(
+                orchestrator, "orchestrate",
+                new=mock.AsyncMock(return_value=decision)), \
+                mock.patch.object(orchestrator, "run_fan_out",
+                                  new=fanout), \
+                mock.patch.object(cb.botchat, "record_voice_turn") as rec:
+            await session._run_delegate_work("hard question", False)
+        # Full result into the shared group context…
+        self.assertTrue(rec.called)
+        self.assertIn("combined answer", rec.call_args.args[-1])
+        # …and a short version to the text channel so Ben sees it.
+        self.assertEqual(len(session.text_channel.sent), 1)
+        self.assertIn("combined answer", session.text_channel.sent[0])
+
+    async def test_schedule_one_at_a_time(self):
+        import orchestrator
+        import opencode
+        session, bot = await self._live_session()
+        try:
+            decision = {"action": "answer", "route": "chat_hard",
+                        "model": "strong-model", "via": "tier2"}
+            calls = []
+
+            async def slow_orchestrate(*args, **kwargs):
+                calls.append(1)
+                await asyncio.sleep(0.2)
+                return decision
+
+            with mock.patch.object(orchestrator, "orchestrate",
+                                   new=slow_orchestrate), \
+                    mock.patch.object(
+                        opencode, "opencode_chat",
+                        new=mock.AsyncMock(
+                            return_value=("direct answer", None, "argon"))):
+                self.assertEqual(
+                    session.schedule_delegate_work("q1"), "started")
+                self.assertEqual(
+                    session.schedule_delegate_work("q2"), "busy")
+                await asyncio.sleep(0.05)  # let the spawn run
+                task = session._delegate_task
+                self.assertIsNotNone(task)
+                await asyncio.wait_for(task, timeout=5)
+                self.assertEqual(len(calls), 1)
+                # Flag cleared: a new delegation can start.
+                self.assertEqual(
+                    session.schedule_delegate_work("q3"), "started")
+                await asyncio.sleep(0.05)
+                await asyncio.wait_for(session._delegate_task, timeout=5)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    len(session.conversation.user_messages), 2)
+        finally:
+            await session.stop()
 
 
 if __name__ == "__main__":

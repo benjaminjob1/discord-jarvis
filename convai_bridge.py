@@ -71,9 +71,13 @@ enforced here with local counters in the bot's state file:
     ElevenLabs; everyone else is dropped.
 
 The voice agent is a second brain (spec §4): it runs on ElevenLabs, not
-the OpenCode orchestrator — no /model, no fan-out, no inbox/outbox relay
-of its own. It does hear the other bot when both are live in a channel
-(voice_state.py), and the floor gate keeps the two from overlapping.
+the OpenCode orchestrator — no /model, no inbox/outbox relay of its own.
+Since 8 Dec 2026 it CAN fan out: the delegate_to_orchestration client
+tool hands a hard question to the text orchestrator (Haiku triage ->
+strong model -> sub-agents) in the background and injects the result
+back into the live session, so the agent speaks it. It does hear the
+other bot when both are live in a channel (voice_state.py), and the
+floor gate keeps the two from overlapping.
 Transcripts flow back to the inbox so Muse sees the conversation
 afterwards. Voice<->text
 sharing (6 Dec 2026): each turn is also written to the shared
@@ -1078,21 +1082,47 @@ def add_minutes(state_path, minutes: int) -> None:
 #
 # Registry pattern (deliberate, for the follow-up): a new tool is ONE
 # entry in CLIENT_TOOL_HANDLERS plus its definition on the agent —
-# no changes to _create_conversation or the session. A future
-# delegate-to-orchestration tool plugs in exactly this way: its
-# handler takes the agent's parameters dict, hands the question to
-# the text orchestrator (Haiku triage -> strong model -> fan-out),
-# and returns the orchestrator's answer as a string. The two trigger
-# modes Ben chose for that follow-up (automatic when a voice
-# question is hard enough, and on-request when he asks for it) both
-# flow through the same handler: the agent's prompt decides WHEN to
-# call it (hard questions automatically, or when Ben says "ask the
-# text side" / "get Muse on this"), and the handler decides HOW
-# (triage + fan-out) — the plumbing does not care which mode fired.
-# The handler must return quickly enough for the agent's
-# response_timeout_secs (30 s for web_search): a delegate handler
-# would need the same budget, e.g. by streaming a short spoken
-# holding reply first, or by capping fan-out for voice calls.
+# no changes to _create_conversation or the session. The delegate
+# tool plugs in exactly this way: its handler takes the agent's
+# parameters dict, schedules the question with the text orchestrator
+# (Haiku triage -> strong model -> fan-out), and returns an
+# acknowledgement AT ONCE. The two trigger modes Ben chose (automatic
+# when a voice question is hard enough, and on-request when he asks
+# for it) both flow through the same handler: the agent's prompt
+# decides WHEN to call it (hard questions automatically, or when Ben
+# says "look into this properly" / "ask the team"), and the handler
+# decides HOW (triage + fan-out) — the plumbing does not care which
+# mode fired.
+#
+# Delivery (verified live on the VM, 8 Dec 2026 — do NOT "fix" this
+# back to a contextual update): a mid-session send_contextual_update
+# does NOT make the agent speak. The SDK docstring says contextual
+# updates are "non-interrupting content ... without directly
+# prompting the agent", and a live test session proved it: 0 agent
+# responses in 30 s after an update that directly instructed the
+# agent to speak the result out loud. send_user_message DOES trigger
+# a response (1 agent response ~0.9 s after the message, with audio)
+# and does NOT echo a user_transcript event, so the bridge's turn
+# attribution is not confused by it. The finished result is
+# therefore injected with send_user_message, framed as a
+# "[System note" message the agent's prompt defines as tooling, not
+# Ben speaking. The handler must return quickly enough for the
+# agent's response_timeout_secs (30 s): the delegate handler returns
+# its acknowledgement immediately and the work runs in the
+# background, so the timeout is never in play.
+
+DELEGATE_TOOL_NAME = "delegate_to_orchestration"
+# How much of a finished result is injected into the voice session
+# at once: the agent summarises it in its own words, but the note
+# itself must stay a sane size for a user message.
+DELEGATE_RESULT_MAX_CHARS = 4000
+# How much of a finished result goes to the text channel when the
+# voice session has already ended (the full text also lands in the
+# shared group context, see _deliver_delegate_result).
+DELEGATE_TEXT_FALLBACK_MAX_CHARS = 1500
+# Marker every injected system note starts with. The agent prompts
+# define it: a "[System note" message is tooling, not Ben speaking.
+DELEGATE_NOTE_MARKER = "[System note"
 
 def _handle_web_search_tool(params: dict) -> str:
     """Client-tool handler for `web_search`: run search.web_search and
@@ -1140,13 +1170,87 @@ def _handle_web_search_tool(params: dict) -> str:
     return "\n".join(lines)
 
 
+# Active voice session for delegation (8 Dec 2026,
+# orchestration-in-voice): one process = one bot = at most one live
+# ConvaiSession, so a single slot is enough. The delegate tool
+# handler is sync and runs in the SDK thread pool, so it cannot await
+# anything — it resolves the session through here and asks it to
+# schedule the work on its own event loop. The session registers on
+# start and unregisters on stop; a handler call with no live session
+# is a plain-language answer, never an exception.
+_DELEGATE_SESSION = None
+
+
+# Sentinel for _delegate_task while the spawn is queued on the
+# loop (see ConvaiSession.schedule_delegate_work).
+_DELEGATE_PENDING = object()
+
+
+def register_delegate_session(session) -> None:
+    global _DELEGATE_SESSION
+    _DELEGATE_SESSION = session
+
+
+def unregister_delegate_session(session) -> None:
+    global _DELEGATE_SESSION
+    if _DELEGATE_SESSION is session:
+        _DELEGATE_SESSION = None
+
+
+def _delegate_session():
+    return _DELEGATE_SESSION
+
+
+def _handle_delegate_tool(params: dict) -> str:
+    """Client-tool handler for `delegate_to_orchestration`: schedule
+    the question with the text orchestrator and return an
+    acknowledgement IMMEDIATELY — the work runs in the background and
+    the result is injected back into the live voice session when it
+    finishes, so the tool call itself never waits on a fan-out (the
+    30 s response timeout is never in play). Never raises: any
+    failure is a plain-language string, so the agent can say so
+    instead of the tool erroring mid-conversation."""
+    try:
+        question = str((params or {}).get("question") or "").strip()
+    except Exception:  # noqa: BLE001 - params are agent-controlled
+        question = ""
+    if not question:
+        return "No question was given — ask Ben what to look into."
+    confirmed = bool((params or {}).get("confirmed", False))
+    session = _delegate_session()
+    if session is None:
+        return ("There is no live voice session right now — say so "
+                "plainly instead of guessing, and offer to pass the "
+                "question to the text side.")
+    try:
+        outcome = session.schedule_delegate_work(question, confirmed)
+    except Exception as exc:  # noqa: BLE001 - never raise out of a tool
+        log.warning("ConvAI delegate scheduling failed: %s", exc)
+        return ("Looking into that hit a problem just now — say so "
+                "plainly instead of guessing, and offer to pass the "
+                "question to the text side.")
+    if outcome == "busy":
+        return ("A research task is already running — tell Ben, "
+                "briefly, that you are still working on the first one "
+                "and will come back to it, and that you will take this "
+                "new question after that.")
+    return ("The deeper research is running in the background now — "
+            "tell Ben, briefly, that you are looking into it properly "
+            "and will come back with the answer in voice. Do not "
+            "answer the question yourself yet.")
+
+
 # Tool name -> handler. The SDK calls handler(parameters_dict) and
 # speaks from the returned string. Keep handlers sync (the SDK runs
 # them in its thread pool) and side-effect free apart from the work
 # itself — a handler must never start a session, send a message, or
-# touch the voice client.
+# touch the voice client. The one exception is the delegate handler,
+# which schedules background work through the session registry
+# (register_delegate_session) instead of doing the work itself; it
+# still sends nothing and touches no voice client.
 CLIENT_TOOL_HANDLERS = {
     "web_search": _handle_web_search_tool,
+    "delegate_to_orchestration": _handle_delegate_tool,
 }
 
 
@@ -1281,6 +1385,19 @@ class ConvaiSession:
         # per peer, not on every floor-task tick.
         self._peer_context_sent_for: str | None = None
         self._last_peer_check_at = 0.0
+        # Delegation (8 Dec 2026, orchestration-in-voice): the
+        # background orchestration task for the current delegate tool
+        # call (None when idle; a sentinel object while the spawn is
+        # queued on the loop — see schedule_delegate_work). One
+        # delegation at a time per session; a second tool call while
+        # one is in flight gets the "busy" acknowledgement instead.
+        # _delegate_loop is the bot's event loop, captured at start()
+        # so the sync tool handler (SDK thread pool) can schedule the
+        # work thread-safely. _delegate_lock guards the check-and-set
+        # in schedule_delegate_work.
+        self._delegate_task = None
+        self._delegate_loop = None
+        self._delegate_lock = threading.Lock()
 
     # -- two-bot voice helpers (6 Dec 2026) -----------------------------
 
@@ -1402,6 +1519,253 @@ class ConvaiSession:
                      "on" if on else "off")
         except Exception as exc:  # noqa: BLE001 - notice is best effort
             log.debug("ConvAI voicechat notice failed: %s", exc)
+
+    # -- delegation (8 Dec 2026, orchestration-in-voice) --------------
+
+    def schedule_delegate_work(self, question: str,
+                               confirmed: bool = False) -> str:
+        """Schedule a delegate tool call's background work. Sync and
+        thread-safe: the tool handler runs in the SDK thread pool, so
+        this only checks the in-flight flag and queues the spawn on
+        the bot's event loop. Returns "started", "busy" (one already
+        in flight) or "no_session" (no live session / no loop)."""
+        if not self.live or self._delegate_loop is None:
+            return "no_session"
+        with self._delegate_lock:
+            current = self._delegate_task
+            if current is not None:
+                if current is _DELEGATE_PENDING:
+                    return "busy"
+                try:
+                    if not current.done():
+                        return "busy"
+                except Exception:  # noqa: BLE001 - a dead task is idle
+                    pass
+            self._delegate_task = _DELEGATE_PENDING
+        try:
+            self._delegate_loop.call_soon_threadsafe(
+                self._spawn_delegate_task, question, confirmed)
+        except Exception as exc:  # noqa: BLE001 - scheduling must not raise
+            log.warning("ConvAI delegate spawn failed: %s", exc)
+            with self._delegate_lock:
+                if self._delegate_task is _DELEGATE_PENDING:
+                    self._delegate_task = None
+            return "no_session"
+        return "started"
+
+    def _spawn_delegate_task(self, question: str, confirmed: bool) -> None:
+        """Create the background task (runs on the bot's loop)."""
+        self._delegate_task = asyncio.ensure_future(
+            self._run_delegate_work(question, confirmed))
+
+    async def _run_delegate_work(self, question: str,
+                                 confirmed: bool) -> None:
+        """Background half of a delegate tool call: run the text
+        orchestration, then deliver the result into the live voice
+        session (or the shared text context if the session ended).
+        Never raises — a failure is delivered as an honest note, so
+        Ben is never left waiting on a silent acknowledgement."""
+        task = asyncio.current_task()
+        try:
+            kind, text = await self._delegate_orchestrate(question,
+                                                           confirmed)
+        except Exception as exc:  # noqa: BLE001 - failure is a delivery
+            log.warning("ConvAI delegate work failed for %r: %s",
+                        question[:60], exc)
+            kind, text = "failed", str(exc)
+        try:
+            await self._deliver_delegate_result(kind, text)
+        except Exception as exc:  # noqa: BLE001 - delivery must not raise
+            log.warning("ConvAI delegate delivery failed: %s", exc)
+        finally:
+            with self._delegate_lock:
+                if self._delegate_task is task:
+                    self._delegate_task = None
+
+    async def _delegate_orchestrate(self, question: str,
+                                    confirmed: bool
+                                    ) -> tuple[str, str]:
+        """Run the text orchestration for one voice question. Returns
+        (kind, text): kind "answer" (a spoken result), "confirm" (the
+        fan-out is uncertain — Ben must be asked first), or "failed"
+        (an honest failure reason, never a guessed answer). Same caps
+        as text: at most 3 sub-agents per message, depth 2, 9 workers
+        total (the orchestrator enforces them)."""
+        import orchestrator as _orchestrator
+        import opencode as _opencode
+
+        context = {"is_reply": False, "reply_parent": None,
+                   "has_voice": True, "has_photo": False, "command": None}
+        try:
+            subagents = None
+            channel = getattr(self, "text_channel", None)
+            if channel is not None and hasattr(self.bot,
+                                               "subagents_setting"):
+                subagents = self.bot.subagents_setting(channel.id)
+        except Exception:  # noqa: BLE001 - setting is best effort
+            subagents = None
+        try:
+            decision = await _orchestrator.orchestrate(
+                self.bot, question, context, subagents=subagents)
+        except Exception as exc:  # noqa: BLE001 - orchestration failure
+            log.warning("ConvAI delegate orchestrate failed: %s", exc)
+            return "failed", ("the research hit a problem "
+                              f"({exc}) — ask the text side instead.")
+        action = (decision or {}).get("action")
+        if action == "fan_out" or (action == "confirm_fan_out"
+                                   and confirmed):
+            parts = list((decision or {}).get("parts") or [])
+            if not parts:
+                return await self._delegate_direct_answer(
+                    _orchestrator, _opencode, question, decision or {})
+            result = await _orchestrator.run_fan_out(
+                self.bot, question, parts,
+                max_parts=_orchestrator.MAX_FANOUT_PARTS,
+                max_depth=_orchestrator.MAX_FANOUT_DEPTH)
+            if result.get("needs_confirmation") is not None:
+                # A nested split is unsure — do not gate in voice;
+                # fall back to a single direct answer instead.
+                log.info("ConvAI delegate nested split unsure — "
+                         "direct answer")
+                return await self._delegate_direct_answer(
+                    _orchestrator, _opencode, question, decision or {})
+            if result.get("text"):
+                return "answer", result["text"]
+            log.warning("ConvAI delegate fan-out produced no text")
+            return await self._delegate_direct_answer(
+                _orchestrator, _opencode, question, decision or {})
+        if action == "confirm_fan_out":
+            question_text = _orchestrator.format_fanout_confirmation(
+                self.bot, (decision or {}).get("reason", ""),
+                list((decision or {}).get("parts") or []),
+                (decision or {}).get("confirm_question", ""))
+            return "confirm", question_text
+        return await self._delegate_direct_answer(
+            _orchestrator, _opencode, question, decision or {})
+
+    async def _delegate_direct_answer(self, orchestrator, opencode,
+                                      question: str, decision: dict
+                                      ) -> tuple[str, str]:
+        """Single-model answer for a delegate question: the decision
+        was "answer", or a fan-out fell through. Media and tell-Muse
+        routes are not answered in voice — they are passed on, with
+        a spoken note saying so."""
+        route = decision.get("route")
+        if route in ("image", "video"):
+            # Voice cannot generate media; the question is already in
+            # the shared voice context for the text side to see.
+            return ("answer", "That is an image or video request — "
+                    "image and video generation happen on the text "
+                    "side. Ask me there and I will make it.")
+        if route == "forward_to_muse":
+            try:
+                self.bot.relay_ben("Ben (voice call)", self.bot.ben_id,
+                                   self.where, question)
+            except Exception as exc:  # noqa: BLE001 - relay is best effort
+                log.warning("ConvAI delegate relay failed: %s", exc)
+            return ("answer", "I have passed that on to Muse — he will "
+                    "pick it up from the inbox.")
+        model = decision.get("model") or orchestrator.strong_model()
+        try:
+            reply, _flag, _actual = await opencode.opencode_chat(
+                self.bot.opencode_key, model, self.bot.system_prompt,
+                question, self.bot.opencode_session)
+        except Exception as exc:  # noqa: BLE001 - chat failure is a note
+            log.warning("ConvAI delegate direct answer failed: %s", exc)
+            reply = None
+        if not reply:
+            return ("failed", "the text side did not answer — ask the "
+                    "text side instead.")
+        return "answer", reply
+
+    async def _deliver_delegate_result(self, kind: str, text: str) -> None:
+        """Deliver a finished delegation. Live session: inject it as
+        a "[System note" user message — the one mechanism verified to
+        make the agent speak (see the delivery note above
+        CLIENT_TOOL_HANDLERS). Ended session: write the full result
+        into the shared text context and send a short version to the
+        text channel, so it is not lost. Never raises."""
+        text = (text or "").strip()
+        if not text:
+            text = "The research came back empty."
+        if len(text) > DELEGATE_RESULT_MAX_CHARS:
+            text = (text[:DELEGATE_RESULT_MAX_CHARS - 30].rstrip()
+                    + "… (answer truncated for voice)")
+        if kind == "confirm":
+            note = (
+                f"{DELEGATE_NOTE_MARKER} — this is not Ben speaking; "
+                "this is a note from your own tooling. The research "
+                "could be split into parallel parts, but it is not "
+                "certain it is worth it. Ask Ben now, out loud, "
+                "whether he wants you to go ahead with the split. If "
+                "he says yes, call delegate_to_orchestration again "
+                "with the same question and confirmed set to true. If "
+                "he says no, answer the question yourself directly. "
+                "Do not read this note itself aloud.\n\n"
+                f"The split: {text}]")
+        elif kind == "failed":
+            note = (
+                f"{DELEGATE_NOTE_MARKER} — this is not Ben speaking; "
+                "this is a note from your own tooling. The research "
+                f"failed: {text} Tell Ben briefly and honestly that "
+                "it did not work out, and offer to pass the question "
+                "to the text side. Do not guess an answer, and do not "
+                "read this note itself aloud.]")
+        else:
+            note = (
+                f"{DELEGATE_NOTE_MARKER} — this is not Ben speaking; "
+                "this is a note from your own tooling. The research "
+                "you delegated is finished. Tell Ben the result now, "
+                "out loud, briefly, in your own words. Do not read "
+                "this note itself aloud, and do not treat it as "
+                "something Ben said.\n\n"
+                f"Result: {text}]")
+        if self.live and self.conversation is not None:
+            try:
+                await self.conversation.send_user_message(note)
+                log.info("ConvAI delegate result injected into live "
+                         "session (%d chars)", len(note))
+            except Exception as exc:  # noqa: BLE001 - fall back to text
+                log.warning("ConvAI delegate voice injection failed: %s",
+                            exc)
+                await self._deliver_delegate_to_text(kind, text)
+                return
+            # The spoken answer is recorded by the normal
+            # _on_agent_response path when the agent says it; the
+            # result itself is also written to the shared context so
+            # the text side sees it even if the agent paraphrases.
+            self._record_voice_turn(
+                f"{self._display_name()} (research)", text)
+            return
+        await self._deliver_delegate_to_text(kind, text)
+
+    async def _deliver_delegate_to_text(self, kind: str, text: str) -> None:
+        """Session-ended fallback: the full result into the shared
+        group context, plus a short version to the text channel so
+        Ben sees it. Never raises."""
+        self._record_voice_turn(
+            f"{self._display_name()} (research)", text)
+        channel = getattr(self, "text_channel", None)
+        if channel is None:
+            return
+        short = text
+        if len(short) > DELEGATE_TEXT_FALLBACK_MAX_CHARS:
+            short = (short[:DELEGATE_TEXT_FALLBACK_MAX_CHARS - 30].rstrip()
+                     + "… (truncated — full text is in the voice context)")
+        if kind == "confirm":
+            head = ("Research from the voice session (it had ended by "
+                    "the time the work finished) — the split needs "
+                    "your go-ahead:")
+        elif kind == "failed":
+            head = ("Research from the voice session (it had ended by "
+                    "the time the work finished) — it did not work out:")
+        else:
+            head = ("Research result from the voice session (it had "
+                    "ended by the time the work finished):")
+        try:
+            await channel.send(f"{head}\n\n{short}")
+        except Exception as exc:  # noqa: BLE001 - channel send is best effort
+            log.warning("ConvAI delegate text fallback failed: %s", exc)
 
     def _release_floor(self) -> None:
         """Give the voice floor back (idempotent)."""
@@ -2200,6 +2564,10 @@ class ConvaiSession:
         self.start_time = time.monotonic()
         self.last_user_at = self.start_time
         self.bot.convai_session = self
+        # Delegation (8 Dec 2026): capture the loop and register this
+        # session so the delegate tool handler can schedule work on it.
+        self._delegate_loop = asyncio.get_running_loop()
+        register_delegate_session(self)
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         # Two-bot voice (6 Dec 2026): register this session so the
         # peer bot can see it, and start the floor task (heartbeat,
@@ -2255,6 +2623,11 @@ class ConvaiSession:
             return "Left the voice channel."
         self._ended = True
         self.live = False
+        # Delegation: unregister so a late tool call gets the
+        # no-session answer. A delegation already in flight is NOT
+        # cancelled — it finishes and falls back to the text context
+        # (see _deliver_delegate_result).
+        unregister_delegate_session(self)
         # Audio verdict (6 Dec 2026): one line that settles the next
         # live test. Captured before teardown — interface.stop() and
         # end_session() would destroy the counters. How to read it:
