@@ -10,11 +10,13 @@ only when the message is addressed to IT specifically — by name, by
 @mention, or as a reply to one of its own messages. A message naming
 the other bot, or neither bot, gets silence. Exception: a message
 addressed to BOTH bots ("both of you", "you two", "you guys", "you
-all", "you both", or naming both bots) is addressed to both, so both
-answer. Exception to the exception: a message asking for ONE actor
-("one of you", "either of you") goes to the first-priority bot only,
-even when both names appear. DMs are unchanged: the bot always replies
-there. Only Ben is ever answered (the caller's allowlist still applies first).
+all", "you both", "both bots", "you bots", a leading "bots" vocative
+— "Hey bots" — or a leading "both" vocative — "hey both", or naming
+both bots) is addressed to both, so both answer. Exception to the
+exception: a message asking for ONE actor ("one of you", "either of
+you") goes to the first-priority bot only, even when both names
+appear. DMs are unchanged: the bot always replies there. Only Ben is
+ever answered (the caller's allowlist still applies first).
 
 "tell Muse" rule (6 Dec 2026): when Ben says "tell Muse ...", "ask
 Muse ...", "pass this on to Muse ..." (or the same with "main" / "the
@@ -48,7 +50,24 @@ _NOT_A_FORWARD_RES = (
 
 
 # Phrases that address both bots at once (see contains_both_phrase).
-BOTH_PHRASES = ("both of you", "you two", "you guys", "you all", "you both")
+BOTH_PHRASES = ("both of you", "you two", "you guys", "you all", "you both",
+                "both bots", "you bots")
+
+# A leading "bots" vocative ("Hey bots", "bots, ...", "good evening
+# bots") and a leading "both" vocative ("hey both", "both, ..."):
+# Ben addresses the bots as a group this way (8 Dec 2026: "Hey bots"
+# and "Hey both bots" both expected an answer from both bots, but
+# neither matched a both-phrase, so Jarvis-first priority claimed
+# them). Scoped to the START of the message: "the bots are down"
+# mid-sentence is not an address. "both" needs a greeting, comma,
+# punctuation or end-of-message after it, so "both options are
+# fine" does not match — and "both join pls" does not match either,
+# so it stays a voice command (voice.addresses_both_bots).
+_BOTS_VOCATIVE_RE = re.compile(
+    r"^\s*(?:(?:hi|hey|hello|yo|good\s+(?:morning|afternoon|evening))[,:\s]+)?"
+    r"bots(?!\w)", re.IGNORECASE)
+_BOTH_VOCATIVE_RE = re.compile(
+    r"^\s*(?:(?:hi|hey|hello|yo)[,:\s]+)?both\s*(?:[,!?.]|$)", re.IGNORECASE)
 
 # Phrases that ask for a SINGLE actor (see contains_one_of_you_phrase):
 # "can one of you generate a pic" means one bot answers — the
@@ -59,15 +78,20 @@ ONE_OF_YOU_PHRASES = ("one of you", "either of you", "any one of you")
 
 def contains_both_phrase(text: str) -> bool:
     """True if `text` addresses BOTH bots at once — "both of you", "you
-    two", "you guys", "you all", "you both" (whole phrase,
-    case-insensitive). "you always" does NOT match "you all"."""
+    two", "you guys", "you all", "you both", "both bots", "you bots",
+    a leading "bots" vocative ("Hey bots") or a leading "both"
+    vocative ("hey both", "both, ...") — whole phrase / whole word,
+    case-insensitive. "you always" does NOT match "you all"; "both
+    options are fine" and "both join pls" do NOT match the "both"
+    vocative."""
     if not text:
         return False
     for phrase in BOTH_PHRASES:
         if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)",
                      text, re.IGNORECASE):
             return True
-    return False
+    return bool(_BOTS_VOCATIVE_RE.search(text)
+                or _BOTH_VOCATIVE_RE.search(text))
 
 
 def contains_bot_name(text: str, names) -> bool:

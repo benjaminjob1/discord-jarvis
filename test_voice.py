@@ -589,6 +589,13 @@ def test_both_bots_addressing():
           both("both join voice channel pls"))
     check("both-bots: 'both leave voice channel pls' is both",
           both("both leave voice channel pls"))
+    check("both-bots: 'Bots both join pls' is both (8 Dec 2026: "
+          "the word 'both' broke the join-intent match)",
+          both("Bots both join pls"))
+    check("both-bots: 'both of you join' is both",
+          both("both of you join"))
+    check("both-bots: 'both bots leave pls' is both",
+          both("both bots leave pls"))
     check("both-bots: 'both of you join voice' is both",
           both("both of you join voice"))
     check("both-bots: 'you two join voice channel pls' is both",
@@ -682,11 +689,58 @@ def test_voice_session_topic():
           not t(None))
 
 
+async def test_force_leave_guild_voice():
+    """force_leave_guild_voice (8 Dec 2026, stuck Jarvis): the leave
+    path must check Discord's REAL voice state, not just the ConvAI
+    session — a bot whose session state is gone but who is still in
+    the channel must actually be disconnected."""
+
+    class FakeVoiceState:
+        def __init__(self, channel):
+            self.channel = channel
+
+    class FakeMe:
+        def __init__(self, channel):
+            self.voice = FakeVoiceState(channel)
+
+    class FakeGuild:
+        def __init__(self, channel):
+            self.me = FakeMe(channel)
+            self.calls = []
+
+        async def change_voice_state(self, channel=None):
+            self.calls.append(channel)
+
+    channel = SimpleNamespace(name="Bots Voice")
+    guild = FakeGuild(channel)
+    check("force-leave: in a channel -> leaves and returns True",
+          await voice.force_leave_guild_voice(guild) is True)
+    check("force-leave: change_voice_state called with channel=None",
+          guild.calls == [None])
+
+    guild = FakeGuild(None)
+    check("force-leave: not in a channel -> no-op, False",
+          await voice.force_leave_guild_voice(guild) is False)
+    check("force-leave: no-op makes no call", guild.calls == [])
+    check("force-leave: None guild -> False",
+          await voice.force_leave_guild_voice(None) is False)
+
+    class BrokenGuild:
+        me = SimpleNamespace(voice=SimpleNamespace(channel=channel))
+
+        async def change_voice_state(self, channel=None):
+            raise RuntimeError("boom")
+
+    check("force-leave: a failing change never raises, returns False",
+          await voice.force_leave_guild_voice(BrokenGuild()) is False)
+
+
 async def main() -> int:
     test_chunker()
     test_join_intent()
     test_both_bots_addressing()
     test_voice_session_topic()
+    await test_force_leave_guild_voice()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         await test_full_loop(tmp)

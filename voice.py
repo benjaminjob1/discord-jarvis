@@ -663,6 +663,14 @@ class VoiceSession:
                 await vc.disconnect()
             except Exception as exc:  # noqa: BLE001
                 log.warning("Voice disconnect failed: %s", exc)
+        # The session is over but Discord may still show the bot in
+        # the channel (8 Dec 2026, stuck Jarvis: a dead voice
+        # websocket leaves the guild voice state behind) — force-leave
+        # via the guild voice state so no session end can dangle.
+        try:
+            await force_leave_guild_voice(getattr(self.channel, "guild", None))
+        except Exception:  # noqa: BLE001 - force-leave is best effort
+            pass
         log.info("Voice session stopped")
         return "Left the voice channel."
 
@@ -755,9 +763,20 @@ _BARE_JOIN_RE = re.compile(r"^join\s+(.+?)[.?!]*$", re.IGNORECASE)
 # VRChat", "can you join the VR poll" and "can you join us for
 # dinner" still fall through (the first two as join-maybe via the
 # bare-join rule below, the last as nothing at all).
+# Multi-word leading address + greeting (8 Dec 2026): "Bots both
+# join pls" and "both bots join pls" fell through — the rule allowed
+# only ONE leading name/both-word, so "Bots both" broke the match
+# and the request fell through to a Haiku text claim while the
+# priority claim silenced the second bot. The leading address is now
+# an optional greeting ("hey", "hi") plus up to TWO address words
+# ("Bots both", "both bots", "Jarvis", "you guys"), so those forms
+# match as join-any/leave. "both join the VR poll" still falls
+# through: after the verb the text must still end, so a non-voice
+# object never matches.
 _BARE_VOICE_VERB_RE = re.compile(
-    r"^(?:(?:jarvis|otherbot|neon|bots|both of you|both|you two|"
-    r"you both|you guys|you all)[,:\s]+)?"
+    r"^(?:(?:hi|hey|hello|yo)[,:\s]+)?"
+    r"(?:(?:jarvis|otherbot|neon|bots|both of you|both|you two|"
+    r"you both|you guys|you all)[,:\s]+){0,2}"
     r"(?:(?:pls|please)\s+)?"
     r"(?:(?:can|could|will|would)\s+(?:you|u)\s+)?"
     r"(?:(?:pls|please)\s+)?"
@@ -1051,6 +1070,34 @@ async def join_voice(bot, channel) -> str:
         log.warning("join_voice failed: %s", exc)
         bot.voice_session = None
         return f"Could not join voice: {exc}"
+
+
+async def force_leave_guild_voice(guild) -> bool:
+    """Force this bot out of a voice channel using Discord's own
+    voice state — no VoiceClient object needed (8 Dec 2026, stuck
+    Jarvis: the session and the voice-client reference were gone,
+    but Discord still showed the bot in the channel, so every
+    !leave was a no-op "not in a voice channel" and the bot stayed
+    stuck). Returns True when the bot was in a channel and a leave
+    was sent. Never raises; a guild without the bot's voice state
+    is a no-op."""
+    if guild is None:
+        return False
+    try:
+        me = getattr(guild, "me", None)
+        state = getattr(me, "voice", None) if me is not None else None
+        channel = getattr(state, "channel", None) if state is not None else None
+        if channel is None:
+            return False
+        change = getattr(guild, "change_voice_state", None)
+        if change is None:
+            return False
+        await change(channel=None)
+        log.info("Force-left voice channel %s", getattr(channel, "name", channel))
+        return True
+    except Exception as exc:  # noqa: BLE001 - force-leave is best effort
+        log.warning("Force-leave from voice failed: %s", exc)
+        return False
 
 
 async def leave_voice(bot) -> str:

@@ -13,3 +13,4 @@ STOP-*
 # Real config and environment — tokens and Ben's user id live here
 config.json
 .env
+tokens.env

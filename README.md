@@ -1,9 +1,9 @@
 # Discord bot — Jarvis
 
-> **Status: not live yet.** The token is in the Secure Vault, but
-> the bot has not been invited to a server yet and Ben's Discord user
-> id is not set — no live Discord testing is possible until then. The
-> Telegram pair (`telegram-bots` repo) is live.
+> **Status: LIVE.** The bot runs on the GCP VM (`telegram-bots`,
+> service `discord-bot@jarvis`) and is logged in as JarvisBot#8151.
+> Ben has been testing it in DMs and in the server. The Telegram
+> pair (`telegram-bots` repo) is live too.
 
 Talk to Jarvis on Discord. This bot has its own token and its own bridge files.
 
@@ -31,7 +31,7 @@ BotFather instead of the Developer Portal).
   bot. That is the fix for 6 Dec 2026, when both bots answered a
   question meant for Jarvis only. Exception: a message addressed to
   both bots ("both of you", "you two", "you guys", "you all", "you
-  both", or naming both bots) is answered by both. It reacts ✅ to a message it picked
+  both", "both bots", "Hey bots", or naming both bots) is answered by both. It reacts ✅ to a message it picked
   up but could not answer directly, so Ben knows it was seen.
 - **One bot answers general messages** — a message naming NEITHER bot
   is answered by the first-priority bot only (Jarvis first by
@@ -39,13 +39,24 @@ BotFather instead of the Developer Portal).
   sets it per channel; if the first bot does not answer within 15
   seconds the other steps in. A bare command in a server (/help,
   /image, /voice, …) is the same "neither named" case. Settings
-  commands (/botchat, /voicereply, /greetings, /priority, /subagents)
+  commands (/botchat, /voicereply, /greetings, /priority, /subagents,
+  /voicechat, /alone-timeout)
   are applied by BOTH bots, but only the first-priority bot sends the
   confirmation.
 - **Subagents** — the orchestrator can split a hard question across
   subagents. `/subagents on|off|status` enables/disables fan-out per
   channel (off = always a single direct answer); `/subagents max <n>`
   (1–9, default 3) and `/subagents depth <n>` (0–2, default 2) cap it.
+- **Realtime voice** — `!join` (or "Jarvis, join voice") starts a live
+  voice session via ElevenLabs ConvAI (live since 6 Dec 2026): the bot
+  hears Ben and the other bot, answers out loud, and can search the
+  web or fan a hard question out to the orchestrator mid-call and
+  speak the answer back when it lands. A voice leave naming one bot
+  ends only that bot's session; an unclear leave is confirmed in
+  voice first ("did you want me to leave?"). Auto-leave: Ben gone
+  60 s, nobody speaking for 10 min, no human left in the channel
+  after 30 s (configurable via `/alone-timeout <seconds>|off|default|status`),
+  60-minute session cap. See "Realtime voice (ElevenLabs ConvAI)" below.
 - **Voice notes** — a voice note gets a voice reply + text by default.
   A voice note WITH a caption naming one bot is addressed to that bot
   only; a voice note naming the other bot aloud (no caption) gets
@@ -192,11 +203,12 @@ systemctl --user set-environment DISCORD_TOKEN_JARVIS=... BEN_DISCORD_ID=...
 systemctl --user enable --now discord-bot@jarvis.service
 ```
 
-Note: the user systemd bus is not reachable from the shell on this VM
-right now, so the `systemctl --user` commands above could not be run
-during setup — the unit file is installed and ready, and the bots run
-under `supervise.sh` until the service is enabled. (Do not put a token in
-the unit file itself.)
+Note: the bots run as user services on the GCP VM
+(`discord-bot@jarvis.service`, `discord-bot@otherbot.service`),
+started with `systemctl --user` as the `hatch` user
+(`XDG_RUNTIME_DIR=/run/user/1001`). The unit file is installed and
+ready; `supervise.sh` is the fallback if the service is stopped.
+(Do not put a token in the unit file itself.)
 
 ## Safety
 
@@ -375,28 +387,29 @@ visibility. The outbox poller and relay fallback are untouched.
   card), with Pollinations as the paid fallback (`POLLINATIONS_API_KEY`;
   video models spend paid balance only, ~$0.05 per 5 s clip).
 - **Web search** — `/search ...`, or a time-sensitive question ("what's
-  the latest on ..."), searches the live web (Brave, no key) and answers
-  with sources, via the direct LLM when a key is set.
+  the latest on ..."), searches the live web and answers
+  with sources, via the direct LLM when a key is set. Provider chain:
+  Tavily first (`TAVILY_API_KEY`), then DuckDuckGo, then Brave HTML.
 - **Voice replies** — a voice note gets a voice reply (MP3 attachment) as
   well as the text; a typed message gets text only; `/voice <message>`
   forces a voice reply too (e.g. `/voice tell me a joke`).
 - **Voice-channel speak** — address the bot in a server channel and type
   `!join` (e.g. `Jarvis !join`) and the bot joins the voice channel
-  Ben is currently in (stays until `!leave`).
-  While joined, direct-LLM replies are ALSO spoken via ElevenLabs TTS
+  Ben is currently in (stays until `!leave`). While joined, the live
+  path is realtime ConvAI voice (see below); direct-LLM replies are
+  ALSO spoken via ElevenLabs TTS
   (Jarvis as `wDsJlOXPqcvIUKdLXjDs`) in addition to being sent as text. Needs PyNaCl (in
   `requirements.txt`) and FFmpeg (`/usr/bin/ffmpeg`). Join/leave errors
   are logged and answered with a plain message.
-- **Live voice receive — BUILT, EXPERIMENTAL, never live-tested**
-  (`voice.py`, `test_voice.py`, 4 Dec 2026) — while joined, a
+- **Live voice receive — turn-based fallback** (`voice.py`,
+  `test_voice.py`) — if the realtime ConvAI session is not live, a
   `discord-ext-voice-recv` sink captures Ben's speech, chunks it on
   silence, transcribes via ElevenLabs Scribe (`media.stt_text`),
   appends `[voice call] <transcript>` to the inbox, answers via the
   direct LLM and speaks the reply with ElevenLabs TTS. Ben-only; every failure
   mode degrades to the inbox/outbox relay and never kills the bot.
   Fragile: voice-recv is experimental upstream, and this VM needs the
-  libopus `.so.0` workaround in `voice.ensure_opus_loaded()`. Test
-  only in a private voice channel with Ben; see `voice.py` header.
+  libopus `.so.0` workaround in `voice.ensure_opus_loaded()`.
 
 STT choice: ElevenLabs Scribe, same key as the phone agent — no new
 account, no model download. Local faster-whisper was rejected (needs a
@@ -410,7 +423,40 @@ Tests: `test_media_phase2.py` (mocked attachments, stubbed media
 functions, fake voice client) covers direct-reply, fallback, no-key,
 STT-failure and billing-error paths. Run both suites with
 `.venv/bin/python test_bridge.py` and `.venv/bin/python test_media_phase2.py`.
-No live Discord testing is possible until the bots have tokens.
+
+## Realtime voice (ElevenLabs ConvAI, live since 6 Dec 2026)
+
+`!join` starts a realtime voice session (`convai_bridge.py`): the bot
+joins the voice channel Ben is in and talks live via an ElevenLabs
+ConvAI agent (Jarvis: agent `agent_1301m91dth8dfkx8nt82jwgrj0nh`,
+voice `wDsJlOXPqcvIUKdLXjDs`, LLM `gemini-3.5-flash`), hearing Ben
+and the other bot. Voice turns are shared with the text bridge, so
+the bot remembers what was said in voice.
+
+- **Voice web search** — the agent has a `web_search` client tool:
+  encyclopaedic questions are answered from the live web (Tavily
+  first, then DuckDuckGo, then Brave).
+- **Orchestration-in-voice** — the agent has a
+  `delegate_to_orchestration` tool: a hard question gets a fast spoken
+  acknowledgement, fans out to sub-agents in the background, and the
+  answer is spoken back into the live session when it lands.
+- **Voice join/leave** — "Bots join" / "both join pls" join both bots;
+  naming one bot joins/leaves only that bot; "both leave pls" leaves
+  both. A leave naming one bot ends only that bot's session; an
+  unclear or garbled leave is confirmed in voice first ("did you
+  want me to leave?") and only leaves on a yes. The leave path
+  checks Discord's real voice state, so a bot is never left dangling
+  in a channel with no live session.
+- **Auto-leave** — the session ends if Ben leaves the channel (60 s
+  grace), if nobody speaks for 10 minutes, if no human is left in
+  the channel (default 30 s, `/alone-timeout <seconds>|off|default|status`),
+  or at the 60-minute session cap. The 30 s alone timer cancels if a
+  human rejoins.
+- **Bot-to-bot voice** — both bots in the same channel hear each other
+  and can talk, gated by the same priority and voicechat rules as
+  text (`/voicechat on|off|status`).
+
+Tests: `test_convai_bridge.py`, `test_voice.py`, `test_voice_state.py`.
 
 ## Phase 3 — presence + server members (built 5 Dec 2026)
 

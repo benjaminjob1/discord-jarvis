@@ -351,6 +351,64 @@ class VoicechatTests(unittest.TestCase):
             self.assertTrue(botchat.voicechat_on(base, -100))
 
 
+class AloneTimeoutTests(unittest.TestCase):
+    """The /alone-timeout setting (8 Dec 2026, Ben): leave a voice
+    channel after this delay when no human is left in it. Default
+    30 s; 0 = off; None clears back to the default."""
+
+    def test_default_is_30_seconds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.alone_timeout_setting(base, -100), 30)
+
+    def test_set_get_persists_and_clamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertEqual(botchat.set_alone_timeout(base, -100, 90), 90)
+            self.assertEqual(botchat.alone_timeout_setting(base, -100), 90)
+            # Below the 5 s floor clamps up; above the 600 s cap
+            # clamps down.
+            self.assertEqual(botchat.set_alone_timeout(base, -100, 3), 5)
+            self.assertEqual(botchat.set_alone_timeout(base, -100, 9999),
+                             600)
+            # Per chat: another chat is unaffected.
+            self.assertEqual(botchat.alone_timeout_setting(base, -200), 30)
+
+    def test_off_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertIsNone(botchat.set_alone_timeout(base, -100, 0))
+            self.assertIsNone(botchat.alone_timeout_setting(base, -100))
+            self.assertEqual(botchat.set_alone_timeout(base, -100, None),
+                             30)
+            self.assertEqual(botchat.alone_timeout_setting(base, -100), 30)
+
+    def test_parse_alone_timeout_command(self):
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout"), ("show", ""))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout 45"), ("seconds", "45"))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout 45s"), ("seconds", "45"))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout off"), ("off", ""))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout default"), ("default", ""))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout status"), ("status", ""))
+        self.assertEqual(botchat.parse_alone_timeout_command(
+            "/alone-timeout banana")[0], "unknown")
+        self.assertEqual(botchat.parse_alone_timeout_command("hello")[0],
+                         "not-a-command")
+
+    def test_status_text(self):
+        self.assertIn("30 seconds",
+                      botchat.alone_timeout_status_text(30))
+        self.assertIn("OFF", botchat.alone_timeout_status_text(None))
+        self.assertIn("no human",
+                      botchat.alone_timeout_status_text(30))
+
+
 class VoicereplyTests(unittest.TestCase):
     def test_default_is_unset_smart_default(self):
         with tempfile.TemporaryDirectory() as tmp:

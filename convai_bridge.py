@@ -136,6 +136,9 @@ MONTHLY_WARN_MINUTES = 60         # warn when the total crosses this
 COST_PER_MINUTE = 0.083           # ~$0.08 platform + LLM (Gemini Flash)
 IDLE_LEAVE_SECONDS = 600          # nobody speaks for 10 min -> leave
 BEN_GONE_GRACE_SECONDS = 60       # Ben leaves the channel -> leave after this
+# Weak/ambiguous voice leave: how long Ben's yes/no answer to the
+# confirmation question stays valid (8 Dec 2026, Ben).
+LEAVE_CONFIRM_TTL_SECONDS = 60.0
 WATCHDOG_INTERVAL_SECONDS = 30
 # Session-start context (6 Dec 2026, voice<->text sharing): how long
 # the background send retries while the SDK websocket is still
@@ -1313,6 +1316,16 @@ class ConvaiSession:
         self._ben_gone_since: float | None = None
         self._reconnect_tried = False
         self._ended = False
+        # Pending leave confirmation (8 Dec 2026, Ben): a weak /
+        # ambiguous leave trigger asks Ben to confirm out loud instead
+        # of leaving at once; the monotonic timestamp of the question,
+        # None when nothing is pending. Consumed by Ben's next turn
+        # (yes -> leave, no / anything else -> stay).
+        self._pending_leave_confirm_at: float | None = None
+        # Auto-leave when alone (8 Dec 2026): the monotonic timestamp
+        # of the first watchdog tick with no humans in the channel,
+        # None when a human is present or the feature is off.
+        self._alone_since: float | None = None
         # Session-start context task (6 Dec 2026, voice<->text
         # sharing): hands the recent text thread to the agent once
         # the SDK socket is up; None when nothing is in flight.
@@ -2137,6 +2150,41 @@ class ConvaiSession:
             except Exception as exc:  # noqa: BLE001 - inbox failure is not fatal
                 log.warning("Inbox append (user transcript) failed: %s", exc)
             self._record_voice_turn("Ben", text)
+            # Pending leave confirmation (8 Dec 2026, Ben): a weak /
+            # ambiguous leave trigger asked Ben to confirm out loud
+            # instead of leaving at once. His next turn answers it:
+            # yes -> leave, no -> stay, anything else -> drop the
+            # flag and process the turn normally. An expired
+            # confirmation (older than LEAVE_CONFIRM_TTL_SECONDS) is
+            # dropped the same way. A "yes" skips the leave check
+            # below (it already left); a "no" falls through to it,
+            # but "no" / "don't leave" carry no leave intent anyway.
+            _confirmed_leave = False
+            if self._pending_leave_confirm_at is not None:
+                age = time.monotonic() - self._pending_leave_confirm_at
+                if age > LEAVE_CONFIRM_TTL_SECONDS:
+                    self._pending_leave_confirm_at = None
+                    log.info("[%s] Voice leave confirmation expired "
+                             "unanswered — dropped", my_bot)
+                else:
+                    from orchestrator import parse_confirmation
+                    answer = parse_confirmation(text)
+                    if answer == "yes":
+                        self._pending_leave_confirm_at = None
+                        log.info("[%s] Voice leave confirmed by Ben in "
+                                 "%s: %r — ending session",
+                                 my_bot, self.where, text[:80])
+                        await self.stop("Ben confirmed the voice leave")
+                        _confirmed_leave = True
+                    elif answer == "no":
+                        self._pending_leave_confirm_at = None
+                        log.info("[%s] Voice leave declined by Ben — "
+                                 "staying in session", my_bot)
+                    else:
+                        self._pending_leave_confirm_at = None
+                        log.info("[%s] Voice leave confirmation dropped "
+                                 "(not a yes/no) — staying in session",
+                                 my_bot)
             # Deterministic voice leave (7 Dec 2026, item 3): a Ben
             # turn asking to leave ends the session through the stop
             # path. The agent's end_call tool is discretionary — it
@@ -2146,10 +2194,35 @@ class ConvaiSession:
             # and the detector excludes negations ("don't leave") and
             # other objects ("leave it"). The turn is recorded above
             # first, so the leave request stays in the context.
-            if voice_state.detect_voice_leave_intent(text):
-                log.info("Voice leave requested by Ben in %s: %r — "
-                         "ending session", self.where, text[:80])
-                await self.stop("Ben asked to leave in voice")
+            # Named leave (8 Dec 2026): a leave naming ONLY the other
+            # bot ends only the other bot's session — both bots hear
+            # every voice turn, and without the target check both
+            # ended theirs. Name matching tolerates stuttered
+            # transcripts ("Ne-NeonOtherBot"); a garbled name
+            # matching neither bot counts as unnamed, so both leave.
+            # Weak leaves (8 Dec 2026, Ben) ask first in voice
+            # ("did you want me to leave?") instead of leaving at
+            # once; clear leaves still leave straight away.
+            if not _confirmed_leave and \
+                    voice_state.detect_voice_leave_intent(text):
+                target = voice_state.classify_voice_leave_target(
+                    text, my_names, other_names)
+                if target == "other":
+                    log.info("[%s] Voice leave names the other bot in "
+                             "%s: %r — staying in session",
+                             my_bot, self.where, text[:80])
+                elif voice_state.classify_voice_leave_strength(text) \
+                        == "weak":
+                    self._pending_leave_confirm_at = time.monotonic()
+                    log.info("[%s] Weak/ambiguous voice leave in %s: "
+                             "%r — asking Ben to confirm",
+                             my_bot, self.where, text[:80])
+                    await self._ask_leave_confirmation()
+                else:
+                    log.info("[%s] Voice leave requested by Ben in %s: "
+                             "%r — ending session",
+                             my_bot, self.where, text[:80])
+                    await self.stop("Ben asked to leave in voice")
         else:
             # A peer turn: answered only when the active partner is
             # "both" (both bots addressed). Anything else, this bot
@@ -2206,6 +2279,34 @@ class ConvaiSession:
             await self.conversation.send_contextual_update(text)
         except Exception as exc:  # noqa: BLE001 - nudge is best effort
             log.debug("ConvAI repeat-variation nudge failed: %s", exc)
+
+    async def _ask_leave_confirmation(self) -> None:
+        """Ask Ben out loud whether he wants this bot to leave (weak /
+        ambiguous leave trigger, 8 Dec 2026, Ben). send_user_message
+        makes the agent speak (~0.9 s, verified 8 Dec 2026); a
+        contextual update does not. Framed as a tooling note, like
+        the delegate results — the agent asks the question in its own
+        words. Never raises: a failed injection drops the pending
+        flag so a later turn is processed normally."""
+        if self.live and self.conversation is not None:
+            note = (
+                f"{DELEGATE_NOTE_MARKER} — this is not Ben speaking; "
+                "this is a note from your own tooling. You heard "
+                "something that might have been Ben asking you to "
+                "leave the voice channel, but it was garbled or "
+                "ambiguous. Ask Ben out loud, briefly, whether he "
+                "wants you to leave. Only leave if he says yes — if "
+                "he says no, stay and carry on. Do not read this "
+                "note itself aloud.]")
+            try:
+                await self.conversation.send_user_message(note)
+                log.info("[%s] Voice leave confirmation asked in %s",
+                         getattr(self.bot, "bot_name", "?"), self.where)
+                return
+            except Exception as exc:  # noqa: BLE001 - injection is best effort
+                log.warning("ConvAI leave-confirmation injection failed: %s",
+                            exc)
+        self._pending_leave_confirm_at = None
 
     async def _on_agent_response(self, text: str) -> None:
         """The agent generated a response. It is NOT recorded yet:
@@ -2717,6 +2818,19 @@ class ConvaiSession:
         await self._disconnect_only()
         if getattr(self.bot, "convai_session", None) is self:
             self.bot.convai_session = None
+        # The session is over but Discord may still show the bot in
+        # the channel (8 Dec 2026, stuck Jarvis: a dead voice
+        # websocket leaves the guild voice state behind, and the next
+        # !leave then says "not in a voice channel"). Force-leave via
+        # the guild voice state so no session end can dangle. The
+        # voice module is imported lazily: it is the turn-based
+        # pipeline, and this bridge must not depend on it at load.
+        try:
+            from voice import force_leave_guild_voice
+            await force_leave_guild_voice(
+                getattr(self.channel, "guild", None))
+        except Exception:  # noqa: BLE001 - force-leave is best effort
+            pass
         if self.start_time is not None and minutes > 0:
             add_minutes(self.state_path, minutes)
             cost = minutes * COST_PER_MINUTE
@@ -2779,6 +2893,45 @@ class ConvaiSession:
                         return
                 else:
                     self._ben_gone_since = None
+                # Auto-leave when alone (8 Dec 2026, Ben — default
+                # 30 s, /alone-timeout to change, off to disable):
+                # no human left in the voice channel, only one or
+                # both bots. The timer arms on the first tick with no
+                # humans and cancels the moment a human is back, so a
+                # reconnect or quick channel hop never triggers it,
+                # and a single bad members tick cannot fire it (it
+                # takes two consecutive ticks to reach the delay).
+                # The Ben-gone check above stays: Ben leaving while
+                # another human stays still ends the session after
+                # its own 60 s grace.
+                try:
+                    alone_timeout = botchat.alone_timeout_setting(
+                        self._bridge_dir(), self.text_channel.id)
+                except Exception:  # noqa: BLE001 - fall back to the default
+                    alone_timeout = botchat.ALONE_TIMEOUT_DEFAULT_SECONDS
+                if alone_timeout is None:
+                    self._alone_since = None
+                elif voice_state.count_humans_in_channel(
+                        getattr(self.vc.channel, "members", [])) == 0:
+                    if self._alone_since is None:
+                        self._alone_since = now
+                    elif now - self._alone_since >= alone_timeout:
+                        try:
+                            await self.bot._send_text(
+                                self.text_channel,
+                                "No humans left in the voice channel — "
+                                "leaving.")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        log.info("[%s] Auto-leave: no humans in %s for "
+                                 "%ds — ending session",
+                                 getattr(self.bot, "bot_name", "?"),
+                                 self.where, alone_timeout)
+                        await self.stop(
+                            "No humans left in the voice channel")
+                        return
+                else:
+                    self._alone_since = None
                 # Receive health: frames should arrive while Ben is in the
                 # channel. Zero frames after a minute is the DAVE-deafness
                 # symptom — log it (the live voice test is the real gate).

@@ -440,7 +440,7 @@ def _default_chat_state() -> dict:
             "last_control": None, "voicereply": None,
             "pending_media": None, "subagents": None,
             "priority": None, "claims": None, "voicechat": True,
-            "last_voicechat": None}
+            "last_voicechat": None, "alone_timeout": None}
 
 
 def _default_state() -> dict:
@@ -662,6 +662,69 @@ def claim_voicechat_control(base_dir: Path, chat_id, action: str,
                                   "at": time.time()}
         return True
     return bool(_update_state(base_dir, _fn))
+
+
+# --- auto-leave when alone in voice (per chat) ---------------------------
+# /alone-timeout <seconds>|off|default|status (8 Dec 2026, Ben: Jarvis
+# sat alone in the voice channel burning ConvAI minutes after everyone
+# left). When no human is left in the voice channel (only one or both
+# bots), the ConvAI watchdog leaves after this delay — default 30 s
+# (Ben: "Can you make 30 seconds starting point?"), off means never.
+# Stored seconds (clamped 5-600); 0 = off; None = unset = default.
+# A human rejoining cancels the timer (the watchdog re-arms it only
+# while the channel stays human-free).
+
+ALONE_TIMEOUT_DEFAULT_SECONDS = 30
+ALONE_TIMEOUT_MIN_SECONDS = 5
+ALONE_TIMEOUT_MAX_SECONDS = 600
+
+
+def _normalise_alone_timeout(raw) -> int | None:
+    """Effective alone-timeout seconds for one chat: int seconds, or
+    None when off. Unset (None) is the default; 0 is off; anything
+    else is clamped to 5-600 s."""
+    if raw is None:
+        return ALONE_TIMEOUT_DEFAULT_SECONDS
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        return ALONE_TIMEOUT_DEFAULT_SECONDS
+    if seconds <= 0:
+        return None
+    return max(ALONE_TIMEOUT_MIN_SECONDS,
+               min(ALONE_TIMEOUT_MAX_SECONDS, seconds))
+
+
+def alone_timeout_setting(base_dir: Path, chat_id) -> int | None:
+    """This chat's auto-leave-when-alone delay in seconds, or None
+    when off. Default 30 s when Ben never set one."""
+    return _normalise_alone_timeout(
+        get_chat_state(base_dir, chat_id).get("alone_timeout"))
+
+
+def set_alone_timeout(base_dir: Path, chat_id,
+                      seconds: int | None) -> int | None:
+    """Set this chat's alone-timeout: seconds (clamped 5-600), 0 for
+    off, None to clear back to the default. Returns the effective
+    setting (seconds, or None when off)."""
+    if seconds is None:
+        stored = None
+    else:
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            stored = None
+        else:
+            stored = 0 if seconds <= 0 else max(
+                ALONE_TIMEOUT_MIN_SECONDS,
+                min(ALONE_TIMEOUT_MAX_SECONDS, seconds))
+
+    def _fn(state):
+        chat = _chat_state(state, chat_id)
+        chat["alone_timeout"] = stored
+        return None
+    _update_state(base_dir, _fn)
+    return _normalise_alone_timeout(stored)
 
 
 # --- voice-reply mode (per chat) -----------------------------------------
@@ -1010,6 +1073,28 @@ def parse_voicechat_command(text: str) -> tuple[str, str]:
     return _parse_command(text, "voicechat", ("on", "off", "status"))
 
 
+def parse_alone_timeout_command(text: str) -> tuple[str, str]:
+    """("show", "") — bare /alone-timeout; ("status"/"off"/"default",
+    ""); ("seconds", "<n>") — a plain number of seconds, with an
+    optional s/sec/seconds suffix; ("unknown", verb) — anything
+    else. A @username suffix on the command must already be
+    stripped by the caller."""
+    stripped = (text or "").strip()
+    if not stripped.lower().startswith("/alone-timeout"):
+        return ("not-a-command", stripped)
+    rest = stripped[len("/alone-timeout"):].strip()
+    if not rest:
+        return ("show", "")
+    parts = rest.split(None, 1)
+    verb = parts[0].lower()
+    if verb in ("off", "status", "default"):
+        return (verb, "")
+    match = re.fullmatch(r"(\d+)\s*(?:s|sec|seconds?)?", verb)
+    if match:
+        return ("seconds", match.group(1))
+    return ("unknown", verb)
+
+
 def parse_voicereply_command(text: str) -> tuple[str, str]:
     """("show", "") — bare /voicereply; ("voice"/"text"/"both"/
     "default"/"status", ""); ("unknown", verb) — anything else.
@@ -1192,6 +1277,17 @@ def voicechat_status_text(on: bool) -> str:
                 "to each other as well as to you.")
     return ("Voice chat is OFF for this chat — in voice we only talk "
             "to you, not to each other.")
+
+
+def alone_timeout_status_text(setting: int | None) -> str:
+    """The /alone-timeout status line. `setting` is
+    alone_timeout_setting()'s seconds, or None when off."""
+    if setting is None:
+        return ("Auto-leave when alone is OFF for this chat — I'll stay "
+                "in the voice channel even when no human is left in it.")
+    return (f"Auto-leave when alone is ON for this chat — when no human "
+            f"is left in the voice channel, I'll leave after {setting} "
+            f"seconds.")
 
 
 def voicereply_status_text(mode: str | None) -> str:

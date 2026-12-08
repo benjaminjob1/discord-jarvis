@@ -1553,6 +1553,83 @@ def main() -> int:
             assert sent == ["I'm not in a voice channel right now."], sent
             print("ok: embedded !leave with no session — plain reply")
 
+            # 12r. Bug 1 (8 Dec 2026, 22:50-22:51 UTC): "Jarvis leave",
+            # "Jarvis !leave" and "@Jarvis !leave" were answered by
+            # BOTH bots with "I'm not in a voice channel right now."
+            # Naming Jarvis only is Jarvis's to answer — OtherBot
+            # stays silent and does nothing, even with a live session.
+            fake_session12 = FakeSession12(live=True)
+            client.convai_session = fake_session12
+            try:
+                for text in ("Jarvis leave", "Jarvis !leave",
+                             "<@1578790788773449888> !leave"):
+                    msg, sent = msg12(text, me12, g12)
+                    asyncio.run(client.on_message(msg))
+                    assert sent == [], (text, sent)
+                    assert fake_session12.stopped is False, text
+                print("ok: leave naming only the other bot is ignored "
+                      "(no reply, session untouched)")
+            finally:
+                client.convai_session = None
+            # And the mirror case: a leave naming THIS bot still acts.
+            fake_session12 = FakeSession12(live=True)
+            client.convai_session = fake_session12
+            try:
+                msg, sent = msg12("OtherBot !leave", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert fake_session12.stopped is True
+                assert sent == ["Left the voice channel."], sent
+                print("ok: !leave naming this bot still leaves")
+            finally:
+                client.convai_session = None
+
+            # 12s. /alone-timeout (8 Dec 2026, Ben): leave voice when
+            # no human is left, default 30 s, configurable, off option.
+            # A named command confirms (this bot is named, so it is
+            # the one to confirm); a bare one applies with no
+            # confirmation from the non-priority bot.
+            msg, sent = msg12("OtherBot, /alone-timeout status", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent and "30 seconds" in sent[0], sent
+            assert botchat12.alone_timeout_setting(bot.bridge_dir(), 123) == 30
+            print("ok: named /alone-timeout status — reports the 30 s default")
+            msg, sent = msg12("OtherBot, /alone-timeout 45", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent == ["Got it — when no human is left in the voice "
+                            "channel, I'll leave after 45 seconds."], sent
+            assert botchat12.alone_timeout_setting(bot.bridge_dir(), 123) == 45
+            msg, sent = msg12("OtherBot, /alone-timeout off", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent and "auto-leave when alone is off" in sent[0], sent
+            assert botchat12.alone_timeout_setting(bot.bridge_dir(), 123) is None
+            msg, sent = msg12("OtherBot, /alone-timeout default", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent and "back to the default 30 seconds" in sent[0], sent
+            assert botchat12.alone_timeout_setting(bot.bridge_dir(), 123) == 30
+            print("ok: named /alone-timeout 45/off/default — confirms and persists")
+            # A bare settings command still passes the smart-addressing
+            # judge (same as /voicechat in 12o), so fake a directed
+            # verdict here; the command is then applied with no
+            # confirmation from the non-priority bot.
+            orig_judge12s = bot.judge_addressed
+
+            async def _fake_judge12s(_bridge, text):
+                return {"directed": True, "confidence": 0.9}
+
+            bot.judge_addressed = _fake_judge12s
+            try:
+                msg, sent = msg12("/alone-timeout 90", me12, g12)
+                asyncio.run(client.on_message(msg))
+                assert sent == [], sent
+                assert botchat12.alone_timeout_setting(bot.bridge_dir(), 123) == 90
+                print("ok: bare /alone-timeout — applied, no confirmation from non-priority bot")
+            finally:
+                bot.judge_addressed = orig_judge12s
+            msg, sent = msg12("OtherBot, /alone-timeout banana", me12, g12)
+            asyncio.run(client.on_message(msg))
+            assert sent and "Usage: /alone-timeout" in sent[0], sent
+            print("ok: /alone-timeout with a bad value — usage line")
+
             # 12o. /voicechat on|off|status (6 Dec 2026, Ben's toggle
             # request): a named command confirms and flips the shared
             # switch; a bare one applies it with no confirmation from
@@ -1854,9 +1931,14 @@ def main() -> int:
     assert strip_leading_name("hello there", ("otherbot",)) == "hello there"
     print("ok: strip_leading_name (leading name only)")
     for text in ("What models are both of you using?", "you two",
-                 "hey you guys", "you all", "you both", "BOTH OF YOU"):
+                 "hey you guys", "you all", "you both", "BOTH OF YOU",
+                 "Hey bots", "Hey both bots", "hey both",
+                 "both, what time is it", "you bots", "good evening bots",
+                 "both bots join the VR poll"):
         assert contains_both_phrase(text) is True, text
-    for text in ("you always win", "hello", "", "you twofold"):
+    for text in ("you always win", "hello", "", "you twofold",
+                 "both join pls", "both options are fine",
+                 "the bots are down"):
         assert contains_both_phrase(text) is False, text
     print("ok: contains_both_phrase (both-bots addressing)")
 

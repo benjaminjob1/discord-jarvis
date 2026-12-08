@@ -756,6 +756,173 @@ class TestConvaiSession(unittest.IsolatedAsyncioTestCase):
         await session.stop()
 
 
+class TestConvaiVoiceLeave(unittest.IsolatedAsyncioTestCase):
+    """Named voice leave + confirmation gate + auto-leave when alone
+    (8 Dec 2026): a leave naming one bot ends only that bot's
+    session; a weak leave asks Ben to confirm first; no humans left
+    in the channel ends the session after /alone-timeout."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state = str(Path(self.tmpdir.name) / "state.json")
+        self._old_key = os.environ.get("ELEVENLABS_API_KEY")
+        os.environ["ELEVENLABS_API_KEY"] = "test-key"
+        make_fake_elevenlabs()
+
+    def tearDown(self):
+        remove_fake_elevenlabs()
+        if self._old_key is None:
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+        else:
+            os.environ["ELEVENLABS_API_KEY"] = self._old_key
+        self.tmpdir.cleanup()
+
+    def _session(self, bot=None):
+        bot = bot or FakeBot()
+        channel = FakeVoiceChannel([FakeUser(bot.ben_id)])
+        return cb.ConvaiSession(bot, channel, FakeTextChannel(), self.state), bot
+
+    @staticmethod
+    def _bot_member(user_id):
+        member = FakeUser(user_id)
+        member.bot = True
+        return member
+
+    async def _live(self, bot=None):
+        session, bot = self._session(bot)
+        status, _ = await session.start()
+        self.assertEqual(status, "live")
+        return session, bot
+
+    async def test_clear_named_leave_ends_only_named_bot(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        await session._on_user_transcript("OtherBot, leave please")
+        self.assertFalse(session.live)
+
+    async def test_named_other_leave_stays(self):
+        session, _ = await self._live(FakeBot("jarvis"))
+        await session._on_user_transcript("OtherBot, leave please")
+        self.assertTrue(session.live)
+
+    async def test_unnamed_and_both_leave_end_session(self):
+        for text in ("leave please", "both leave please",
+                     "both of you leave please"):
+            session, _ = await self._live()
+            await session._on_user_transcript(text)
+            self.assertFalse(session.live, text)
+
+    async def test_weak_leave_asks_instead_of_leaving(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        await session._on_user_transcript(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.")
+        self.assertTrue(session.live)
+        self.assertIsNotNone(session._pending_leave_confirm_at)
+        injected = session.conversation.user_messages
+        self.assertEqual(len(injected), 1)
+        self.assertIn("leave", injected[0].lower())
+
+    async def test_weak_leave_yes_leaves(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        await session._on_user_transcript(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.")
+        self.assertTrue(session.live)
+        await session._on_user_transcript("yes")
+        self.assertFalse(session.live)
+
+    async def test_weak_leave_no_stays(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        await session._on_user_transcript(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.")
+        await session._on_user_transcript("no")
+        self.assertTrue(session.live)
+        self.assertIsNone(session._pending_leave_confirm_at)
+
+    async def test_weak_leave_other_answer_drops_flag(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        await session._on_user_transcript(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.")
+        await session._on_user_transcript("what do you mean")
+        self.assertTrue(session.live)
+        self.assertIsNone(session._pending_leave_confirm_at)
+
+    async def test_expired_confirmation_ignored(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        session._pending_leave_confirm_at = time.monotonic() - 120
+        await session._on_user_transcript("yes")
+        self.assertTrue(session.live)
+        self.assertIsNone(session._pending_leave_confirm_at)
+
+    async def test_garbled_other_name_stays_and_does_not_ask(self):
+        # The garbled name is the OTHER bot's: this bot stays silent
+        # and asks nothing — the other bot's session asks.
+        session, _ = await self._live(FakeBot("jarvis"))
+        await session._on_user_transcript(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.")
+        self.assertTrue(session.live)
+        self.assertEqual(session.conversation.user_messages, [])
+
+    async def test_leave_log_names_the_bot(self):
+        session, _ = await self._live(FakeBot("otherbot"))
+        with self.assertLogs("convai", level="INFO") as logs:
+            await session._on_user_transcript("OtherBot, leave please")
+        leave = [line for line in logs.output
+                 if "Voice leave requested" in line]
+        self.assertEqual(len(leave), 1)
+        self.assertIn("[otherbot]", leave[0])
+
+    async def test_watchdog_alone_leaves(self):
+        with mock.patch.object(cb, "WATCHDOG_INTERVAL_SECONDS", 0.05), \
+             mock.patch.object(cb, "IDLE_LEAVE_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_CAP_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_WARN_SECONDS", 3600), \
+             mock.patch.object(cb, "BEN_GONE_GRACE_SECONDS", 3600), \
+             mock.patch.object(botchat, "alone_timeout_setting",
+                               return_value=0.05):
+            session, bot = await self._live()
+            session.last_user_at = time.monotonic()  # keep idle away
+            session.vc.channel.members = [
+                self._bot_member(1578782262445609020),
+                self._bot_member(1578790788773449888)]
+            await asyncio.sleep(0.4)
+            self.assertFalse(session.live)
+
+    async def test_watchdog_alone_timer_cancels_on_human_return(self):
+        with mock.patch.object(cb, "WATCHDOG_INTERVAL_SECONDS", 0.05), \
+             mock.patch.object(cb, "IDLE_LEAVE_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_CAP_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_WARN_SECONDS", 3600), \
+             mock.patch.object(cb, "BEN_GONE_GRACE_SECONDS", 3600), \
+             mock.patch.object(botchat, "alone_timeout_setting",
+                               return_value=0.4):
+            session, bot = await self._live()
+            session.last_user_at = time.monotonic()
+            bots_only = [self._bot_member(1578782262445609020),
+                         self._bot_member(1578790788773449888)]
+            session.vc.channel.members = list(bots_only)
+            await asyncio.sleep(0.15)
+            # The timer armed (two ticks saw no humans) but has not
+            # fired yet; a human rejoining now cancels it.
+            self.assertIsNotNone(session._alone_since)
+            session.vc.channel.members = list(bots_only) + [FakeUser(bot.ben_id)]
+            await asyncio.sleep(0.5)
+            self.assertTrue(session.live)
+            self.assertIsNone(session._alone_since)
+
+    async def test_watchdog_alone_off_stays(self):
+        with mock.patch.object(cb, "WATCHDOG_INTERVAL_SECONDS", 0.05), \
+             mock.patch.object(cb, "IDLE_LEAVE_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_CAP_SECONDS", 3600), \
+             mock.patch.object(cb, "SESSION_WARN_SECONDS", 3600), \
+             mock.patch.object(cb, "BEN_GONE_GRACE_SECONDS", 3600), \
+             mock.patch.object(botchat, "alone_timeout_setting",
+                               return_value=None):
+            session, bot = await self._live()
+            session.last_user_at = time.monotonic()
+            session.vc.channel.members = []
+            await asyncio.sleep(0.4)
+            self.assertTrue(session.live)
+
+
 class TestLoopGuardFix(unittest.IsolatedAsyncioTestCase):
     """The 6 Dec 2026 loop-guard fix: the peer-exchange cap must be
     a recoverable backstop, not a one-way ratchet. Drives the real

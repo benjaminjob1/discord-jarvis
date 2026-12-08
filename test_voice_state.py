@@ -458,6 +458,105 @@ class TestVoiceLeaveIntent(unittest.TestCase):
             "I shall take my leave"))
 
 
+class TestVoiceLeaveTargetAndStrength(unittest.TestCase):
+    """Named voice leave + confirmation gate (8 Dec 2026): a leave
+    naming one bot ends ONLY that bot's session; a weak/ambiguous
+    leave asks Ben to confirm first instead of leaving at once."""
+
+    NEO = ("otherbot", "neon otter", "neon")
+    JAR = ("jarvis",)
+
+    def test_garbled_name_matches(self):
+        # Stuttered "Ne-NeonOtherBot" still names OtherBot.
+        self.assertTrue(vs.contains_bot_name_garbled(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.", self.NEO))
+        self.assertTrue(vs.contains_bot_name_garbled(
+            "J-j-jarvis, leave please", self.JAR))
+        self.assertTrue(vs.contains_bot_name_garbled(
+            "Neon, leave please", self.NEO))
+
+    def test_garbled_name_no_false_positives(self):
+        # "Officer" matches neither name (8 Dec 2026 evidence).
+        self.assertFalse(vs.contains_bot_name_garbled(
+            "Officer, can you leave please?", self.NEO))
+        self.assertFalse(vs.contains_bot_name_garbled(
+            "Officer, can you leave please?", self.JAR))
+        # "phone on" / "someone on" must NOT match the "neon" alias.
+        self.assertFalse(vs.contains_bot_name_garbled(
+            "leave the phone on silent", self.NEO))
+        self.assertFalse(vs.contains_bot_name_garbled(
+            "can someone on the call leave", self.NEO))
+        self.assertFalse(vs.contains_bot_name_garbled(
+            "hello there", self.NEO))
+
+    def test_leave_target_named(self):
+        self.assertEqual(vs.classify_voice_leave_target(
+            "OtherBot, leave please", self.NEO, self.JAR), "me")
+        self.assertEqual(vs.classify_voice_leave_target(
+            "Jarvis, leave please", self.NEO, self.JAR), "other")
+        # From Jarvis's side the same turn targets the other way.
+        self.assertEqual(vs.classify_voice_leave_target(
+            "OtherBot, leave please", self.JAR, self.NEO), "other")
+        self.assertEqual(vs.classify_voice_leave_target(
+            "Jarvis, leave please", self.JAR, self.NEO), "me")
+
+    def test_leave_target_garbled_name(self):
+        self.assertEqual(vs.classify_voice_leave_target(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.",
+            self.NEO, self.JAR), "me")
+        self.assertEqual(vs.classify_voice_leave_target(
+            "Ne-NeonOtherBot, uh, le-leave, please, please.",
+            self.JAR, self.NEO), "other")
+        # Garbled "Officer" names nobody: unnamed, so both leave.
+        self.assertEqual(vs.classify_voice_leave_target(
+            "Officer, can you leave please?", self.NEO, self.JAR),
+            "neither")
+
+    def test_leave_target_both_and_unnamed(self):
+        for text in ("both of you leave please", "both bots leave",
+                     "OtherBot and Jarvis, leave please"):
+            self.assertEqual(vs.classify_voice_leave_target(
+                text, self.NEO, self.JAR), "both", text)
+        for text in ("leave please", "leave", "both leave please",
+                     "Say that can you leave, please"):
+            self.assertEqual(vs.classify_voice_leave_target(
+                text, self.NEO, self.JAR), "neither", text)
+
+    def test_leave_strength_clear(self):
+        for text in ("OtherBot, leave please", "both leave please",
+                     "leave", "bye", "leave please",
+                     "Jarvis, can you leave please",
+                     "Say that can you leave, please",
+                     "Ne-OtherBot, leave please"):
+            self.assertEqual(vs.classify_voice_leave_strength(text),
+                             "clear", text)
+
+    def test_leave_strength_weak(self):
+        # Stuttered verb, or heavy garbling (8 Dec 2026 evidence).
+        for text in ("Ne-NeonOtherBot, uh, le-leave, please, please.",
+                     "N-n-no, no, no. T-take a c-c-new l-leave, p-please",
+                     "b-b-bye"):
+            self.assertEqual(vs.classify_voice_leave_strength(text),
+                             "weak", text)
+
+    def test_count_humans_in_channel(self):
+        class Member:
+            def __init__(self, bot=None):
+                if bot is not None:
+                    self.bot = bot
+
+        self.assertEqual(vs.count_humans_in_channel([]), 0)
+        self.assertEqual(vs.count_humans_in_channel(None), 0)
+        # Two bots only: no humans.
+        self.assertEqual(vs.count_humans_in_channel(
+            [Member(True), Member(True)]), 0)
+        # A member without the .bot attribute counts as human.
+        self.assertEqual(vs.count_humans_in_channel(
+            [Member(True), Member()]), 1)
+        self.assertEqual(vs.count_humans_in_channel(
+            [Member(True), Member(False), Member(True)]), 1)
+
+
 class TestRepeatCapTokenSetGate(unittest.TestCase):
     """Repeat-cap second gate (7 Dec 2026, item 7): token-set
     Jaccard / containment catches concatenated re-transcriptions

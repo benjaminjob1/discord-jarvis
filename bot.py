@@ -163,7 +163,7 @@ from addressing import (addresses_only_other, contains_bot_name,
                         strip_leading_name)
 from botchat import (detect_ask_other, detect_botchat_off,
                      detect_botchat_on, detect_voicechat_off,
-                     parse_botchat_command,
+                     parse_alone_timeout_command, parse_botchat_command,
                      parse_greetings_command, parse_priority_command,
                      parse_subagents_command, parse_voicechat_command,
                      parse_voicereply_command)
@@ -278,13 +278,13 @@ def bridge_dir() -> Path:
 
 
 # Settings commands (/botchat, /voicereply, /greetings, /subagents,
-# /priority): a bare one in a server is applied by BOTH bots (so
+# /priority, /alone-timeout): a bare one in a server is applied by BOTH bots (so
 # their per-channel settings stay in sync) and only the
 # first-priority bot confirms it — so the priority gate in on_message
 # must let these through untouched. Any other command is an action
 # command (only the first-priority bot acts on a bare one).
 _SETTINGS_COMMANDS = ("botchat", "voicechat", "voicereply", "greetings",
-                      "subagents", "priority")
+                      "subagents", "priority", "alone-timeout")
 
 
 def _strip_quoted_spans(text: str) -> str:
@@ -343,7 +343,8 @@ def _resets_voice_guard(text: str) -> bool:
     if voice_mod.detect_voice_join_intent(low) is not None:
         return False
     # /voicechat and /botchat commands (any form, incl. status).
-    if _settings_command_word(low) in ("voicechat", "botchat"):
+    if _settings_command_word(low) in ("voicechat", "botchat",
+                                       "alone-timeout"):
         return False
     # Plain-words bot-chat / voice-chat control ("stop talking to
     # each other", "you two stop", "talk to each other").
@@ -467,6 +468,21 @@ SUBAGENTS_CONFIRM = {
     },
 }
 
+# /alone-timeout confirmations (per bot). "seconds" is formatted
+# with the clamped number by the dispatcher.
+ALONE_TIMEOUT_CONFIRM = {
+    "otherbot": {
+        "seconds": "Got it — when no human is left in the voice channel, I'll leave after {n} seconds.",
+        "off": "Got it — auto-leave when alone is off. I'll stay in the voice channel even when nobody's left in it.",
+        "default": "Got it — auto-leave when alone is back to the default 30 seconds.",
+    },
+    "jarvis": {
+        "seconds": "Very good, sir — when no human is left in the voice channel, I shall leave after {n} seconds.",
+        "off": "Very good, sir — auto-leave when alone is off. I shall stay in the voice channel even when nobody is left in it.",
+        "default": "Very good, sir — auto-leave when alone is back to the default 30 seconds.",
+    },
+}
+
 # Welcome-back lines (one line, prepended to the reply when Ben's
 # first message after a 6+ hour gap arrives and greetings are on —
 # see botchat.should_welcome_back). Discord has presence greetings
@@ -490,6 +506,7 @@ _HELP_BODY = (
     "/greetings on|off|status — welcome-back lines and presence greetings\n"
     "/subagents on|off|max <n>|depth <n>|status — control fan-out to sub-agents\n"
     "/priority jarvis|otherbot|both|status — who answers general messages first\n"
+    "/alone-timeout <seconds>|off|default|status — leave voice when no human is left\n"
     "/image <prompt> — generate an image\n"
     "/video <prompt> — generate a short video\n"
     "/search <question> — search the web\n"
@@ -789,6 +806,7 @@ class BridgeBot(discord.Client):
         self.greetings_confirm = GREETINGS_CONFIRM.get(bot_name, {})
         self.subagents_confirm = SUBAGENTS_CONFIRM.get(bot_name, {})
         self.priority_confirm = PRIORITY_CONFIRM.get(bot_name, {})
+        self.alone_timeout_confirm = ALONE_TIMEOUT_CONFIRM.get(bot_name, {})
         self.welcome_back_line = WELCOME_BACK_LINES.get(bot_name, "")
         # Direct-LLM mode (phase 2): OpenCode Go first, Gemini fallback;
         # no keys at all = relay-only mode.
@@ -1093,6 +1111,27 @@ class BridgeBot(discord.Client):
                 "BEN_DISCORD_ID is not set — I will log incoming messages "
                 "but reply to nobody until Ben's Discord user id is configured."
             )
+        # Stale voice sweep (8 Dec 2026, stuck Jarvis): a restart can
+        # leave the bot visibly in a voice channel with no session and
+        # no voice client (the gateway resumes, the process does not)
+        # — every later !leave then says "not in a voice channel" and
+        # the bot stays stuck. On first login, leave any voice channel
+        # with no live session behind it. Skipped entirely when a
+        # session is live (a mid-process re-identify must never drop
+        # a real call). Once per process.
+        if not getattr(self, "_stale_voice_swept", False):
+            self._stale_voice_swept = True
+            if (getattr(self, "convai_session", None) is None
+                    and getattr(self, "voice_session", None) is None
+                    and getattr(self, "_voice_client", None) is None):
+                try:
+                    for guild in list(getattr(self, "guilds", []) or []):
+                        if await voice_mod.force_leave_guild_voice(guild):
+                            self.log.info(
+                                "Left stale voice channel in %s on startup",
+                                getattr(guild, "name", guild))
+                except Exception as exc:  # noqa: BLE001 - sweep is best effort
+                    self.log.warning("Stale voice sweep failed: %s", exc)
 
     def _claim_ben_reply(self, message_id, text: str) -> bool:
         """Claim the right to reply to one (message id, text) pair:
@@ -1148,6 +1187,19 @@ class BridgeBot(discord.Client):
         whichever is running. One reply per message (7 Dec 2026,
         item 8c): a redelivered command must not act or confirm
         twice."""
+        # A voice command naming ONLY the other bot is the other
+        # bot's to answer (8 Dec 2026: "Jarvis !leave" was answered
+        # by OtherBot too — the voice path ran before the addressing
+        # gate). Stay silent, act on nothing. Checked here, in the
+        # handler itself, so no caller can bypass it. Server channels
+        # only: in a DM there is no other bot to answer, so a DM
+        # asking about the other bot ("what does Jarvis use?") is
+        # still this bot's to answer.
+        if (message.guild is not None
+                and await self._addressed_to_other(message, message.content or "")):
+            self.log.info("Voice command names %s, not @%s — ignoring",
+                          self.other_display, self.bot_cfg["name"])
+            return
         if not self._claim_ben_reply(getattr(message, "id", None), message.content or ""):
             self.log.info("Voice command already handled for message %s — "
                           "skipping duplicate", message.id)
@@ -1160,26 +1212,40 @@ class BridgeBot(discord.Client):
             )
             return
         if cmd == "!leave":
+            left = False
             session = getattr(self, "convai_session", None)
             if session is not None and session.live:
-                msg = await session.stop()
-                await self._send_text(message.channel, msg)
-                return
+                await session.stop()
+                left = True
             if getattr(self, "voice_session", None) is not None:
-                msg = await voice_mod.leave_voice(self)
-                self._voice_client = None
-                await self._send_text(message.channel, msg)
-                return
+                await voice_mod.leave_voice(self)
+                left = True
+            # The real Discord voice connection (8 Dec 2026, stuck
+            # Jarvis): a session stop should have closed it, but a
+            # dead voice websocket can leave the bot visibly in the
+            # channel with no session and no voice-client reference
+            # — every later leave then says "not in a voice channel"
+            # and the bot stays stuck. Check discord.py's own voice
+            # client for the guild, then the guild voice state
+            # itself, and force-leave if still in.
             vc = self._voice_client
+            if vc is None and message.guild is not None:
+                vc = getattr(message.guild, "voice_client", None)
             if vc is not None and vc.is_connected():
                 try:
                     await vc.disconnect()
                 except Exception as exc:  # noqa: BLE001 - disconnect must not crash
                     self.log.warning("Voice disconnect error: %s", exc)
-                self._voice_client = None
-                await self._send_text(message.channel, "Left the voice channel.")
-            else:
-                await self._send_text(message.channel, "I'm not in a voice channel right now.")
+                left = True
+            self._voice_client = None
+            self.voice_client = None
+            if message.guild is not None:
+                if await voice_mod.force_leave_guild_voice(message.guild):
+                    left = True
+            await self._send_text(
+                message.channel,
+                "Left the voice channel." if left
+                else "I'm not in a voice channel right now.")
             return
         # !join — join the voice channel Ben is currently in. The
         # channel comes from the Discord API (author.voice.channel),
@@ -1277,6 +1343,17 @@ class BridgeBot(discord.Client):
         low = (text or "").strip()
         if not low:
             return False
+        # A voice join/leave naming ONLY the other bot is the other
+        # bot's to answer (8 Dec 2026 — see _handle_voice_command).
+        # Consumed silently (True) so the message never falls through
+        # to the LLM as chat. The raw message content carries the
+        # name — `text` here is already addressing-stripped. Server
+        # channels only: in a DM there is no other bot to answer.
+        if (message.guild is not None
+                and await self._addressed_to_other(message, message.content or "")):
+            self.log.info("Voice intent names %s, not @%s — ignoring",
+                          self.other_display, self.bot_cfg["name"])
+            return True
         # A reply to the bot's own "which channel?" question: the
         # message is a channel answer first, whatever else it says.
         if self.pending_voice_join.get(message.channel.id):
@@ -2924,6 +3001,70 @@ class BridgeBot(discord.Client):
                 return
             reply = ("Usage: /priority jarvis | /priority otherbot | "
                      "/priority both | /priority status")
+            if confirm:
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+            return
+
+        # /alone-timeout <seconds>|off|default|status (Ben only, per
+        # channel, 8 Dec 2026): how long the bots wait with no human
+        # left in the voice channel before leaving (default 30 s).
+        # A bare command is applied by BOTH bots; only the
+        # first-priority bot confirms. Group-only like /botchat. The
+        # watchdog reads the setting on every tick, so a change takes
+        # effect within one watchdog interval — no live session
+        # notification is needed.
+        low = text.lower()
+        if low == "/alone-timeout" or low.startswith("/alone-timeout "):
+            if is_dm:
+                self.relay_ben(str(message.author), author_id, where, text)
+                reply = self.botchat_group_only_reply()
+                self.append_reply_block(where, reply)
+                await self._send_text(message.channel, reply)
+                return
+            action, rest = parse_alone_timeout_command(
+                strip_command_username(text, self.user.name if self.user else ""))
+            confirm = self._settings_confirm(message.channel.id, via_general)
+            if action in ("status", "show"):
+                reply = botchat.alone_timeout_status_text(
+                    botchat.alone_timeout_setting(bridge_dir(),
+                                                  message.channel.id))
+                if confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action in ("off", "default"):
+                self.relay_ben(str(message.author), author_id, where, text)
+                setting = botchat.set_alone_timeout(
+                    bridge_dir(), message.channel.id,
+                    0 if action == "off" else None)
+                reply = self.alone_timeout_confirm.get(action, "")
+                if reply and confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            if action == "seconds":
+                self.relay_ben(str(message.author), author_id, where, text)
+                try:
+                    n = int((rest or "").strip())
+                except ValueError:
+                    n = None
+                if n is None:
+                    reply = "Usage: /alone-timeout <seconds> | /alone-timeout off | /alone-timeout default | /alone-timeout status"
+                    if confirm:
+                        self.append_reply_block(where, reply)
+                        await self._send_text(message.channel, reply)
+                    return
+                setting = botchat.set_alone_timeout(
+                    bridge_dir(), message.channel.id, n)
+                reply = self.alone_timeout_confirm.get(
+                    "seconds", "").format(n=setting)
+                if reply and confirm:
+                    self.append_reply_block(where, reply)
+                    await self._send_text(message.channel, reply)
+                return
+            reply = ("Usage: /alone-timeout <seconds> | /alone-timeout off | "
+                     "/alone-timeout default | /alone-timeout status")
             if confirm:
                 self.append_reply_block(where, reply)
                 await self._send_text(message.channel, reply)

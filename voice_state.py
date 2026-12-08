@@ -677,6 +677,113 @@ def detect_voice_leave_intent(text: str) -> bool:
     return False
 
 
+# --- garbled name matching (8 Dec 2026, named voice leave) ---------
+# Speech-to-text stutters names ("Ne-NeonOtherBot"), which the
+# whole-word match in contains_bot_name cannot see. The fallback
+# below splits a turn into hyphen/space pieces, squashes each piece
+# (lowercase, alphanumerics only) and looks for a squashed name
+# inside a piece ("NeonOtherBot" contains "otherbot"). Short
+# aliases ("neon") only match inside a SINGLE piece: joining
+# adjacent pieces would false-positive on ordinary words
+# ("phone on" -> "phoneon" contains "neon"), so a joined pair is
+# only tried for long names (>= 6 chars: "otherbot", "jarvis").
+# "Officer" matches neither name, so it counts as unnamed.
+
+def _squash_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def contains_bot_name_garbled(text: str, names) -> bool:
+    """Garble-tolerant name match: True when any of `names` appears
+    inside one hyphen/space piece of `text`, or (long names only) a
+    name split across two adjacent pieces ("Neon Otter" stuttered as
+    "Ne-Neon Otter"). Callers try contains_bot_name first — this is
+    the fallback for stuttered transcripts only. Pure function —
+    unit-tested in test_voice_state.py."""
+    if not text:
+        return False
+    pieces = [_squash_name(p)
+              for p in re.split(r"[\s\-–—]+", text)]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return False
+    squashed = [(_squash_name(n)) for n in (names or [])]
+    squashed = [s for s in squashed if s]
+    long_names = [s for s in squashed if len(s) >= 6]
+    for piece in pieces:
+        for name in squashed:
+            if name in piece:
+                return True
+    for a, b in zip(pieces, pieces[1:]):
+        joined = a + b
+        for name in long_names:
+            if name in joined:
+                return True
+    return False
+
+
+def classify_voice_leave_target(text: str, my_names,
+                                other_names) -> str:
+    """Which bot(s) a Ben voice leave turn targets: "me" (only this
+    bot), "other" (only the other bot), "both" (a both-phrase, or
+    both names), or "neither" (no name at all — an unnamed leave
+    ends both sessions). Clean whole-word match first, garbled
+    fallback second. Pure function — unit-tested in
+    test_voice_state.py."""
+    me = (contains_bot_name(text, my_names)
+          or contains_bot_name_garbled(text, my_names))
+    other = (contains_bot_name(text, other_names)
+             or contains_bot_name_garbled(text, other_names))
+    if contains_both_phrase(text) or (me and other):
+        return "both"
+    if me:
+        return "me"
+    if other:
+        return "other"
+    return "neither"
+
+
+# A hyphenated token is a stuttered token ("N-n-no", "le-leave",
+# "p-please") — the mark of a garbled transcript.
+_LEAVE_STUTTER_TOKEN_RE = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)+")
+# Leave-verb fragments a stuttered token may carry ("le-leave" ->
+# "leleave" contains "leave"). "end" is deliberately absent: a
+# stuttered "e-end" still reads as a clear "end the call".
+_LEAVE_VERB_FRAGMENTS = ("leave", "disconnect", "hangup", "stepout",
+                         "dropout", "getout", "signoff", "bye",
+                         "goodbye", "endcall", "endthecall")
+
+
+def classify_voice_leave_strength(text: str) -> str:
+    """'clear' or 'weak' for a turn detect_voice_leave_intent
+    already accepted. Weak when the leave verb itself is stuttered
+    ("le-leave", "l-leave", "b-b-bye") or the turn carries heavy
+    garbling (2+ hyphen-stuttered tokens). A bare "leave" / "bye"
+    turn is a direct command and counts as clear, and one stuttered
+    token that is only the name ("Ne-OtherBot, leave please")
+    still leaves at once — the verb is clean. Pure function —
+    unit-tested in test_voice_state.py."""
+    if not text or not text.strip():
+        return "weak"
+    stuttered = _LEAVE_STUTTER_TOKEN_RE.findall(text)
+    for token in stuttered:
+        squashed = re.sub(r"[^a-z]+", "", token.lower())
+        if any(v in squashed for v in _LEAVE_VERB_FRAGMENTS):
+            return "weak"
+    if len(stuttered) >= 2:
+        return "weak"
+    return "clear"
+
+
+def count_humans_in_channel(members) -> int:
+    """Humans in a voice channel's member list: members whose .bot
+    flag is false (discord.Member.bot; a member without the
+    attribute counts as human). Bots — this bot and the peer — never
+    count. Pure function — unit-tested in test_voice_state.py."""
+    return sum(1 for m in (members or [])
+               if not getattr(m, "bot", False))
+
+
 # --- addressing decision (pure) ------------------------------------------
 
 def decide_voice_turn(text: str, my_names, other_names, active_partner,
