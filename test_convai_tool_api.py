@@ -471,6 +471,7 @@ class ConvaiToolApiTest(unittest.TestCase):
 
     def test_chat_cors_allows_both_origins(self):
         for origin in ("https://jarvis.benjob.me",
+                       "https://preview.jarvis.benjob.me",
                        "https://jarvis-status-dusky.vercel.app"):
             conn = self._conn()
             conn.request("OPTIONS", "/api/convai-tool", None,
@@ -583,13 +584,13 @@ class ConvaiToolApiTest(unittest.TestCase):
             {"tool": "web_search", "params": {"query": "x"}},
             token=user_token)
         self.assertEqual(status, 403, data)
-        self.assertEqual(data["error"], "forbidden")
+        self.assertEqual(data["error"], "voice-ai-not-allowed")
         status, data = self._post(
             {"tool": "delegate_to_orchestration",
              "params": {"question": "q"}},
             token=user_token)
         self.assertEqual(status, 403, data)
-        self.assertEqual(data["error"], "forbidden")
+        self.assertEqual(data["error"], "voice-ai-not-allowed")
 
     def test_user_token_with_voice_ai_can_use_voice_tools(self):
         self._patch_user_check(self._user_with(text_ai=False,
@@ -603,7 +604,13 @@ class ConvaiToolApiTest(unittest.TestCase):
             {"tool": "chat", "params": {"message": "hello"}},
             token=user_token)
         self.assertEqual(status, 403, data)
-        self.assertEqual(data["error"], "forbidden")
+        self.assertEqual(data["error"], "text-ai-not-allowed")
+
+    def test_admin_role_bypasses_missing_permission_keys(self):
+        admin = {"id": "a", "role": "admin", "permissions": {}}
+        for tool in ("chat", "web_search", "delegate_to_orchestration"):
+            allowed, _, _ = api._tool_allowed("user", admin, tool)
+            self.assertTrue(allowed, tool)
 
     def test_user_token_check_failure_is_unauthorised(self):
         self._patch_user_check(None)
@@ -629,7 +636,7 @@ class ConvaiToolApiTest(unittest.TestCase):
                                                voice_ai=False))
         status, body = self._get_job(data["job_id"], token=user_token)
         self.assertEqual(status, 403, body)
-        self.assertEqual(body["error"], "forbidden")
+        self.assertEqual(body["error"], "voice-ai-not-allowed")
 
     # -- orchestration + museIntegration matrix ---------------------
     def test_delegate_refused_without_orchestration(self):

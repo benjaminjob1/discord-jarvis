@@ -113,6 +113,10 @@ USER_AUTH_URL = os.environ.get(
 ALLOWED_ORIGINS = frozenset({
     "https://jarvis-status-dusky.vercel.app",
     "https://jarvis.benjob.me",
+    # Preview (per-user login) talks to the same tool endpoint;
+    # without this the browser blocks chat/voice fetches (CORS)
+    # before they ever reach this service.
+    "https://preview.jarvis.benjob.me",
 })
 
 TOOLS = ("web_search", "delegate_to_orchestration", "chat")
@@ -392,16 +396,22 @@ def _tool_allowed(kind: str | None, user: dict | None,
     if not isinstance(perms, dict):
         perms = {}
     if tool == "chat":
-        if perms.get("textAI"):
+        if _permission_allowed(kind, user, "textAI"):
             return True, "", ""
-        return False, "This account does not have text chat access.", "forbidden"
+        return False, ("Text AI is not enabled for your role — "
+                       "ask an admin to turn on Text AI for it."), \
+            "text-ai-not-allowed"
     if tool == "web_search":
-        if perms.get("voiceAI"):
+        if _permission_allowed(kind, user, "voiceAI"):
             return True, "", ""
-        return False, "This account does not have voice AI access.", "forbidden"
+        return False, ("Voice AI is not enabled for your role — "
+                       "ask an admin to turn on Voice AI for it."), \
+            "voice-ai-not-allowed"
     if tool == "delegate_to_orchestration":
-        if not perms.get("voiceAI"):
-            return False, "This account does not have voice AI access.", "forbidden"
+        if not _permission_allowed(kind, user, "voiceAI"):
+            return False, ("Voice AI is not enabled for your role — "
+                           "ask an admin to turn on Voice AI for it."), \
+                "voice-ai-not-allowed"
         if not _orchestration_allowed(kind, user):
             return False, ("Orchestration is not enabled for "
                            "this account."), \
