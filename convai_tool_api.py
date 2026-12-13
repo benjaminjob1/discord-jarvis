@@ -64,10 +64,23 @@ ThreadingHTTPServer on 127.0.0.1, behind the nginx
 `location /api/convai-tool` proxy in whatsapp.benjob.me. Failures are
 plain-language strings, never tracebacks and never guessed answers.
 
+Voice/Text limits: a role may cap Voice AI (minutes per day and
+per call, expiry date) and Text AI (chat messages per day, expiry
+date); null means unlimited (the default, and always for admin /
+the shared voice unlock). Limits arrive in the user-auth check
+(`user.limits`); usage is counted per user per Europe/Paris day
+in a small JSON store beside this file and enforced here: chat
+messages count when a new chat job starts (confirmation
+continuations do not), voice minutes are metered by the page's
+voice_session_start / heartbeat / end calls (the ElevenLabs
+session itself is browser-direct, so the page ends the call when
+this service says the cap is hit). Refusals name the limit and
+when it resets.
+
 Env overrides (tests only; production uses the defaults):
   CONVAI_TOOL_BOT_DIR, CONVAI_TOOL_TOKENS_ENV, CONVAI_TOOL_INBOX,
   CONVAI_TOOL_VOICE_AUTH_URL, CONVAI_TOOL_USER_AUTH_URL,
-  CONVAI_TOOL_PORT
+  CONVAI_TOOL_PORT, CONVAI_TOOL_USAGE_PATH
 """
 from __future__ import annotations
 
@@ -86,6 +99,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -122,7 +139,9 @@ ALLOWED_ORIGINS = frozenset({
     "https://preview.jarvis.benjob.me",
 })
 
-TOOLS = ("web_search", "delegate_to_orchestration", "chat")
+TOOLS = ("web_search", "delegate_to_orchestration", "chat",
+         "voice_session_start", "voice_session_heartbeat",
+         "voice_session_end")
 RATE_LIMIT_MAX_CALLS = 30          # tool calls per token per hour
 RATE_LIMIT_MAX_POLLS = 300         # job polls per token per hour
 RATE_WINDOW_SECONDS = 3600
@@ -132,6 +151,11 @@ TOKEN_CHECK_CACHE_SECONDS = 300    # verified tokens re-checked at most
                                    # every 5 minutes
 USER_TOKEN_CHECK_CACHE_SECONDS = 300  # verified user tokens, same
 USER_TOKEN_FAIL_CACHE_SECONDS = 30    # failed user checks, at most
+USAGE_PATH = Path(os.environ.get(
+    "CONVAI_TOOL_USAGE_PATH",
+    str(Path(__file__).resolve().parent / "usage.json")))
+PARIS_TZ = ZoneInfo("Europe/Paris") if ZoneInfo else timezone.utc
+VOICE_SESSION_STALE_SECONDS = 90  # no heartbeat -> call assumed over
 
 # --- web_search wording: kept identical to the bridge's
 # _handle_web_search_tool (convai_bridge.py) so the agent hears the
@@ -451,22 +475,38 @@ def _tool_allowed(kind: str | None, user: dict | None,
     if not isinstance(perms, dict):
         perms = {}
     if tool == "chat":
-        if _permission_allowed(kind, user, "textAI"):
-            return True, "", ""
-        return False, ("Text AI is not enabled for your role — "
-                       "ask an admin to turn on Text AI for it."), \
-            "text-ai-not-allowed"
-    if tool == "web_search":
-        if _permission_allowed(kind, user, "voiceAI"):
-            return True, "", ""
-        return False, ("Voice AI is not enabled for your role — "
-                       "ask an admin to turn on Voice AI for it."), \
-            "voice-ai-not-allowed"
+        if not _permission_allowed(kind, user, "textAI"):
+            return False, ("Text AI is not enabled for your role — "
+                           "ask an admin to turn on Text AI for it."), \
+                "text-ai-not-allowed"
+        expiry = _permission_expired(kind, user, "textAI")
+        if expiry:
+            return False, (f"Text AI for your role expired on "
+                           f"{expiry} — ask an admin to extend it."), \
+                "text-ai-expired"
+        return True, "", ""
+    if tool in ("web_search", "voice_session_start",
+                "voice_session_heartbeat", "voice_session_end"):
+        if not _permission_allowed(kind, user, "voiceAI"):
+            return False, ("Voice AI is not enabled for your role — "
+                           "ask an admin to turn on Voice AI for it."), \
+                "voice-ai-not-allowed"
+        expiry = _permission_expired(kind, user, "voiceAI")
+        if expiry:
+            return False, (f"Voice AI for your role expired on "
+                           f"{expiry} — ask an admin to extend it."), \
+                "voice-ai-expired"
+        return True, "", ""
     if tool == "delegate_to_orchestration":
         if not _permission_allowed(kind, user, "voiceAI"):
             return False, ("Voice AI is not enabled for your role — "
                            "ask an admin to turn on Voice AI for it."), \
                 "voice-ai-not-allowed"
+        expiry = _permission_expired(kind, user, "voiceAI")
+        if expiry:
+            return False, (f"Voice AI for your role expired on "
+                           f"{expiry} — ask an admin to extend it."), \
+                "voice-ai-expired"
         if not _orchestration_allowed(kind, user):
             return False, ("Orchestration is not enabled for "
                            "this account."), \
@@ -474,6 +514,244 @@ def _tool_allowed(kind: str | None, user: dict | None,
         return True, "", ""
     return False, "This tool is not available for this account.", "forbidden"
 
+
+
+# --- voice / text limits (per role, counted per user per day) -----------
+# Role limits arrive in the user-auth check as user.limits:
+#   {"voiceAI": {"maxMinutesPerDay", "maxMinutesPerSession",
+#                "expiresOn"},
+#    "textAI": {"maxMessagesPerDay", "expiresOn"}}
+# null = no limit. Admin and the shared voice unlock are always
+# unlimited. Usage lives in USAGE_PATH (JSON, atomic replace):
+#   {"days": {"YYYY-MM-DD": {user_id: {"voice_seconds": n,
+#                                      "text_messages": n}}},
+#    "sessions": {session_id: {"user_id", "day", "started_ts",
+#                              "last_seen_ts", "max_seconds"}}}
+# Days are Europe/Paris calendar days; a call crossing midnight
+# counts towards the day it started. Sessions with no heartbeat
+# for VOICE_SESSION_STALE_SECONDS are finalised at their last
+# heartbeat, so a closed tab cannot accrue minutes forever.
+
+_usage_lock = threading.Lock()
+
+
+def _paris_today(now: datetime | None = None) -> str:
+    return (now or datetime.now(PARIS_TZ)).astimezone(PARIS_TZ).strftime("%Y-%m-%d")
+
+
+def _role_limits(kind: str | None, user: dict | None,
+                 key: str) -> dict:
+    """The limits dict for one permission, {} when unlimited.
+    Voice unlock and admin are always unlimited; a missing or
+    malformed limits object is unlimited (older user-auth)."""
+    if kind != "user" or not isinstance(user, dict):
+        return {}
+    if str(user.get("role") or "").lower() == "admin":
+        return {}
+    limits = user.get("limits")
+    if not isinstance(limits, dict):
+        return {}
+    section = limits.get(key)
+    return section if isinstance(section, dict) else {}
+
+
+def _limit_number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) \
+        and not isinstance(value, bool) and value > 0 else None
+
+
+def _permission_expired(kind: str | None, user: dict | None,
+                        key: str) -> str | None:
+    """The expiry date when this permission has expired (it works
+    through that Europe/Paris date), else None."""
+    expiry = _role_limits(kind, user, key).get("expiresOn")
+    if isinstance(expiry, str) and expiry and _paris_today() > expiry:
+        return expiry
+    return None
+
+
+def _load_usage() -> dict:
+    try:
+        data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("days"), dict):
+        data["days"] = {}
+    if not isinstance(data.get("sessions"), dict):
+        data["sessions"] = {}
+    return data
+
+
+def _save_usage(store: dict) -> None:
+    # Prune days older than ~5 weeks; sessions are pruned by
+    # finalisation, never kept long.
+    days = store.get("days") or {}
+    if len(days) > 40:
+        for day in sorted(days)[:-40]:
+            del days[day]
+    tmp = USAGE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(store), encoding="utf-8")
+    tmp.replace(USAGE_PATH)
+
+
+def _day_usage(store: dict, day: str, user_id: str) -> dict:
+    return store["days"].setdefault(day, {}).setdefault(
+        user_id, {"voice_seconds": 0, "text_messages": 0})
+
+
+def _finalise_session(store: dict, session_id: str,
+                      end_ts: float) -> None:
+    session = store["sessions"].pop(session_id, None)
+    if not session:
+        return
+    elapsed = max(0.0, end_ts - float(session.get("started_ts") or end_ts))
+    cap = session.get("max_seconds")
+    if isinstance(cap, (int, float)):
+        elapsed = min(elapsed, float(cap))
+    usage = _day_usage(store, session.get("day") or _paris_today(),
+                       str(session.get("user_id") or ""))
+    usage["voice_seconds"] = float(usage.get("voice_seconds") or 0) + elapsed
+
+
+def _finalise_stale_sessions(store: dict, now_ts: float) -> None:
+    for session_id, session in list(store["sessions"].items()):
+        last_seen = float(session.get("last_seen_ts") or 0)
+        if now_ts - last_seen > VOICE_SESSION_STALE_SECONDS:
+            _finalise_session(store, session_id, last_seen)
+
+
+def _voice_used_seconds(store: dict, user_id: str, day: str,
+                        now_ts: float) -> float:
+    used = float((_day_usage(store, day, user_id)
+                  .get("voice_seconds") or 0))
+    for session in store["sessions"].values():
+        if str(session.get("user_id")) == user_id and \
+                session.get("day") == day:
+            elapsed = max(0.0, now_ts - float(session.get("started_ts") or now_ts))
+            cap = session.get("max_seconds")
+            if isinstance(cap, (int, float)):
+                elapsed = min(elapsed, float(cap))
+            used += elapsed
+    return used
+
+
+def _voice_session_start(kind: str | None, user: dict | None
+                         ) -> tuple[int, dict]:
+    """Check the voice limits and open a metered session.
+    Returns (http_status, payload)."""
+    if kind != "user" or not isinstance(user, dict):
+        return 200, {"session_id": None, "max_seconds": None,
+                     "limit_note": ""}
+    user_id = str(user.get("id") or "")
+    limits = _role_limits(kind, user, "voiceAI")
+    per_day = _limit_number(limits.get("maxMinutesPerDay"))
+    per_session = _limit_number(limits.get("maxMinutesPerSession"))
+    now_ts = time.time()
+    day = _paris_today()
+    with _usage_lock:
+        store = _load_usage()
+        _finalise_stale_sessions(store, now_ts)
+        remaining = None
+        if per_day is not None:
+            remaining = per_day * 60 - _voice_used_seconds(
+                store, user_id, day, now_ts)
+            if remaining <= 0:
+                _save_usage(store)
+                return 403, {
+                    "error": "voice-limit-reached",
+                    "message": (
+                        f"Voice limit reached: {int(per_day)} minutes "
+                        "of voice per day for your role, and today's "
+                        "allowance is used up. It resets at midnight "
+                        "(Europe/Paris).")}
+        caps = [c for c in (remaining,
+                            per_session * 60 if per_session else None)
+                if c is not None]
+        max_seconds = int(min(caps)) if caps else None
+        session_id = "vs-" + secrets.token_hex(8)
+        store["sessions"][session_id] = {
+            "user_id": user_id, "day": day,
+            "started_ts": now_ts, "last_seen_ts": now_ts,
+            "max_seconds": max_seconds}
+        _save_usage(store)
+    note = ""
+    if max_seconds is not None:
+        note = (f"This call can run up to {max(1, round(max_seconds / 60))} "
+                "minute(s) under your role's voice limit.")
+    return 200, {"session_id": session_id, "max_seconds": max_seconds,
+                 "limit_note": note}
+
+
+def _voice_session_heartbeat(kind: str | None, user: dict | None,
+                             session_id: str) -> tuple[int, dict]:
+    if kind != "user" or not session_id:
+        return 200, {"should_end": False}
+    user_id = str((user or {}).get("id") or "")
+    now_ts = time.time()
+    with _usage_lock:
+        store = _load_usage()
+        session = store["sessions"].get(session_id)
+        if not session or str(session.get("user_id")) != user_id:
+            return 200, {"should_end": True,
+                         "message": "Voice session is no longer "
+                                    "tracked — call ended."}
+        session["last_seen_ts"] = now_ts
+        elapsed = now_ts - float(session.get("started_ts") or now_ts)
+        cap = session.get("max_seconds")
+        if isinstance(cap, (int, float)) and elapsed >= float(cap):
+            _finalise_session(store, session_id, now_ts)
+            _save_usage(store)
+            return 200, {"should_end": True,
+                         "message": "Voice limit reached for this "
+                                    "call — call ended. Daily voice "
+                                    "allowance resets at midnight "
+                                    "(Europe/Paris)."}
+        _save_usage(store)
+    return 200, {"should_end": False,
+                 "elapsed_seconds": int(elapsed)}
+
+
+def _voice_session_end(kind: str | None, user: dict | None,
+                       session_id: str) -> tuple[int, dict]:
+    if kind == "user" and session_id:
+        user_id = str((user or {}).get("id") or "")
+        with _usage_lock:
+            store = _load_usage()
+            session = store["sessions"].get(session_id)
+            if session and str(session.get("user_id")) == user_id:
+                _finalise_session(store, session_id, time.time())
+                _save_usage(store)
+    return 200, {"ok": True}
+
+
+def _check_and_count_text_message(kind: str | None,
+                                  user: dict | None
+                                  ) -> tuple[bool, str, str]:
+    """Count one chat message against the daily text limit.
+    Returns (allowed, message, error_code). Unlimited roles are
+    not counted."""
+    if kind != "user" or not isinstance(user, dict):
+        return True, "", ""
+    per_day = _limit_number(
+        _role_limits(kind, user, "textAI").get("maxMessagesPerDay"))
+    if per_day is None:
+        return True, "", ""
+    user_id = str(user.get("id") or "")
+    with _usage_lock:
+        store = _load_usage()
+        usage = _day_usage(store, _paris_today(), user_id)
+        used = int(usage.get("text_messages") or 0)
+        if used >= int(per_day):
+            return False, (
+                f"Text limit reached: {int(per_day)} chat messages "
+                "per day for your role, and today's allowance is "
+                "used up. It resets at midnight (Europe/Paris)."), \
+                "text-limit-reached"
+        usage["text_messages"] = used + 1
+        _save_usage(store)
+    return True, "", ""
 
 # --- rate limiting ------------------------------------------------------
 
@@ -1112,11 +1390,16 @@ class Handler(BaseHTTPRequestHandler):
                      fp[:8] if fp else "none")
             self._send_json(401, {"error": "unauthorised"})
             return
-        if not _rate_ok(fp, RATE_LIMIT_MAX_CALLS):
+        tool = str(body.get("tool") or "")
+        # Voice heartbeats arrive every 20 s during a call; they
+        # are metering, not tool work, so they skip the tool rate
+        # limit (auth and role checks still apply).
+        if tool not in ("voice_session_heartbeat",
+                        "voice_session_end") and \
+                not _rate_ok(fp, RATE_LIMIT_MAX_CALLS):
             log.warning("convai-tool rate-limited: %s", fp[:8])
             self._send_json(429, {"error": "rate-limited"})
             return
-        tool = str(body.get("tool") or "")
         params = body.get("params") or {}
         if not isinstance(params, dict):
             params = {}
@@ -1149,7 +1432,34 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"job_id": job_id, "ack": ack,
                                   "result": ack})
             return
+        if tool == "voice_session_start":
+            status, payload = _voice_session_start(kind, user)
+            self._send_json(status, payload)
+            return
+        if tool == "voice_session_heartbeat":
+            status, payload = _voice_session_heartbeat(
+                kind, user, str(params.get("session_id") or ""))
+            self._send_json(status, payload)
+            return
+        if tool == "voice_session_end":
+            status, payload = _voice_session_end(
+                kind, user, str(params.get("session_id") or ""))
+            self._send_json(status, payload)
+            return
         if tool == "chat":
+            # Count a genuinely new message against the daily
+            # text limit. Confirmation continuations and busy
+            # reuses of a running job do not count again.
+            message = str(params.get("message") or "").strip()
+            continuation = bool(params.get("confirmed")) or \
+                bool(params.get("force_direct"))
+            if message and not continuation and \
+                    _running_job_for(fp) is None:
+                ok, why, err = _check_and_count_text_message(kind, user)
+                if not ok:
+                    self._send_json(403, {"error": err,
+                                          "message": why})
+                    return
             job_id, ack = _start_chat(params, fp, muse_allowed,
                                       orchestration_allowed,
                                       address_name, is_owner)

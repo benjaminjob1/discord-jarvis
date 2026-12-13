@@ -21,6 +21,7 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -96,7 +97,12 @@ class ConvaiToolApiTest(unittest.TestCase):
 
     def setUp(self):
         # Fresh rate-limit / job state per test (tokens differ per test
-        # where isolation matters).
+        # where isolation matters). Usage counting gets a temp store.
+        self._usage_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._usage_tmp.cleanup)
+        orig_usage = api.USAGE_PATH
+        api.USAGE_PATH = Path(self._usage_tmp.name) / "usage.json"
+        self.addCleanup(lambda: setattr(api, "USAGE_PATH", orig_usage))
         api._rate_calls.clear()
         api._token_check_cache.clear()
         api._user_token_cache.clear()
@@ -859,6 +865,140 @@ class ConvaiToolApiTest(unittest.TestCase):
         self.assertTrue(api._orchestration_allowed(
             "user", self._user_with(True, True, role="admin",
                                     orchestration=None)))
+
+    # -- voice / text limits -------------------------------------------
+    def _limited_user(self, voice_limits=None, text_limits=None,
+                      role="user"):
+        user = self._user_with(True, True, role=role)
+        user["limits"] = {
+            "voiceAI": voice_limits or {
+                "maxMinutesPerDay": None,
+                "maxMinutesPerSession": None, "expiresOn": None},
+            "textAI": text_limits or {
+                "maxMessagesPerDay": None, "expiresOn": None},
+        }
+        return user
+
+    def test_text_daily_limit_counts_and_refuses(self):
+        self._patch_delegate({"action": "answer", "route": "chat_simple",
+                              "model": "claude-haiku-5-5"})
+        user = self._limited_user(text_limits={
+            "maxMessagesPerDay": 2, "expiresOn": None})
+        self._patch_user_check(user)
+        token = self._user_token()
+        for i in range(2):
+            status, data = self._post(
+                {"tool": "chat", "params": {"message": f"hi {i}"}},
+                token=token)
+            self.assertEqual(status, 200, data)
+            self._poll_until_done(data["job_id"], token=token)
+        status, data = self._post(
+            {"tool": "chat", "params": {"message": "one too many"}},
+            token=token)
+        self.assertEqual(status, 403, data)
+        self.assertEqual(data["error"], "text-limit-reached")
+        self.assertIn("2 chat messages per day", data["message"])
+        self.assertIn("midnight", data["message"])
+
+    def test_text_continuation_not_counted(self):
+        user = self._limited_user(text_limits={
+            "maxMessagesPerDay": 1, "expiresOn": None})
+        ok, _, _ = api._check_and_count_text_message("user", user)
+        self.assertTrue(ok)
+        ok, _, err = api._check_and_count_text_message("user", user)
+        self.assertFalse(ok)
+        self.assertEqual(err, "text-limit-reached")
+
+    def test_expired_permissions_refused(self):
+        user = self._limited_user(
+            voice_limits={"maxMinutesPerDay": None,
+                          "maxMinutesPerSession": None,
+                          "expiresOn": "2020-01-01"},
+            text_limits={"maxMessagesPerDay": None,
+                         "expiresOn": "2020-01-01"})
+        self._patch_user_check(user)
+        token = self._user_token()
+        status, data = self._post(
+            {"tool": "chat", "params": {"message": "hi"}}, token=token)
+        self.assertEqual(status, 403, data)
+        self.assertEqual(data["error"], "text-ai-expired")
+        self.assertIn("2020-01-01", data["message"])
+        status, data = self._post(
+            {"tool": "voice_session_start", "params": {}}, token=token)
+        self.assertEqual(status, 403, data)
+        self.assertEqual(data["error"], "voice-ai-expired")
+
+    def test_voice_session_caps_and_daily_refusal(self):
+        user = self._limited_user(voice_limits={
+            "maxMinutesPerDay": 10, "maxMinutesPerSession": 3,
+            "expiresOn": None})
+        self._patch_user_check(user)
+        token = self._user_token()
+        status, data = self._post(
+            {"tool": "voice_session_start", "params": {}}, token=token)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["max_seconds"], 180)
+        session_id = data["session_id"]
+        # Simulate 4 minutes elapsed: heartbeat ends the call and
+        # finalises capped at 3 minutes.
+        store = api._load_usage()
+        store["sessions"][session_id]["started_ts"] -= 240
+        api._save_usage(store)
+        status, data = self._post(
+            {"tool": "voice_session_heartbeat",
+             "params": {"session_id": session_id}}, token=token)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["should_end"])
+        store = api._load_usage()
+        used = store["days"][api._paris_today()]["user-1"]["voice_seconds"]
+        self.assertEqual(used, 180)
+        # Burn the rest of the day; next start is refused.
+        store["days"][api._paris_today()]["user-1"]["voice_seconds"] = 600
+        api._save_usage(store)
+        status, data = self._post(
+            {"tool": "voice_session_start", "params": {}}, token=token)
+        self.assertEqual(status, 403, data)
+        self.assertEqual(data["error"], "voice-limit-reached")
+        self.assertIn("10 minutes of voice per day", data["message"])
+
+    def test_voice_session_end_counts_elapsed(self):
+        user = self._limited_user(voice_limits={
+            "maxMinutesPerDay": 30, "maxMinutesPerSession": None,
+            "expiresOn": None})
+        self._patch_user_check(user)
+        token = self._user_token()
+        status, data = self._post(
+            {"tool": "voice_session_start", "params": {}}, token=token)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["max_seconds"], 1800)
+        store = api._load_usage()
+        store["sessions"][data["session_id"]]["started_ts"] -= 120
+        store["sessions"][data["session_id"]]["last_seen_ts"] -= 0
+        api._save_usage(store)
+        status, data = self._post(
+            {"tool": "voice_session_end",
+             "params": {"session_id": data["session_id"]}}, token=token)
+        self.assertEqual(status, 200, data)
+        store = api._load_usage()
+        used = store["days"][api._paris_today()]["user-1"]["voice_seconds"]
+        self.assertGreaterEqual(used, 120)
+        self.assertLess(used, 130)
+
+    def test_admin_and_voice_token_unlimited(self):
+        admin = self._limited_user(
+            voice_limits={"maxMinutesPerDay": 1,
+                          "maxMinutesPerSession": 1,
+                          "expiresOn": "2020-01-01"},
+            text_limits={"maxMessagesPerDay": 1,
+                         "expiresOn": "2020-01-01"},
+            role="admin")
+        self.assertEqual(api._role_limits("user", admin, "voiceAI"), {})
+        self.assertIsNone(api._permission_expired("user", admin, "textAI"))
+        ok, _, _ = api._check_and_count_text_message("user", admin)
+        self.assertTrue(ok)
+        status, data = api._voice_session_start("voice", None)
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["max_seconds"])
 
 
 if __name__ == "__main__":
