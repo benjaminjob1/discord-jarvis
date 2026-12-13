@@ -131,10 +131,10 @@ class ConvaiToolApiTest(unittest.TestCase):
         conn.close()
         return resp.status, data
 
-    def _poll_until_done(self, job_id, timeout=10):
+    def _poll_until_done(self, job_id, timeout=10, token=TOKEN):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            status, data = self._get_job(job_id)
+            status, data = self._get_job(job_id, token=token)
             self.assertEqual(status, 200, data)
             if data["status"] == "done":
                 return data
@@ -529,13 +529,16 @@ class ConvaiToolApiTest(unittest.TestCase):
         raw = f"{user_id}:9999999999999.{'ab' * 32}".encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
-    def _user_with(self, text_ai, voice_ai, muse=True, role="user"):
+    def _user_with(self, text_ai, voice_ai, muse=True, role="user",
+                   orchestration=True):
         perms = {"previewAccess": True,
                  "voiceAI": voice_ai, "textAI": text_ai,
                  "userManagement": False, "invite": False,
                  "manageRoles": False}
         if muse is not None:
             perms["museIntegration"] = muse
+        if orchestration is not None:
+            perms["orchestration"] = orchestration
         return {"id": "user-1", "email": "test@example.com",
                 "role": role, "permissions": perms}
 
@@ -628,42 +631,93 @@ class ConvaiToolApiTest(unittest.TestCase):
         self.assertEqual(status, 403, body)
         self.assertEqual(body["error"], "forbidden")
 
-    # -- museIntegration permission ------------------------------------
-    def test_delegate_refused_without_muse_integration(self):
-        # Voice AI alone is not enough: delegate needs museIntegration.
-        # The client hint flag must not override the server check.
-        self._patch_user_check(self._user_with(text_ai=True,
-                                               voice_ai=True,
-                                               muse=False))
-        status, data = self._post(
-            {"tool": "delegate_to_orchestration",
-             "params": {"question": "q", "muse_integration": True}},
-            token=self._user_token())
-        self.assertEqual(status, 403, data)
-        self.assertEqual(data["error"], "muse-not-allowed")
-        # web_search and chat stay available on cloud models.
+    # -- orchestration + museIntegration matrix ---------------------
+    def test_delegate_refused_without_orchestration(self):
+        # Orchestration off refuses delegate whatever Muse says;
+        # the client hint flags must not override the server check.
+        for muse in (True, False):
+            self._patch_user_check(self._user_with(
+                text_ai=True, voice_ai=True, muse=muse,
+                orchestration=False))
+            status, data = self._post(
+                {"tool": "delegate_to_orchestration",
+                 "params": {"question": "q", "muse_integration": True,
+                            "orchestration": True}},
+                token=self._user_token())
+            self.assertEqual(status, 403, data)
+            self.assertEqual(data["error"],
+                             "orchestration-not-allowed")
+        # web_search stays available.
         status, data = self._post(
             {"tool": "web_search", "params": {"query": "x"}},
             token=self._user_token())
         self.assertEqual(status, 200, data)
 
-    def test_delegate_refused_when_muse_permission_missing(self):
-        # Missing key fails closed for non-admin users.
-        self._patch_user_check(self._user_with(text_ai=False,
-                                               voice_ai=True,
-                                               muse=None))
+    def test_delegate_refused_when_orchestration_key_missing(self):
+        self._patch_user_check(self._user_with(
+            text_ai=False, voice_ai=True, muse=True,
+            orchestration=None))
         status, data = self._post(
             {"tool": "delegate_to_orchestration",
              "params": {"question": "q"}},
             token=self._user_token())
         self.assertEqual(status, 403, data)
-        self.assertEqual(data["error"], "muse-not-allowed")
+        self.assertEqual(data["error"], "orchestration-not-allowed")
 
-    def test_admin_delegate_allowed_without_muse_key(self):
-        self._patch_user_check(self._user_with(text_ai=True,
-                                               voice_ai=True,
-                                               muse=None, role="admin"))
-        self._patch_delegate({"action": "answer", "route": "chat_simple",
+    def test_delegate_orchestration_on_muse_off_cloud_only(self):
+        # Orchestration on + Muse off: delegate runs, but a
+        # forward_to_muse decision never relays.
+        self._patch_user_check(self._user_with(
+            text_ai=True, voice_ai=True, muse=False,
+            orchestration=True))
+        self._patch_delegate({"action": "answer",
+                              "route": "forward_to_muse"})
+        relayed = []
+        orig_relay = api._WebBot.relay_ben
+        api._WebBot.relay_ben = (
+            lambda self, *a, **k: relayed.append(a) or "m-test")
+        self.addCleanup(
+            lambda: setattr(api._WebBot, "relay_ben", orig_relay))
+        status, data = self._post(
+            {"tool": "delegate_to_orchestration",
+             "params": {"question": "tell Muse hello"}},
+            token=self._user_token())
+        self.assertEqual(status, 200, data)
+        done = self._poll_until_done(data["job_id"],
+                                     token=self._user_token())
+        self.assertEqual(relayed, [])
+        self.assertIn("Muse integration is not enabled",
+                      done["result"])
+        self.assertIn("canned direct answer", done["result"])
+
+    def test_delegate_both_on_relays_to_muse(self):
+        self._patch_user_check(self._user_with(
+            text_ai=True, voice_ai=True, muse=True,
+            orchestration=True))
+        self._patch_delegate({"action": "answer",
+                              "route": "forward_to_muse"})
+        relayed = []
+        orig_relay = api._WebBot.relay_ben
+        api._WebBot.relay_ben = (
+            lambda self, *a, **k: relayed.append(a) or "m-test")
+        self.addCleanup(
+            lambda: setattr(api._WebBot, "relay_ben", orig_relay))
+        status, data = self._post(
+            {"tool": "delegate_to_orchestration",
+             "params": {"question": "tell Muse hello"}},
+            token=self._user_token())
+        self.assertEqual(status, 200, data)
+        done = self._poll_until_done(data["job_id"],
+                                     token=self._user_token())
+        self.assertEqual(len(relayed), 1)
+        self.assertIn("passed that on to Muse", done["result"])
+
+    def test_admin_delegate_allowed_without_permission_keys(self):
+        self._patch_user_check(self._user_with(
+            text_ai=True, voice_ai=True, muse=None, role="admin",
+            orchestration=None))
+        self._patch_delegate({"action": "answer",
+                              "route": "chat_simple",
                               "model": "claude-haiku-5-5"})
         status, data = self._post(
             {"tool": "delegate_to_orchestration",
@@ -671,6 +725,25 @@ class ConvaiToolApiTest(unittest.TestCase):
             token=self._user_token())
         self.assertEqual(status, 200, data)
         self.assertIn("job_id", data)
+
+    def test_chat_orchestration_off_answers_direct(self):
+        # Even a fan-out/forward decision is never reached: chat
+        # answers direct from the cloud model, no relay.
+        self._patch_user_check(self._user_with(
+            text_ai=True, voice_ai=False, muse=True,
+            orchestration=False))
+        fake = self._patch_delegate(
+            {"action": "fan_out", "route": "chat_hard",
+             "parts": [{"title": "a", "prompt": "p1",
+                        "model": "claude-haiku-5-5"}]})
+        status, data = self._post(
+            {"tool": "chat", "params": {"message": "Big question"}},
+            token=self._user_token())
+        self.assertEqual(status, 200, data)
+        done = self._poll_until_done(data["job_id"],
+                                     token=self._user_token())
+        self.assertEqual(done["result"], "canned direct answer")
+        self.assertFalse(fake.ran_fan_out)
 
     def test_chat_forward_to_muse_blocked_without_permission(self):
         # Chat still answers (cloud model) but never relays to Muse.
@@ -718,6 +791,18 @@ class ConvaiToolApiTest(unittest.TestCase):
             "user", self._user_with(True, True, muse=None,
                                     role="admin")))
         self.assertFalse(api._muse_allowed(None, None))
+        self.assertTrue(api._orchestration_allowed("voice", None))
+        self.assertTrue(api._orchestration_allowed(
+            "user", self._user_with(True, True, orchestration=True)))
+        self.assertFalse(api._orchestration_allowed(
+            "user", self._user_with(True, True,
+                                    orchestration=False)))
+        self.assertFalse(api._orchestration_allowed(
+            "user", self._user_with(True, True,
+                                    orchestration=None)))
+        self.assertTrue(api._orchestration_allowed(
+            "user", self._user_with(True, True, role="admin",
+                                    orchestration=None)))
 
 
 if __name__ == "__main__":

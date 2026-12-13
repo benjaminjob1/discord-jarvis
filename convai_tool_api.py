@@ -43,16 +43,19 @@ work runs. Per-user login tokens from the preview site
 against the Vercel user-auth `check` action — the VM never sees the
 HMAC secret and never verifies the HMAC itself — and are then
 role-checked per tool (textAI for `chat`, voiceAI for the voice
-tools). The separate museIntegration permission gates Muse
-delegation: `delegate_to_orchestration` needs voiceAI AND
-museIntegration (403 `muse-not-allowed` without it), and a chat
-job without it never relays to Muse (the forward_to_muse route
-answers with the normal Gemini/OpenCode cloud models instead).
-Voice unlock tokens and admin users keep full access; a missing
-museIntegration permission is false for non-admin user tokens
-(fail closed). The client's `muse_integration` param is a hint
-only and is never trusted — enforcement reads the permission
-from the user-auth check. Per-token rate limiting: max 30 tool calls/hour, max 300
+tools). Two separate permissions gate delegation/orchestration:
+`orchestration` (may this account orchestrate at all) and
+`museIntegration` (may orchestration use Muse). Matrix:
+delegate_to_orchestration needs voiceAI AND orchestration (403
+`orchestration-not-allowed` without it, whatever museIntegration
+says); orchestration on + Muse on allows the Muse relay route,
+orchestration on + Muse off runs Gemini/OpenCode orchestration
+only and never relays; chat with orchestration off answers
+direct from a cloud model. Voice unlock tokens and admin users
+keep full access; a missing permission is false for non-admin
+user tokens (fail closed). The client's `muse_integration` /
+`orchestration` params are hints only and are never trusted —
+enforcement reads permissions from the user-auth check. Per-token rate limiting: max 30 tool calls/hour, max 300
 job polls/hour. Tokens are never logged (only a sha256 prefix) and
 never appear in a URL query string.
 
@@ -340,14 +343,13 @@ def authenticate_token(token: str) -> tuple[str | None, dict | None]:
     return None, None
 
 
-def _muse_allowed(kind: str | None, user: dict | None) -> bool:
-    """Whether this caller may use Muse integration (delegation /
-    relay to Muse). Voice unlock tokens are Ben's shared page
-    unlock and keep full access. A user token needs
-    permissions.museIntegration from the user-auth check; admin
-    users are full access even if the permission key is absent
-    (older user-auth responses). Missing permission is False for
-    everyone else — fail closed."""
+def _permission_allowed(kind: str | None, user: dict | None,
+                        key: str) -> bool:
+    """Whether this caller holds one role permission. Voice unlock
+    tokens are Ben's shared page unlock and keep full access. A
+    user token needs permissions.<key> from the user-auth check;
+    admin users are full access even if the key is absent (older
+    user-auth responses). Missing is False — fail closed."""
     if kind == "voice":
         return True
     if kind != "user" or not isinstance(user, dict):
@@ -357,7 +359,18 @@ def _muse_allowed(kind: str | None, user: dict | None) -> bool:
     perms = user.get("permissions")
     if not isinstance(perms, dict):
         return False
-    return perms.get("museIntegration") is True
+    return perms.get(key) is True
+
+
+def _muse_allowed(kind: str | None, user: dict | None) -> bool:
+    """Muse integration: may orchestration relay to Muse?"""
+    return _permission_allowed(kind, user, "museIntegration")
+
+
+def _orchestration_allowed(kind: str | None,
+                           user: dict | None) -> bool:
+    """Orchestration: may this account delegate / fan out at all?"""
+    return _permission_allowed(kind, user, "orchestration")
 
 
 def _tool_allowed(kind: str | None, user: dict | None,
@@ -366,9 +379,12 @@ def _tool_allowed(kind: str | None, user: dict | None,
     every tool. A user token needs permissions.textAI for "chat"
     and permissions.voiceAI for the voice tools ("web_search",
     "delegate_to_orchestration"); delegate additionally needs
-    museIntegration, refused with error code "muse-not-allowed"
-    (the page renders that code). Chat without museIntegration
-    is allowed but runs cloud-models-only (see _run_job).
+    orchestration, refused with error code
+    "orchestration-not-allowed" (the page renders that code),
+    whatever museIntegration says — Muse only chooses Muse vs
+    cloud orchestration once delegation is allowed. Chat is
+    allowed with textAI; without orchestration it answers direct
+    (see _delegate_orchestrate).
     Returns (allowed, message, error_code)."""
     if kind == "voice":
         return True, "", ""
@@ -386,9 +402,10 @@ def _tool_allowed(kind: str | None, user: dict | None,
     if tool == "delegate_to_orchestration":
         if not perms.get("voiceAI"):
             return False, "This account does not have voice AI access.", "forbidden"
-        if not _muse_allowed(kind, user):
-            return False, ("Muse integration is not enabled for "
-                           "this account."), "muse-not-allowed"
+        if not _orchestration_allowed(kind, user):
+            return False, ("Orchestration is not enabled for "
+                           "this account."), \
+                "orchestration-not-allowed"
         return True, "", ""
     return False, "This tool is not available for this account.", "forbidden"
 
@@ -430,13 +447,15 @@ def _sweep_jobs() -> None:
 
 def _new_job(fp: str, question: str, confirmed: bool,
              task: str = "delegate", force_direct: bool = False,
-             muse_allowed: bool = False) -> dict:
+             muse_allowed: bool = False,
+             orchestration_allowed: bool = False) -> dict:
     job_id = "job-" + secrets.token_hex(8)
     job = {"job_id": job_id, "status": "running", "kind": None,
            "result": None, "media": [], "created": time.monotonic(),
            "token_fp": fp, "question": question, "confirmed": confirmed,
            "task": task, "force_direct": force_direct,
-           "muse_allowed": muse_allowed}
+           "muse_allowed": muse_allowed,
+           "orchestration_allowed": orchestration_allowed}
     with _jobs_lock:
         _jobs[job_id] = job
     return job
@@ -575,7 +594,8 @@ async def _delegate_orchestrate(bot, question: str,
                               chat_mode: bool = False,
                               has_voice: bool = True,
                               force_direct: bool = False,
-                              muse_allowed: bool = False
+                              muse_allowed: bool = False,
+                              orchestration_allowed: bool = True
                               ) -> tuple[str, str, list]:
     """Run the text orchestration for one page-voice question or
     chat message. Mirrors ConvaiSession._delegate_orchestrate
@@ -589,11 +609,13 @@ async def _delegate_orchestrate(bot, question: str,
     generate, search questions are searched, and failure wording
     is addressed to the chat user. force_direct=True skips the
     orchestration (the chat "No, just answer" path) and answers
-    with a single strong model."""
+    with a single strong model. orchestration_allowed=False does
+    the same whatever muse_allowed says: direct cloud-model answer
+    only, no fan-out and no Muse relay."""
     import orchestrator as _orchestrator
     import opencode as _opencode
 
-    if force_direct:
+    if force_direct or not orchestration_allowed:
         return await _delegate_direct_answer(
             bot, _orchestrator, _opencode, question,
             {"action": "answer", "route": "chat_hard", "model": None},
@@ -686,7 +708,10 @@ def _run_job(job: dict) -> None:
                                           force_direct=job.get(
                                               "force_direct", False),
                                           muse_allowed=job.get(
-                                              "muse_allowed", False)),
+                                              "muse_allowed", False),
+                                          orchestration_allowed=job.get(
+                                              "orchestration_allowed",
+                                              False)),
                     timeout=timeout))
         except asyncio.TimeoutError:
             log.warning("ConvAI delegate job %s timed out", job["job_id"])
@@ -879,7 +904,9 @@ async def _chat_search_answer(bot, orchestrator, opencode,
 
 
 def _start_delegate(params: dict, fp: str,
-                    muse_allowed: bool = False) -> tuple[str, str]:
+                    muse_allowed: bool = False,
+                    orchestration_allowed: bool = False
+                    ) -> tuple[str, str]:
     """Start (or reuse) a delegate job. Returns (job_id, ack)."""
     question = str((params or {}).get("question") or "").strip()
     confirmed = bool((params or {}).get("confirmed", False))
@@ -891,7 +918,8 @@ def _start_delegate(params: dict, fp: str,
                  fp[:8], existing["job_id"])
         return existing["job_id"], DELEGATE_BUSY
     job = _new_job(fp, question, confirmed,
-                   muse_allowed=muse_allowed)
+                   muse_allowed=muse_allowed,
+                   orchestration_allowed=orchestration_allowed)
     thread = threading.Thread(target=_run_job, args=(job,),
                               name=f"convai-delegate-{job['job_id']}",
                               daemon=True)
@@ -902,7 +930,9 @@ def _start_delegate(params: dict, fp: str,
 
 
 def _start_chat(params: dict, fp: str,
-                muse_allowed: bool = False) -> tuple[str, str]:
+                muse_allowed: bool = False,
+                orchestration_allowed: bool = False
+                ) -> tuple[str, str]:
     """Start (or reuse) a text-chat job. Returns (job_id, ack).
     The message is the chat text; confirmed=true continues a job
     that asked for confirmation; force_direct=true is the chat
@@ -920,7 +950,8 @@ def _start_chat(params: dict, fp: str,
         return existing["job_id"], CHAT_BUSY
     job = _new_job(fp, message, confirmed, task="chat",
                    force_direct=force_direct,
-                   muse_allowed=muse_allowed)
+                   muse_allowed=muse_allowed,
+                   orchestration_allowed=orchestration_allowed)
     thread = threading.Thread(target=_run_job, args=(job,),
                               name=f"convai-chat-{job['job_id']}",
                               daemon=True)
@@ -1012,13 +1043,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "message": why})
             return
         muse_allowed = _muse_allowed(kind, user)
+        orchestration_allowed = _orchestration_allowed(kind, user)
         if tool == "web_search":
             result = _handle_web_search(params)
             log.info("convai-tool web_search ok for %s", fp[:8])
             self._send_json(200, {"result": result})
             return
         if tool == "delegate_to_orchestration":
-            job_id, ack = _start_delegate(params, fp, muse_allowed)
+            job_id, ack = _start_delegate(params, fp, muse_allowed,
+                                          orchestration_allowed)
             if not job_id:
                 self._send_json(200, {"result": ack})
                 return
@@ -1026,7 +1059,8 @@ class Handler(BaseHTTPRequestHandler):
                                   "result": ack})
             return
         if tool == "chat":
-            job_id, ack = _start_chat(params, fp, muse_allowed)
+            job_id, ack = _start_chat(params, fp, muse_allowed,
+                                      orchestration_allowed)
             if not job_id:
                 self._send_json(200, {"result": ack})
                 return
