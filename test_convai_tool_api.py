@@ -558,6 +558,45 @@ class ConvaiToolApiTest(unittest.TestCase):
             "ascii").rstrip("=")
         self.assertFalse(api._looks_like_user_token(voice))
 
+    def test_address_name_resolution(self):
+        # Display name wins; username/email are identifiers, not names.
+        self.assertEqual(api._address_name("voice", None), "Ben")
+        self.assertEqual(api._address_name(
+            "user", {"role": "admin", "username": "benjamin.job"}),
+            "Ben")
+        self.assertEqual(api._address_name(
+            "user", {"role": "user", "username": "testuser",
+                     "displayName": "Alex"}), "Alex")
+        self.assertEqual(api._address_name(
+            "user", {"role": "user", "username": "testuser",
+                     "addressName": "Alex"}), "Alex")
+        self.assertEqual(api._address_name(
+            "user", {"role": "user", "username": "testuser"}),
+            "testuser")
+        # Email-only: neutral, never the email local part.
+        self.assertIsNone(api._address_name(
+            "user", {"role": "user", "username": None,
+                     "email": "someone@example.com"}))
+        self.assertTrue(api._is_owner("voice", None))
+        self.assertTrue(api._is_owner(
+            "user", {"role": "admin", "username": "x"}))
+        self.assertFalse(api._is_owner(
+            "user", {"role": "user", "username": "testuser"}))
+
+    def test_identity_note_distinguishes_owner(self):
+        note = api._identity_note("Alex", False)
+        self.assertIn("Alex", note)
+        self.assertIn("NOT the person", note)
+        self.assertIn("never call them Ben", note)
+        neutral = api._identity_note(None, False)
+        self.assertIn("neutrally", neutral)
+        self.assertIn("no 'sir' assumption", neutral)
+        owner = api._identity_note("Ben", True)
+        self.assertIn("Ben, your owner", owner)
+        self.assertIn("Alex", api._delegate_ack("Alex"))
+        self.assertNotIn("tell Ben", api._delegate_ack("Alex"))
+        self.assertIn("the user", api._delegate_busy(None))
+
     def test_user_auth_url_defaults_to_preview(self):
         # Regression: the default pointed at the main site, which has
         # no /api/user-auth (404), so every preview user token was

@@ -147,16 +147,20 @@ SEARCH_FAILED = (
 # --- delegate_to_orchestration wording: the bridge's ack, adapted
 # for the page. The widget cannot be sent a message later, so a slow
 # result lands as page text, not speech — the ack says so.
-DELEGATE_ACK = (
-    "The deeper research is running in the background now — "
-    "tell Ben, briefly, that you are looking into it properly "
-    "and that the answer will appear on this page shortly. "
-    "Do not answer the question yourself yet.")
-DELEGATE_BUSY = (
-    "A research task is already running — tell Ben, briefly, "
-    "that you are still working on the first one and will come "
-    "back to it, and that you will take this new question "
-    "after that.")
+def _delegate_ack(address_name: str | None) -> str:
+    who = address_name or "the user"
+    return ("The deeper research is running in the background now — "
+            f"tell {who}, briefly, that you are looking into it "
+            "properly and that the answer will appear on this page "
+            "shortly. Do not answer the question yourself yet.")
+
+
+def _delegate_busy(address_name: str | None) -> str:
+    who = address_name or "the user"
+    return ("A research task is already running — tell "
+            f"{who}, briefly, that you are still working on the "
+            "first one and will come back to it, and that you will "
+            "take this new question after that.")
 DELEGATE_WEB_FALLBACK = (
     "I'm looking into that properly — the answer will appear "
     "on this page shortly.")
@@ -380,6 +384,54 @@ def _orchestration_allowed(kind: str | None,
     return _permission_allowed(kind, user, "orchestration")
 
 
+def _address_name(kind: str | None, user: dict | None) -> str | None:
+    """How Jarvis should address this caller. A username/email is a
+    sign-in identifier, not a name: prefer the display name from the
+    user-auth check (addressName/displayName), "Ben" for the shared
+    voice unlock and the admin/benjamin.job account, then username.
+    Email-only users get None — addressed neutrally, never by email
+    local part. Derived server-side from the authenticated user,
+    never from client-supplied params."""
+    if kind == "voice":
+        return "Ben"
+    if kind != "user" or not isinstance(user, dict):
+        return None
+    for key in ("addressName", "displayName"):
+        name = str(user.get(key) or "").strip()
+        if name:
+            return name[:64]
+    if str(user.get("role") or "").lower() == "admin" or \
+            str(user.get("username") or "").lower() == "benjamin.job":
+        return "Ben"
+    username = str(user.get("username") or "").strip()
+    return username or None
+
+
+def _is_owner(kind: str | None, user: dict | None) -> bool:
+    if kind == "voice":
+        return True
+    return bool(isinstance(user, dict) and (
+        str(user.get("role") or "").lower() == "admin" or
+        str(user.get("username") or "").lower() == "benjamin.job"))
+
+
+def _identity_note(address_name: str | None, is_owner: bool) -> str:
+    """System-prompt suffix distinguishing owner Ben from the
+    current user, overriding the base prompt's "chatting with Ben"."""
+    if is_owner:
+        return ("\n\nCurrent user: Ben, your owner. Address him as "
+                "Ben or 'sir', as usual.")
+    if address_name:
+        return (f"\n\nCurrent user: {address_name}, a preview user. "
+                "Ben is your owner but is NOT the person you are "
+                f"talking to. Address this person as {address_name}; "
+                "never call them Ben or 'sir'.")
+    return ("\n\nCurrent user: a preview user whose name is not "
+            "set. Ben is your owner but is NOT the person you are "
+            "talking to. Address them neutrally — no name, and no "
+            "'sir' assumption. Never call them Ben.")
+
+
 def _tool_allowed(kind: str | None, user: dict | None,
                   tool: str) -> tuple[bool, str, str]:
     """Role enforcement for one tool call. Voice tokens may use
@@ -461,14 +513,17 @@ def _sweep_jobs() -> None:
 def _new_job(fp: str, question: str, confirmed: bool,
              task: str = "delegate", force_direct: bool = False,
              muse_allowed: bool = False,
-             orchestration_allowed: bool = False) -> dict:
+             orchestration_allowed: bool = False,
+             address_name: str | None = "Ben",
+             is_owner: bool = True) -> dict:
     job_id = "job-" + secrets.token_hex(8)
     job = {"job_id": job_id, "status": "running", "kind": None,
            "result": None, "media": [], "created": time.monotonic(),
            "token_fp": fp, "question": question, "confirmed": confirmed,
            "task": task, "force_direct": force_direct,
            "muse_allowed": muse_allowed,
-           "orchestration_allowed": orchestration_allowed}
+           "orchestration_allowed": orchestration_allowed,
+           "address_name": address_name, "is_owner": is_owner}
     with _jobs_lock:
         _jobs[job_id] = job
     return job
@@ -492,12 +547,16 @@ def _running_job_for(fp: str) -> dict | None:
 class _WebBot:
     """The Jarvis bot as the text orchestrator sees it, minus Discord."""
 
-    def __init__(self) -> None:
+    def __init__(self, address_name: str | None = "Ben",
+                 is_owner: bool = True) -> None:
         from gemini import SYSTEM_PROMPTS
         from opencode import opencode_api_key, opencode_session_id
+        self.address_name = address_name
+        self.is_owner = is_owner
         self.opencode_key = opencode_api_key()
         self.opencode_session = opencode_session_id("web", "jarvis")
-        self.system_prompt = SYSTEM_PROMPTS["jarvis"]
+        self.system_prompt = (SYSTEM_PROMPTS["jarvis"] +
+                              _identity_note(address_name, is_owner))
         self.fanout_confirm_template = None
         self.ben_id = ""
         try:
@@ -525,7 +584,8 @@ class _WebBot:
         )
         with INBOX_PATH.open("a", encoding="utf-8") as fh:
             fh.write(block)
-        log.info("Relayed %s from Ben (%s) to inbox", msg_id, where)
+        log.info("Relayed %s from %s (%s) to inbox",
+                 msg_id, author_name, where)
         return msg_id
 
 
@@ -559,8 +619,11 @@ async def _delegate_direct_answer(bot, orchestrator, opencode,
                 "side. Ask me there and I will make it.", [])
     if route == "forward_to_muse" and muse_allowed:
         try:
-            bot.relay_ben("Ben (page voice)", bot.ben_id,
-                          "jarvis status page voice", question)
+            who = getattr(bot, "address_name", None) or "Preview user"
+            bot.relay_ben(
+                f"{who} (page {'chat' if chat_mode else 'voice'})",
+                bot.ben_id if getattr(bot, "is_owner", True) else "",
+                "jarvis status page voice", question)
         except Exception as exc:  # noqa: BLE001 - relay is best effort
             log.warning("ConvAI delegate relay failed: %s", exc)
         return ("answer", "I have passed that on to Muse — he will "
@@ -637,7 +700,9 @@ async def _delegate_orchestrate(bot, question: str,
 
     context = {"is_reply": False, "reply_parent": None,
                "has_voice": has_voice, "has_photo": False,
-               "command": None}
+               "command": None,
+               "user_name": getattr(bot, "address_name", None),
+               "is_owner": getattr(bot, "is_owner", True)}
     try:
         decision = await _orchestrator.orchestrate(
             bot, question, context, subagents=None)
@@ -700,7 +765,8 @@ def _run_job(job: dict) -> None:
     is_chat = job.get("task") == "chat"
     timeout = CHAT_TIMEOUT_SECONDS if is_chat else DELEGATE_TIMEOUT_SECONDS
     try:
-        bot = _WebBot()
+        bot = _WebBot(address_name=job.get("address_name", "Ben"),
+                      is_owner=job.get("is_owner", True))
     except Exception as exc:  # noqa: BLE001 - bot build failure is honest
         log.warning("ConvAI delegate bot setup failed: %s", exc)
         kind, text, media = "failed", (
@@ -758,7 +824,8 @@ def _run_job(job: dict) -> None:
 
 # --- tool handlers ------------------------------------------------------
 
-def _handle_web_search(params: dict) -> str:
+def _handle_web_search(params: dict,
+                       address_name: str | None = "Ben") -> str:
     """Mirror of the bridge's _handle_web_search_tool: same strings,
     same formatting. Never raises."""
     if _search is None:
@@ -766,7 +833,8 @@ def _handle_web_search(params: dict) -> str:
     try:
         query = str((params or {}).get("query") or "").strip()
         if not query:
-            return "No search query was given — ask Ben what to search for."
+            return ("No search query was given — ask "
+                f"{address_name or 'the user'} what to search for.")
         results = _search.web_search(query, max_results=3)
     except Exception as exc:  # noqa: BLE001 - never raise out of a tool
         log.warning("ConvAI web_search tool failed for %r: %s",
@@ -896,7 +964,7 @@ async def _chat_search_answer(bot, orchestrator, opencode,
     if not results:
         return None
     prompt = (_search.format_search_context(query, results)
-              + "\n\nBen's question: " + question
+              + f"\n\n{getattr(bot, 'address_name', None) or 'The user'}'s question: " + question
               + "\n\n" + _search.format_sources(results))
     model = decision.get("model") or orchestrator.strong_model()
     reply = None
@@ -918,33 +986,39 @@ async def _chat_search_answer(bot, orchestrator, opencode,
 
 def _start_delegate(params: dict, fp: str,
                     muse_allowed: bool = False,
-                    orchestration_allowed: bool = False
+                    orchestration_allowed: bool = False,
+                    address_name: str | None = "Ben",
+                    is_owner: bool = True
                     ) -> tuple[str, str]:
     """Start (or reuse) a delegate job. Returns (job_id, ack)."""
     question = str((params or {}).get("question") or "").strip()
     confirmed = bool((params or {}).get("confirmed", False))
     if not question:
-        return "", "No question was given — ask Ben what to look into."
+        return "", ("No question was given — ask "
+                    f"{address_name or 'the user'} what to look into.")
     existing = _running_job_for(fp)
     if existing is not None:
         log.info("ConvAI delegate busy for %s — reusing %s",
                  fp[:8], existing["job_id"])
-        return existing["job_id"], DELEGATE_BUSY
+        return existing["job_id"], _delegate_busy(address_name)
     job = _new_job(fp, question, confirmed,
                    muse_allowed=muse_allowed,
-                   orchestration_allowed=orchestration_allowed)
+                   orchestration_allowed=orchestration_allowed,
+                   address_name=address_name, is_owner=is_owner)
     thread = threading.Thread(target=_run_job, args=(job,),
                               name=f"convai-delegate-{job['job_id']}",
                               daemon=True)
     thread.start()
     log.info("ConvAI delegate job %s started for %s (%r)",
              job["job_id"], fp[:8], question[:60])
-    return job["job_id"], DELEGATE_ACK
+    return job["job_id"], _delegate_ack(address_name)
 
 
 def _start_chat(params: dict, fp: str,
                 muse_allowed: bool = False,
-                orchestration_allowed: bool = False
+                orchestration_allowed: bool = False,
+                address_name: str | None = "Ben",
+                is_owner: bool = True
                 ) -> tuple[str, str]:
     """Start (or reuse) a text-chat job. Returns (job_id, ack).
     The message is the chat text; confirmed=true continues a job
@@ -964,7 +1038,8 @@ def _start_chat(params: dict, fp: str,
     job = _new_job(fp, message, confirmed, task="chat",
                    force_direct=force_direct,
                    muse_allowed=muse_allowed,
-                   orchestration_allowed=orchestration_allowed)
+                   orchestration_allowed=orchestration_allowed,
+                   address_name=address_name, is_owner=is_owner)
     thread = threading.Thread(target=_run_job, args=(job,),
                               name=f"convai-chat-{job['job_id']}",
                               daemon=True)
@@ -1057,14 +1132,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         muse_allowed = _muse_allowed(kind, user)
         orchestration_allowed = _orchestration_allowed(kind, user)
+        address_name = _address_name(kind, user)
+        is_owner = _is_owner(kind, user)
         if tool == "web_search":
-            result = _handle_web_search(params)
+            result = _handle_web_search(params, address_name)
             log.info("convai-tool web_search ok for %s", fp[:8])
             self._send_json(200, {"result": result})
             return
         if tool == "delegate_to_orchestration":
             job_id, ack = _start_delegate(params, fp, muse_allowed,
-                                          orchestration_allowed)
+                                          orchestration_allowed,
+                                          address_name, is_owner)
             if not job_id:
                 self._send_json(200, {"result": ack})
                 return
@@ -1073,7 +1151,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tool == "chat":
             job_id, ack = _start_chat(params, fp, muse_allowed,
-                                      orchestration_allowed)
+                                      orchestration_allowed,
+                                      address_name, is_owner)
             if not job_id:
                 self._send_json(200, {"result": ack})
                 return
