@@ -558,6 +558,16 @@ class ConvaiToolApiTest(unittest.TestCase):
             "ascii").rstrip("=")
         self.assertFalse(api._looks_like_user_token(voice))
 
+    def test_user_auth_url_defaults_to_preview(self):
+        # Regression: the default pointed at the main site, which has
+        # no /api/user-auth (404), so every preview user token was
+        # rejected as expired. User accounts live on preview only.
+        if "CONVAI_TOOL_USER_AUTH_URL" in os.environ:
+            self.skipTest("env override set")
+        self.assertEqual(
+            api.USER_AUTH_URL,
+            "https://preview.jarvis.benjob.me/api/user-auth")
+
     def test_user_token_text_only_can_chat_but_not_voice_tools(self):
         self._patch_user_check(self._user_with(text_ai=True,
                                                voice_ai=False))

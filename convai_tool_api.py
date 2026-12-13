@@ -103,10 +103,13 @@ VOICE_AUTH_URL = os.environ.get(
     "CONVAI_TOOL_VOICE_AUTH_URL",
     "https://jarvis-status-dusky.vercel.app/api/voice-auth")
 # Per-user login tokens are validated here, never by HMAC on the VM
-# (the secret lives in the Vercel Blob users.json).
+# (the secret lives in the Vercel Blob users.json). The check must go
+# to the PREVIEW deployment: user accounts exist only there, and the
+# main site has no /api/user-auth at all (404), which made every
+# preview chat/voice call fail as "unlock expired".
 USER_AUTH_URL = os.environ.get(
     "CONVAI_TOOL_USER_AUTH_URL",
-    "https://jarvis.benjob.me/api/user-auth")
+    "https://preview.jarvis.benjob.me/api/user-auth")
 # The pages that may call this service from a browser (CORS
 # allowlist): the Vercel URL and the custom domain. Any other origin
 # gets no CORS headers, so the browser blocks the response.
